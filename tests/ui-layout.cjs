@@ -3,8 +3,9 @@ const assert = require('node:assert/strict');
 
 module.exports = suite(
   { width: 1120, height: 740 },
-  async ({ window: w, run, load, pause, capture }) => {
+  async ({ window: w, run, until, load, pause, capture }) => {
     const close=()=>run(`{const d=document.querySelector('dialog[open]');d.querySelector('[data-close-dialog]').click();d.dismissAccountDialog();}`);
+    const resize=async(width,height)=>{w.setSize(width,height);const target=w.getContentSize()[0];await until(`innerWidth===${target}&&(()=>{const e=$('workspaceContent'),s=getComputedStyle(e),cw=e.clientWidth-parseFloat(s.paddingLeft)-parseFloat(s.paddingRight),c=Math.max(1,Math.floor((cw+8)/188));return e.style.getPropertyValue('--pool-max-width')===\`\${c*208+(c-1)*8}px\`;})()`);};
 
     await load();
     await run(`localStorage.clear();accountLayout='cards';applySidebar();
@@ -37,7 +38,7 @@ module.exports = suite(
     const rows=[];
     const dimensions = [[636,true], [748,false], [880,true], [1440,false]];
     for(const layout of ['cards','rows'])for(const [width,collapsed] of dimensions){
-      w.setSize(width,740);await run(`accountLayout='${layout}';writeLayout('sidebarCollapsed','${collapsed}');applySidebar();renderWorkbench()`);await pause(40);
+      w.setSize(width,740);await run(`accountLayout='${layout}';writeLayout('sidebarCollapsed','${collapsed}');applySidebar();renderWorkbench()`);await resize(width,740);
       const geometry=await run(`(()=>{const section=document.querySelector('.account-section'),cards=[...document.querySelectorAll('.account-card')],overlap=[];
         for(const card of cards){const actions=card.querySelector('.card-actions').getBoundingClientRect(),resources=card.querySelector('.card-resources').getBoundingClientRect();if(Math.min(actions.right,resources.right)-Math.max(actions.left,resources.left)>1&&Math.min(actions.bottom,resources.bottom)-Math.max(actions.top,resources.top)>1)overlap.push(card.dataset.profile);
           const marker=card.querySelector('.credit-corner');if(marker){const mr=marker.getBoundingClientRect();for(const e of card.querySelectorAll('.quota-reset,.quota-value')){const r=e.getBoundingClientRect();if(Math.min(mr.right,r.right)-Math.max(mr.left,r.left)>1&&Math.min(mr.bottom,r.bottom)-Math.max(mr.top,r.top)>1)overlap.push(card.dataset.profile+':corner');}}}
@@ -135,14 +136,14 @@ module.exports = suite(
     await run(`$('accountSearch').value='备用2';$('accountSearch').dispatchEvent(new Event('input',{bubbles:true}))`);
     const filtered=await listGeometry();assert.ok(Math.abs(filtered.width-wide.width)<1);assert.equal(filtered.creditHeads,1);assert.equal(filtered.creditBadges,0);assert.ok(Math.abs(filtered.resourceOffset-wide.resourceOffset)<1,'Filtering out the only Credits account must preserve column positions');
     await run(`$('accountSearch').value='';$('accountSearch').dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('.account-group-toggle[data-family="pro"]').click()`);
-    const intermediateWidth=Math.ceil(wide.width+192+40);w.setSize(intermediateWidth,900);await pause(50);
+    const intermediateWidth=Math.ceil(wide.width+192+40);await resize(intermediateWidth,900);
     const intermediate=await listGeometry();assert.ok(Math.abs(intermediate.width-wide.width)<1);assert.ok(intermediate.gutter<wide.gutter&&intermediate.gutter>0,JSON.stringify({wide,intermediate}));
-    w.setSize(748,900);await pause(50);
+    await resize(748,900);
     const narrow=await listGeometry();assert.ok(Math.abs(narrow.width-narrow.pool)<1);assert.ok(narrow.name<wide.name);assert.equal(narrow.centered,true);assert.equal(narrow.resourceWidth,wide.resourceWidth);assert.equal(narrow.actionWidth,wide.actionWidth);
     const longName=await run(`(()=>{const n=document.querySelector('[data-profile="长任务"] .account-main-name');return {truncated:n.scrollWidth>n.clientWidth,overflow:getComputedStyle(n).textOverflow,tip:n.dataset.tooltip};})()`);
     assert.equal(longName.truncated,true);assert.equal(longName.overflow,'ellipsis');assert.match(longName.tip,/这个备用账号名称用于调整列表宽度/);
     await capture('accounts-rows-long-name-minimum.png');
-    w.setSize(748,1020);
+    await resize(748,1020);
     await run(`{const a=agentsData[0],base=a.profiles[1];a.profiles=[a.profiles[0],...['enterprise','business','team','edu','go','free','unknown'].map((plan,i)=>{const p=structuredClone(base);p.name='套餐'+i;p.meta.label=p.name;p.meta.snapshot.plan=plan;delete p.meta.snapshot.quota.resetCredits;if(plan==='go'||plan==='free')delete p.meta.snapshot.quota.primaryWindow;if(plan==='free')p.meta.snapshot.quota.secondaryWindow.windowMins=43200;if(plan==='unknown')delete p.meta.snapshot.quota;return p;})];$('badge-count-codex').textContent=a.profiles.length;syncSidebarLabels();settings.showResetTimes=false;renderWorkbench();}`);
     const readPlanHeads=()=>run(`[...document.querySelectorAll('.account-group-head')].map(h=>{const title=h.querySelector('.account-group-toggle'),columns=h.querySelector(h.closest('.is-collapsed')?'.row-action-head':'.row-column-head');return {label:title.textContent,overlap:Math.max(...[...h.querySelectorAll('h4 button')].map(b=>b.getBoundingClientRect().right))-columns.getBoundingClientRect().left,overflow:h.scrollWidth>h.clientWidth+1};})`);
     const planHeads=await readPlanHeads();

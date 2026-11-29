@@ -43,9 +43,7 @@ function roots() {
   const user = createHash('sha256').update(os.homedir()).digest('hex').slice(0, 16);
   const name = `agent-switcher-${user}`, legacy = path.join(os.tmpdir(), name);
   const local = process.platform === 'win32' && process.env.LOCALAPPDATA;
-  let base = local && path.isAbsolute(local) ? local : '';
-  if (base) { try { base = fs.realpathSync.native(base); } catch { /* Create under the configured path if missing. */ } }
-  const candidate = base ? path.join(base, 'AgentSwitcher-Temp', name) : legacy;
+  const candidate = local && path.isAbsolute(local) ? path.join(local, 'AgentSwitcher-Temp', name) : legacy;
   const current = path.relative(candidate, legacy) ? candidate : legacy;
   return { temporary: current, legacy, store: path.join(os.homedir(), '.agent-switcher'), quota: current };
 }
