@@ -57,7 +57,7 @@ test('Windows ACP cancellation drains the supervisor and old TEMP recovery still
   const binary = path.join(process.env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe');
   fs.mkdirSync(path.dirname(binary), { recursive: true }); fs.writeFileSync(binary, '');
   const directory = temp.createTemporaryCredentials('agy-quota');
-  assert.ok(directory.startsWith(path.join(process.env.LOCALAPPDATA, 'Temp') + path.sep));
+  assert.ok(directory.startsWith(path.join(process.env.LOCALAPPDATA, 'AgentSwitcher-Temp') + path.sep));
   const readdir = fs.readdirSync, unreadable = t.mock.method(fs, 'readdirSync', (parent, ...args) => {
     if (parent === path.dirname(old)) throw Object.assign(new Error('legacy TEMP offline'), { code: 'EACCES' });
     return readdir(parent, ...args);

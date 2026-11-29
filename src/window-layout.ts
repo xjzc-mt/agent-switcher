@@ -1,4 +1,4 @@
-import type { BrowserWindow } from 'electron';
+import type { BrowserWindow, BrowserWindowConstructorOptions } from 'electron';
 
 export const { minimumWidth, defaultWidth } = require('../renderer/layout.js') as {
   minimumWidth: (sidebarWidth: number) => number;
@@ -16,4 +16,21 @@ export function updateWindowSidebarLayout(window: BrowserWindow | null, collapse
     if (currentWidth < minWidth || currentHeight < 620) window.setSize(Math.max(currentWidth, minWidth), Math.max(currentHeight, 620));
   }
   return { minWidth, minHeight: 620 };
+}
+
+export function initialWindowHeight(platform: NodeJS.Platform, workAreaHeight?: number): number {
+  if (!Number.isFinite(workAreaHeight) || workAreaHeight! <= 0) return 700;
+  const target = platform === 'win32' ? Math.round(workAreaHeight! * 0.62) : workAreaHeight! - 80;
+  return Math.min(700, Math.max(620, target));
+}
+
+export function windowChromeOptions(platform: NodeJS.Platform): Partial<BrowserWindowConstructorOptions> {
+  if (platform === 'darwin') return { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 18, y: 18 } };
+  if (platform === 'win32') {
+    return {
+      titleBarStyle: 'hidden',
+      titleBarOverlay: { color: '#ffffff', symbolColor: '#172033', height: 51 },
+    };
+  }
+  return {};
 }

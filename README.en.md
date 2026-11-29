@@ -104,7 +104,7 @@ shasum -a 256 AgentSwitcher-*.dmg   # macOS. Compare the result with SHA256SUMS 
 > [!IMPORTANT]
 > macOS builds use **ad-hoc signing** (not yet Apple notarized). Installing via `install.sh` above verifies the signed manifest automatically; if you drag a DMG manually and macOS says the developer cannot be verified on first launch, check `SHA256SUMS`, then open **System Settings → Privacy & Security** and click **Open Anyway**.
 
-If something goes wrong, open **Settings → App & Updates → Export diagnostic report** to save a redacted record of recent operations. You can share it privately with a maintainer. You can also check [Known Issues](issues/README.md) or file a report on [GitHub Issues](https://github.com/xjzc-mt/agent-switcher/issues). **Never upload real credential JSON, tokens, or backup passwords.**
+If something goes wrong, open **Settings → App & Updates → Export diagnostic report** to save a redacted record of recent operations. You can share it privately with a maintainer. You can also file a report on [GitHub Issues](https://github.com/xjzc-mt/agent-switcher/issues). **Never upload real credential JSON, tokens, or backup passwords.**
 
 <details>
 <summary><strong>Preferences & In-App Updates</strong></summary>

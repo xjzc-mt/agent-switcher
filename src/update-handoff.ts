@@ -32,7 +32,11 @@ export function installMode(environment: InstallEnvironment): 'open' | 'restart'
 }
 
 export function privateInstallStage(): string {
-  const base = fs.realpathSync(os.tmpdir());
+  const local = process.platform === 'win32' && process.env.LOCALAPPDATA;
+  const tempRoot = fs.realpathSync(os.tmpdir());
+  const base = local && path.isAbsolute(local) && fs.existsSync(local)
+    ? path.join(fs.realpathSync.native(local), 'AgentSwitcher-Temp') : tempRoot;
+  if (base !== tempRoot) fs.mkdirSync(base, { recursive: true, mode: 0o700 });
   const dir = path.join(base, 'ags-install-' + randomUUID());
   if (process.platform === 'win32') createPrivateWindowsDirectory(dir);
   else {

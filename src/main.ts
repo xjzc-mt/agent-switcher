@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog, Tray, Menu, nativeImage, clipboard, powerMonitor, shell } from 'electron';
+import { app, BrowserWindow, ipcMain, dialog, Tray, Menu, nativeImage, clipboard, powerMonitor, screen, shell } from 'electron';
 import path from 'path';
 import fs from 'fs';
 import { pathToFileURL } from 'url';
@@ -16,7 +16,7 @@ import { atomicWrite } from './utils';
 import { readSettings, saveSettings } from './settings';
 import { randomUUID } from 'crypto';
 import { installApplicationMenu } from './application-menu';
-import { minimumWidth, defaultWidth, updateWindowSidebarLayout } from './window-layout';
+import { minimumWidth, defaultWidth, updateWindowSidebarLayout, initialWindowHeight, windowChromeOptions } from './window-layout';
 import { openPrivateBrowser } from './private-browser';
 import { CODEX_CLEANUP_PROMPT } from './cleanup-prompt';
 import { maintainCredentialStorage } from './storage-maintenance';
@@ -89,17 +89,17 @@ setCriticalCommitTracker(quitGuard.trackCritical, quitGuard.run);
 // ── Window ───────────────────────────────────────────────────────────────────
 
 function createWindow(show = true) {
+  const workAreaHeight = screen.getPrimaryDisplay()?.workAreaSize?.height;
   mainWindow = new BrowserWindow({
     show,
     paintWhenInitiallyHidden: false,
     width: defaultWidth,
-    height: 700,
+    height: initialWindowHeight(process.platform, workAreaHeight),
+    center: true,
     minWidth: minimumWidth(152),
     minHeight: 620,
     title: 'AgentSwitcher',
-    autoHideMenuBar: process.platform === 'win32',
-    titleBarStyle: 'hiddenInset',
-    trafficLightPosition: { x: 18, y: 18 },
+    ...windowChromeOptions(process.platform),
     backgroundColor: '#f7f9fc',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -248,6 +248,8 @@ app.whenReady().then(async () => {
   if (process.platform === 'darwin') {
     updateMenu = installApplicationMenu(operation => dispatchTrayCommand({ action: 'menu', operation }),
       () => dispatchTrayCommand({ action: 'open' }), issues => { void shell.openExternal(issues ? projectUrl + '/issues' : projectUrl); }, app.isPackaged);
+  } else {
+    Menu.setApplicationMenu(null);
   }
   createWindow();
   createTray();

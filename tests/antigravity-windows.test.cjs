@@ -23,7 +23,10 @@ test('Windows packaged helpers must match the manifest in the application archiv
 });
 
 test('Windows installs Mac personal credentials using exact bytes and rolls back an uncommitted long switch', t => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ags-win-native-'));
+  const privateParent = realWindows && process.env.LOCALAPPDATA && fs.existsSync(process.env.LOCALAPPDATA)
+    ? path.join(fs.realpathSync.native(process.env.LOCALAPPDATA), 'AgentSwitcher-Temp') : os.tmpdir();
+  if (privateParent !== os.tmpdir()) fs.mkdirSync(privateParent, { recursive: true });
+  const root = fs.mkdtempSync(path.join(privateParent, 'ags-win-native-'));
   let removeCredential;
   t.after(() => { try { removeCredential?.(); } finally { fs.rmSync(root, { recursive: true, force: true }); } });
   t.mock.method(os, 'homedir', () => root);
@@ -114,4 +117,21 @@ test('Windows installs Mac personal credentials using exact bytes and rolls back
   visibleId += 1n;
   assert.throws(() => interrupted.restore(), /已保留现场/);
   assert.deepEqual(fs.readFileSync(desktop), second);
+});
+
+test('Windows window chrome and initial height adapt to display work area', () => {
+  const { initialWindowHeight, windowChromeOptions } = require('../dist/window-layout');
+  assert.deepEqual(windowChromeOptions('win32'), {
+    titleBarStyle: 'hidden',
+    titleBarOverlay: { color: '#ffffff', symbolColor: '#172033', height: 51 },
+  });
+  assert.deepEqual(windowChromeOptions('darwin'), {
+    titleBarStyle: 'hiddenInset',
+    trafficLightPosition: { x: 18, y: 18 },
+  });
+  assert.equal(initialWindowHeight('win32', 1032), 640);
+  assert.equal(initialWindowHeight('win32', 752), 620);
+  assert.equal(initialWindowHeight('win32', 1392), 700);
+  assert.equal(initialWindowHeight('darwin', 1400), 700);
+  assert.equal(initialWindowHeight('darwin', 720), 640);
 });

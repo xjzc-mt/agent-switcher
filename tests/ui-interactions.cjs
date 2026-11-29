@@ -101,6 +101,14 @@ module.exports = suite(
       assert.equal(await run(`(()=>{const button=document.querySelector('#sidebarToggle'),header=button.closest('.workspace-topbar'),r=button.getBoundingClientRect(),h=header?.getBoundingClientRect();return header?.parentElement===document.body&&r.x>=h.x&&r.right<=h.right&&r.y>=h.y&&r.bottom<=h.bottom;})()`),true,'Toggle must stay inside its own draggable header, in both states');
       assert.equal(await run(`document.querySelector('#sidebarToggle').getAttribute('aria-expanded')`),String(i%2!==0));
     }
+    await run(`document.documentElement.dataset.windowChrome='win32-overlay'`);
+    for(const collapsed of [false,true]){
+      await run(`writeLayout('sidebarCollapsed','${collapsed}');applySidebar()`);await minimum(collapsed?636:748);await checkDrag();
+      const overlay=await run(`(()=>{const toggle=$('sidebarToggle').getBoundingClientRect(),title=$('viewTitle').getBoundingClientRect(),actions=document.querySelector('.topbar-actions').getBoundingClientRect();return {toggleX:toggle.x,titleX:title.x,rightClearance:innerWidth-actions.right,mark:getComputedStyle(document.querySelector('.workspace-topbar'),'::before').content};})()`);
+      assert.equal(Math.round(overlay.toggleX),collapsed?13:110);assert.equal(Math.round(overlay.titleX),collapsed?72:168);assert.ok(overlay.rightClearance>=153.5);
+      assert.equal(overlay.mark==='none',collapsed);
+    }
+    await run(`delete document.documentElement.dataset.windowChrome;writeLayout('sidebarCollapsed','false');applySidebar()`);await minimum(748);
     // Collapsed state persists across reloads.
     await click('#sidebarToggle');await minimum(636);
     window.webContents.reload();await pause(300);

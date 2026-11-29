@@ -64,6 +64,26 @@ test('Windows desktop discovery selects a complete relocated CLI and honors its 
   }
   process.env.CODEX_CLI_PATH = '"' + older + '"';
   assert.equal(findWindowsCodexBinary(), older);
+  delete process.env.CODEX_CLI_PATH;
+  const { codexStore, CODEX_STORE_FAMILY } = require('../dist/windows-codex');
+  const storeRoot = path.join(root, 'WindowsApps', 'OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0');
+  const storeBundled = path.join(storeRoot, 'app', 'resources', 'codex.exe');
+  fs.mkdirSync(path.dirname(storeBundled), { recursive: true });
+  fs.writeFileSync(storeBundled, 'bundled');
+  fs.utimesSync(storeBundled, 50, 50);
+  t.mock.method(codexStore, 'packageRoots', () => [storeRoot]);
+  assert.equal(findWindowsCodexBinary(), storeBundled);
+  fs.rmSync(cache, { recursive: true, force: true });
+  fs.rmSync(packageCache, { recursive: true, force: true });
+  assert.equal(findWindowsCodexBinary(), storeBundled);
+  process.env.CODEX_CLI_PATH = '"' + storeBundled + '"';
+  assert.equal(findWindowsCodexBinary(), storeBundled);
+  if (process.platform === 'win32') {
+    const helper = require('../dist/windows-helper').windowsHelper('DesktopWindows');
+    assert.equal(execFileSync(helper, ['package-roots', 'NonExistent.Package_0000000000000'], { encoding: 'utf8' }).trim(), '');
+    const liveRoots = execFileSync(helper, ['package-roots', CODEX_STORE_FAMILY], { encoding: 'utf8' }).trim().split(/\r?\n/).filter(Boolean);
+    for (const liveRoot of liveRoots) assert.equal(fs.statSync(liveRoot).isDirectory(), true);
+  }
 });
 
 test('Windows CLI discovery starts an isolated transport from an npm path with spaces', { timeout: 10000 }, async t => {

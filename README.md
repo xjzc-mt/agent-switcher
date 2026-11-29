@@ -104,7 +104,7 @@ shasum -a 256 AgentSwitcher-*.dmg   # macOS。将结果与同版 SHA256SUMS 对�
 > [!IMPORTANT]
 > macOS 安装包采用 **ad-hoc 签名**（尚未接入 Apple 公证）。使用上方 `install.sh` 命令安装会自动核对签名清单；若手动下载拖入 DMG 后首次打开提示无法验证开发者，核对 `SHA256SUMS` 后前往 **「系统设置 → 隐私与安全性」滑至底部点击「仍要打开」** 即可。
 
-遇到问题时，在「设置 → 应用与更新 → 导出故障报告」保存近期操作的脱敏记录，可自行决定是否私下转交维护者。也可查看[已知问题记录](issues/README.md)或到 [GitHub Issues](https://github.com/xjzc-mt/agent-switcher/issues) 反馈。**切勿上传真实凭据 JSON、Token 或备份密码**。
+遇到问题时，在「设置 → 应用与更新 → 导出故障报告」保存近期操作的脱敏记录，可自行决定是否私下转交维护者。也可前往 [GitHub Issues](https://github.com/xjzc-mt/agent-switcher/issues) 反馈。**切勿上传真实凭据 JSON、Token 或备份密码**。
 
 <details>
 <summary><strong>偏好设置与应用内更新</strong></summary>

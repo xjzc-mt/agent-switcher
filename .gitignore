@@ -29,3 +29,8 @@ artifacts/
 
 # Local design studies
 assets/icon-candidates/
+
+# Local-only maintainer docs and issue tracker
+/AGENTS.md
+/issues/
+/docs/当前待办.md

@@ -437,6 +437,16 @@ button:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-v
   gap:12px; padding:0 24px 0 max(132px,calc(var(--sidebar-width,152px) + 16px));
 }
 .sidebar-toggle { -webkit-app-region:no-drag; position:absolute; top:11px; left:max(88px,calc(var(--sidebar-width,152px) - 42px)); width:30px; height:30px; }
+[data-window-chrome="win32-overlay"] .workspace-topbar {
+  padding:0 max(154px,calc(100% - env(titlebar-area-width,100%) + 16px)) 0 calc(var(--sidebar-width,152px) + 16px);
+}
+[data-window-chrome="win32-overlay"] .workspace-topbar::before {
+  content:''; position:absolute; left:16px; top:17px; width:18px; height:18px;
+  background:url('../assets/gate-mark.png') center / 18px 18px no-repeat; pointer-events:none;
+}
+[data-window-chrome="win32-overlay"] body:has(.sidebar.collapsed) .workspace-topbar::before { content:none; }
+[data-window-chrome="win32-overlay"] .sidebar-toggle { left:calc(var(--sidebar-width,152px) - 42px); }
+[data-window-chrome="win32-overlay"] body:has(.sidebar.collapsed) .sidebar-toggle { left:13px; }
 .topbar-left {
   display: flex;
   align-items: center;

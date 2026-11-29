@@ -76,12 +76,13 @@ function revision(file: string): string {
 // A package update changes the install path. Also invalidate on a same-version manifest replacement.
 let registeredApp: { file: string; stamp: string; id: string } | undefined;
 async function storeAppId(file: string): Promise<string> {
-  const manifest = path.join(path.dirname(path.dirname(file)), 'AppxManifest.xml');
+  const packageRoot = path.dirname(path.dirname(file));
+  const manifest = path.join(packageRoot, 'AppxManifest.xml');
   const stat = await fs.promises.stat(manifest, { bigint: true }).catch(() =>
     fs.promises.stat(file, { bigint: true }).catch(() => undefined));
   const stamp = stat && [stat.dev, stat.ino, stat.ctimeNs, stat.size].join('/');
   if (stamp && registeredApp?.file === file && registeredApp.stamp === stamp) return registeredApp.id;
-  let id: string;
+  let id = '';
   try {
     id = await desktopCommand(['manifest', file]);
   } catch (error) {
@@ -91,18 +92,23 @@ async function storeAppId(file: string): Promise<string> {
     const script = `$ErrorActionPreference='Stop'
       [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
       foreach ($package in (Get-AppxPackage -Name OpenAI.Codex)) {
-        if ($package.PackageFamilyName -ine $env:AGS_CODEX_FAMILY) { continue }
+        if ($package.PackageFamilyName -ine $env:AGS_CODEX_FAMILY -or $package.PackageFullName -ine $env:AGS_CODEX_PACKAGE) { continue }
         $root = $package.InstallLocation
-        if ($root -ine [IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($env:AGS_DESKTOP_FILE))) { continue }
+        $file = Join-Path (Join-Path $root 'app') ([IO.Path]::GetFileName($env:AGS_DESKTOP_FILE))
         $apps = @((Get-AppxPackageManifest -Package $package.PackageFullName).Package.Applications.Application)
-        $match = @($apps | Where-Object { $_.Executable -and (Join-Path $root $_.Executable) -ieq $env:AGS_DESKTOP_FILE })
+        $match = @($apps | Where-Object { $_.Executable -and -not [IO.Path]::IsPathRooted($_.Executable) -and
+          [IO.Path]::GetFullPath((Join-Path $root $_.Executable)) -ieq $file })
         if (!$match.Count -and $apps.Count -eq 1) { $match = $apps }
-        if ($match.Count -eq 1) { $match[0].Id }
+        if ($match.Count -eq 1) { [pscustomobject]@{root=$root; id=$match[0].Id} | ConvertTo-Json -Compress }
       }`;
     try {
-      id = await new Promise<string>((resolve, reject) => execFile(shell, ['-NoProfile', '-NonInteractive', '-Command', script],
-        { windowsHide: true, timeout: 10000, env: { ...process.env, AGS_DESKTOP_FILE: file, AGS_CODEX_FAMILY: CODEX_STORE_FAMILY } },
+      const result = await new Promise<string>((resolve, reject) => execFile(shell, ['-NoProfile', '-NonInteractive', '-Command', script],
+        { windowsHide: true, timeout: 10000, env: { ...process.env, AGS_DESKTOP_FILE: file,
+          AGS_CODEX_FAMILY: CODEX_STORE_FAMILY, AGS_CODEX_PACKAGE: path.basename(packageRoot) } },
         (err, stdout) => err ? reject(err) : resolve(stdout.trim())));
+      const registration = result && JSON.parse(result);
+      if (typeof registration?.id === 'string' && typeof registration.root === 'string' && path.isAbsolute(registration.root) &&
+          await desktopCommand(['same-package-root', packageRoot, registration.root]) === 'true') id = registration.id;
     } catch (failure) { throw processProbeError(failure, '无法查询 Codex 商店应用的启动项，请手动操作客户端', '查询 Codex 商店应用的启动项超时，请稍后重试'); }
   }
   if (!/^[\w.-]+$/.test(id)) throw new Error('无法确认 Codex 商店应用的启动项，请手动操作客户端');

@@ -41,18 +41,21 @@ const importName = new RegExp(`^\\.import-${uuid}$`);
 
 function roots() {
   const user = createHash('sha256').update(os.homedir()).digest('hex').slice(0, 16);
-  const name = `agent-switcher-${user}`, temporary = path.join(os.tmpdir(), name);
+  const name = `agent-switcher-${user}`, legacy = path.join(os.tmpdir(), name);
   const local = process.platform === 'win32' && process.env.LOCALAPPDATA;
-  const candidate = local && path.isAbsolute(local) ? path.join(local, 'Temp', name) : temporary;
-  return { temporary, store: path.join(os.homedir(), '.agent-switcher'), quota: path.relative(candidate, temporary) ? candidate : temporary };
+  let base = local && path.isAbsolute(local) ? local : '';
+  if (base) { try { base = fs.realpathSync.native(base); } catch { /* Create under the configured path if missing. */ } }
+  const candidate = base ? path.join(base, 'AgentSwitcher-Temp', name) : legacy;
+  const current = path.relative(candidate, legacy) ? candidate : legacy;
+  return { temporary: current, legacy, store: path.join(os.homedir(), '.agent-switcher'), quota: current };
 }
-function quotaRoots(prefix: string): string[] {
-  const { quota, temporary } = roots();
-  return prefix === 'ags-agy-quota-' && quota !== temporary ? [quota, temporary] : [temporary];
+function quotaRoots(_prefix?: string): string[] {
+  const { temporary, legacy } = roots();
+  return temporary !== legacy ? [temporary, legacy] : [temporary];
 }
-function inaccessibleLegacyQuota(parent: string, prefix: string, error: unknown): boolean {
-  const { temporary, quota } = roots();
-  return prefix === 'ags-agy-quota-' && temporary !== quota && parent === temporary &&
+function inaccessibleLegacyQuota(parent: string, _prefix: string, error: unknown): boolean {
+  const { temporary, legacy } = roots();
+  return temporary !== legacy && parent === legacy &&
     ['EACCES', 'EPERM', 'ENOENT'].includes((error as NodeJS.ErrnoException).code || '');
 }
 function directoryIsOwned(directory: string): boolean {
@@ -61,10 +64,10 @@ function directoryIsOwned(directory: string): boolean {
     (typeof process.getuid !== 'function' || stat.uid === process.getuid());
 }
 function checkedDirectory(directory: string): boolean {
-  const { temporary, store, quota } = roots(), parent = path.dirname(directory), name = path.basename(directory);
-  return (((parent === temporary || (parent === quota && name.startsWith('ags-agy-quota-'))) && temporaryName.test(name)) ||
+  const { temporary, legacy, store } = roots(), parent = path.dirname(directory), name = path.basename(directory);
+  return (((parent === temporary || parent === legacy) && temporaryName.test(name)) ||
     (parent === store && importName.test(name))) &&
-    directoryIsOwned(parent) && directoryIsOwned(directory) && (parent !== temporary || quota === temporary ||
+    directoryIsOwned(parent) && directoryIsOwned(directory) && (parent !== legacy || temporary === legacy ||
       !name.startsWith('ags-agy-quota-') || trustedWindowsQuotaDirectory(directory));
 }
 function writeOwner(directory: string, owner: Owner) {
@@ -358,7 +361,7 @@ function codexRecoveryFile(file: string): Buffer | undefined {
 
 export function pendingCodexQuota(identity: string, token: string, original: Buffer, revision?: string) {
   const prefix = 'ags-quota-', digest = bytesDigest(original);
-  return matchingPending(roots().temporary, prefix, refreshDigest(prefix, identity, token), digest).map(({ directory, record }) => {
+  return quotaRoots(prefix).flatMap(parent => matchingPending(parent, prefix, refreshDigest(prefix, identity, token), digest)).map(({ directory, record }) => {
     const check = () => {
       if (JSON.stringify(readOwner(directory)) !== JSON.stringify(record)) throw new PendingQuotaConflict();
       if (writersRemain(record) || (ownerStillRunning(record) &&
@@ -665,11 +668,10 @@ export function removeTemporaryCredentials(directory: string): boolean {
 /** Unknown legacy directories and live/reused PIDs are deliberately never reclaimed. */
 export function reapTemporaryCredentials(): { removed: string[]; retained: string[] } {
   const result = { removed: [] as string[], retained: [] as string[] };
-  const { temporary, store } = roots();
-  for (const parent of [...quotaRoots('ags-agy-quota-'), store]) {
+  const { store } = roots();
+  for (const parent of [...quotaRoots(), store]) {
     const entries = quotaDirectoryNames(parent, 'ags-agy-quota-', true);
-    const names = entries.filter(name => parent === store ? importName.test(name) :
-      temporaryName.test(name) && (parent === temporary || name.startsWith('ags-agy-quota-')));
+    const names = entries.filter(name => parent === store ? importName.test(name) : temporaryName.test(name));
     for (const name of names) {
       const directory = path.join(parent, name);
       try {

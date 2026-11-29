@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { WindowCommand, TraySnapshot } from './tray-menu';
 contextBridge.exposeInMainWorld('api', {
+  windowChrome: process.platform === 'win32' ? 'win32-overlay' : 'default',
   getQuotaPaused: () => ipcRenderer.invoke('get-quota-paused'),
   onQuotaPower: (callback: (paused: boolean) => void) => { ipcRenderer.on('quota-power', (_event, paused) => callback(paused)); },
   onQuotaOpen: (callback: (platform?: string) => void) => { ipcRenderer.on('quota-open', (_event, platform) => callback(platform)); },

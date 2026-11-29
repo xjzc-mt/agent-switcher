@@ -20,7 +20,10 @@ internal static class DesktopWindows {
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
     [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hwnd, uint cmd);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, StringBuilder name, int capacity);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll", SetLastError=true)] private static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll", SetLastError=true)] private static extern IntPtr SendMessageTimeout(
+        IntPtr hwnd, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
     [DllImport("kernel32.dll", SetLastError=true)] private static extern SafeWaitHandle OpenProcess(uint access, bool inherit, int pid);
     [DllImport("kernel32.dll", SetLastError=true)] private static extern bool GetProcessTimes(SafeWaitHandle handle, out long created, out long ended, out long kernel, out long user);
     [DllImport("kernel32.dll", SetLastError=true)] private static extern uint WaitForSingleObject(SafeWaitHandle handle, uint milliseconds);
@@ -173,17 +176,68 @@ internal static class DesktopWindows {
 
     [DllImport("kernel32.dll", ExactSpelling=true, CharSet=CharSet.Unicode)]
     private static extern int GetPackagePathByFullName(string name, ref int length, StringBuilder output);
+    [DllImport("kernel32.dll", ExactSpelling=true, CharSet=CharSet.Unicode)]
+    private static extern int GetPackagesByPackageFamily(string family, ref uint count, [Out] IntPtr[] names, ref uint length, IntPtr buffer);
+    private static int PackageRoots(string family) {
+        try {
+            uint count = 0, chars = 0;
+            int status = GetPackagesByPackageFamily(family, ref count, null, ref chars, IntPtr.Zero);
+            if (status == 0 || count == 0) return 0;
+            if (status != 122) return 3;
+            var names = new IntPtr[count];
+            IntPtr buffer = Marshal.AllocHGlobal(checked((int)chars * 2));
+            try {
+                if (GetPackagesByPackageFamily(family, ref count, names, ref chars, buffer) != 0) return 3;
+                var installed = new StringBuilder(32768);
+                for (uint i = 0; i < count; i++) {
+                    string fullName = Marshal.PtrToStringUni(names[i]);
+                    if (String.IsNullOrEmpty(fullName)) continue;
+                    int length = installed.Capacity; installed.Length = 0;
+                    if (GetPackagePathByFullName(fullName, ref length, installed) == 0 && installed.Length > 0)
+                        Console.WriteLine(installed.ToString());
+                }
+                return 0;
+            } finally { Marshal.FreeHGlobal(buffer); }
+        } catch (EntryPointNotFoundException) { return 3; }
+    }
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] private static extern SafeFileHandle CreateFile(
+        string path, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError=true)] private static extern bool GetFileInformationByHandle(SafeFileHandle file, out FileInformation info);
+    [StructLayout(LayoutKind.Sequential)] private struct FileInformation {
+        public uint Attributes, CreationLow, CreationHigh, AccessLow, AccessHigh, WriteLow, WriteHigh;
+        public uint Volume, SizeHigh, SizeLow, Links, FileHigh, FileLow;
+    }
+
+    private static FileInformation PackageDirectory(string path) {
+        // Open the directory behind the mount point or junction and read its on-volume identity.
+        using (var handle = CreateFile(path, 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+            FileInformation info;
+            if (handle.IsInvalid || !GetFileInformationByHandle(handle, out info)) throw new Win32Exception();
+            return info;
+        }
+    }
+    private static bool SamePackageRoot(string observed, string registered) {
+        if (String.Equals(observed, registered, StringComparison.OrdinalIgnoreCase)) return true;
+        var a = PackageDirectory(observed);
+        var b = PackageDirectory(registered);
+        return (a.Attributes & b.Attributes & 0x10) != 0 && (a.FileHigh != 0 || a.FileLow != 0) &&
+            a.Volume == b.Volume && a.FileHigh == b.FileHigh && a.FileLow == b.FileLow;
+    }
+
     private static int Manifest(string file) {
-        string root = Path.GetDirectoryName(Path.GetDirectoryName(Path.GetFullPath(file)));
+        string appDirectory = Path.GetDirectoryName(Path.GetFullPath(file));
+        string observedRoot = Path.GetDirectoryName(appDirectory);
         int length = 32768;
         var installed = new StringBuilder(length);
         try {
-            int registration = GetPackagePathByFullName(Path.GetFileName(root), ref length, installed);
+            int registration = GetPackagePathByFullName(Path.GetFileName(observedRoot), ref length, installed);
             // Missing/invalid package identity is conclusive. Only an unavailable registry lookup permits fallback.
             if (registration == 2 || registration == 3 || registration == 87 || registration == 1168 ||
                 registration == 15601 || registration == 15700) return 0;
             if (registration != 0) return 3;
-            if (!String.Equals(root, installed.ToString(), StringComparison.OrdinalIgnoreCase)) return 0;
+            string root = installed.ToString();
+            if (!SamePackageRoot(observedRoot, root)) return 0;
+            string registeredFile = Path.Combine(root, Path.GetFileName(appDirectory), Path.GetFileName(file));
             var document = new XmlDocument { XmlResolver = null };
             var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = 4 * 1024 * 1024 };
             using (var stream = File.OpenRead(Path.Combine(root, "AppxManifest.xml")))
@@ -195,7 +249,7 @@ internal static class DesktopWindows {
             foreach (XmlElement app in apps) {
                 string executable = app.GetAttribute("Executable");
                 if (executable.Length == 0 || Path.IsPathRooted(executable) ||
-                    !String.Equals(Path.GetFullPath(Path.Combine(root, executable)), file, StringComparison.OrdinalIgnoreCase)) continue;
+                    !String.Equals(Path.GetFullPath(Path.Combine(root, executable)), registeredFile, StringComparison.OrdinalIgnoreCase)) continue;
                 if (match != null) return 0;
                 match = app;
             }
@@ -203,6 +257,7 @@ internal static class DesktopWindows {
             if (match != null) Console.Write(match.GetAttribute("Id"));
             return 0;
         } catch (XmlException) { return 0; }
+        catch (Win32Exception) { return 3; }
         catch (IOException) { return 3; }
         catch (UnauthorizedAccessException) { return 3; }
         catch (EntryPointNotFoundException) { return 3; }
@@ -275,6 +330,11 @@ internal static class DesktopWindows {
             if (args.Length == 1 && args[0] == "boot") { Boot(); return 0; }
             if (args.Length == 2 && args[0] == "publisher") { Publisher(args[1]); return 0; }
             if (args.Length == 2 && args[0] == "manifest") return Manifest(args[1]);
+            if (args.Length == 2 && args[0] == "package-roots") return PackageRoots(args[1]);
+            if (args.Length == 3 && args[0] == "same-package-root") {
+                Console.Write(SamePackageRoot(args[1], args[2]) ? "true" : "false");
+                return 0;
+            }
             if (args.Length == 2 && args[0] == "version") {
                 Console.Write(FileVersionInfo.GetVersionInfo(args[1]).ProductVersion);
                 return 0;
@@ -320,6 +380,39 @@ internal static class DesktopWindows {
             }, IntPtr.Zero)) return sent > 0 ? 3 : 2;
             if (sent == 0) return denied ? 5 : 4;
             var watch = Stopwatch.StartNew();
+            // Give normal window-close apps a moment to exit; if a tray-resident desktop
+            // hid all of its windows without exiting, ask it to close via ENDSESSION_CLOSEAPP.
+            foreach (int pid in roots) {
+                uint slice = (uint)Math.Max(0, 400 - watch.ElapsedMilliseconds);
+                WaitForSingleObject(pinned[pid], slice);
+            }
+            foreach (int pid in roots) {
+                if (WaitForSingleObject(pinned[pid], 0) != 258) continue;
+                bool anyVisible = false;
+                IntPtr primary = IntPtr.Zero, fallback = IntPtr.Zero;
+                EnumWindows(delegate(IntPtr hwnd, IntPtr data) {
+                    int ownerPid; GetWindowThreadProcessId(hwnd, out ownerPid);
+                    if (ownerPid == pid && GetWindow(hwnd, 4) == IntPtr.Zero) {
+                        var name = new StringBuilder(80); GetClassName(hwnd, name, name.Capacity);
+                        string cls = name.ToString();
+                        if (cls.StartsWith("Chrome_WidgetWin_", StringComparison.Ordinal)) {
+                            if (IsWindowVisible(hwnd)) anyVisible = true;
+                            if (cls == "Chrome_WidgetWin_1" && primary == IntPtr.Zero) primary = hwnd;
+                            else if (fallback == IntPtr.Zero) fallback = hwnd;
+                        }
+                    }
+                    return true;
+                }, IntPtr.Zero);
+                IntPtr target = primary != IntPtr.Zero ? primary : fallback;
+                if (!anyVisible && target != IntPtr.Zero) {
+                    IntPtr allowed, closed;
+                    if (SendMessageTimeout(target, 0x0011, IntPtr.Zero, new IntPtr(1), 0x0002, 3000, out allowed) == IntPtr.Zero)
+                        return Marshal.GetLastWin32Error() == 5 ? 5 : 3;
+                    if (allowed == IntPtr.Zero) return 3;
+                    if (SendMessageTimeout(target, 0x0016, new IntPtr(1), new IntPtr(1), 0x0002, 5000, out closed) == IntPtr.Zero)
+                        return Marshal.GetLastWin32Error() == 5 ? 5 : 3;
+                }
+            }
             foreach (var handle in pinned.Values)
                 if (WaitForSingleObject(handle, (uint)Math.Max(0, 8000 - watch.ElapsedMilliseconds)) != 0) return 3;
             // A sandbox may temporarily deny even the minimum handle. Its parent

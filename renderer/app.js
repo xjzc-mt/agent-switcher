@@ -1833,6 +1833,7 @@ new ResizeObserver(([entry])=>{
   const cap=`${columns*max+(columns-1)*gap}px`;
   if(entry.target.style.getPropertyValue('--pool-max-width')!==cap)entry.target.style.setProperty('--pool-max-width',cap);
 }).observe($('workspaceContent'));
+if (window.api?.windowChrome === 'win32-overlay') document.documentElement.dataset.windowChrome = 'win32-overlay';
 applySidebar();
 window.api.onAppUpdateState?.(state => {
   if (state.status !== appUpdateState.status || state.message !== appUpdateState.message) {

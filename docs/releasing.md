@@ -1,6 +1,6 @@
 # 构建与发布
 
-[0.1.1](release-0.1.1.md) 分发 macOS Apple Silicon、Intel 两种 DMG 及 Windows x64 安装程序，并在官网托管 `install.sh` / `install.ps1` 一键安装脚本。版本基线、源码验收和待测环境见[当前待办](当前待办.md)。历史版本资料保留在 [0.1.0](release-0.1.0.md)、[1.0.1](release-1.0.1.md) 与 [1.0.0](release-1.0.0.md)。
+[0.1.1](release-0.1.1.md) 分发 macOS Apple Silicon、Intel 两种 DMG 及 Windows x64 安装程序，并在官网托管 `install.sh` / `install.ps1` 一键安装脚本。历史版本资料保留在 [0.1.0](release-0.1.0.md)、[1.0.1](release-1.0.1.md) 与 [1.0.0](release-1.0.0.md)。
 
 ## 版本与提交
 
@@ -43,9 +43,14 @@ UI 回归使用演示账号。界面发生变化时，先用 `npm run screenshot
 
 ## 发布稳定版
 
-AGS 将 GitHub Release 正文作为纯文本显示在「更新说明」里。正文只写用户能感知的主要变化，每条一句。安装包放在 Release 附件，下载入口、最低系统要求和安装步骤放在 README 与官网，详细变更和验证范围记入该版本的说明文档。
+AGS 将 GitHub Release 正文作为**纯文本**（`.textContent`，`11px` 小视口）显示在应用内「更新说明」里，须严格与仓库版本台账 `docs/release-x.y.z.md` 分层撰写：
 
-1. 为待发布版本新建指向完整提交 SHA 的草稿并运行 `release-build.yml`，待三端安装包与 CI 全绿后执行 `npm run release:sign -- --github-release v0.1.x --publish` 上传 `.signed.json` 与 `SHA256SUMS` 并设为 `Latest`。
+- **主次分明，突出重点**：先提炼本版投入最大、用户感知最强的 2~3 项核心升级置顶（可用 `【重点升级】` / `【问题修复】` 分组），零碎修补合并收尾，禁止按内部 `AGS-xxxx` 工单 1:1 平均缩句平铺。
+- **只写体感收益，禁写内部黑话**：说明「解决了什么卡点 / 带来了什么便利」，严禁堆砌 `DPAPI`、`WMI`、`IPC`、`双文件迁移`、`哈希错峰` 等内部实现词。
+- **适配纯文本短句**：禁用 `**`、链接等 Markdown 语法（避免应用内原样露出符号）；单条控制在 45 字以内，不写多逗号长排比句。
+- **内外职责分离**：安装包放在 Release 附件，下载入口与安装步骤放在 README 与官网，工程溯源（关联单号、技术细节与待真机边界）只记入 `docs/release-x.y.z.md`。
+
+1. 为待发布版本新建指向完整提交 SHA 的草稿并运行 `release-build.yml`；**构建等待期间先将拟定的 GitHub Release 更新说明发给维护者确认重点与措辞**，待三端安装包与 CI 全绿且文案确认后，执行 `npm run release:sign -- --github-release v0.1.x --publish` 上传 `.signed.json` 与 `SHA256SUMS` 并设为 `Latest`。
 2. 核对安装说明和对应提交的 CI，完成安装验收后发布稳定版。正式标签指向已验收的提交。
 3. 匿名访问 Pages 与公开 Release，验证中英文页面的下载、校验与安装。从较旧的受支持版本验证应用内更新。Pages 发布源使用 GitHub Actions。部署完成后核对中英文主页、README 入口与三个安装包链接。
 4. 已发布版本如有安装或凭据问题，保留可追溯的原包并发布新版本。回退账号池须使用目标版本可读取的备份；回退到初始 v1.0.0 时，使用升级前保留的 AGS1 备份。详见[账号管理](account-management.md)。

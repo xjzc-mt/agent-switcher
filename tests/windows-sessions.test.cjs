@@ -72,13 +72,18 @@ test('Windows restarts the registered Codex desktop and waits for its backend wh
   const family = 'OpenAI.Codex_2p2nqsd0c76g0';
   const file = path.join(root, 'WindowsApps', 'OpenAI.Codex_26.0.0_x64__2p2nqsd0c76g0', 'app', 'ChatGPT.exe');
   fs.mkdirSync(path.dirname(file), {recursive:true}); fs.writeFileSync(file, 'desktop');
-  const manifest = path.join(path.dirname(path.dirname(file)), 'AppxManifest.xml');
+  const packageRoot = path.dirname(path.dirname(file));
+  const manifest = path.join(packageRoot, 'AppxManifest.xml');
   fs.writeFileSync(manifest, 'fixture');
+  const otherRoot = path.join(root, 'unrelated', path.basename(packageRoot));
+  const alias = path.join(root, 'registered alias');
+  fs.mkdirSync(otherRoot, {recursive:true});
+  fs.symlinkSync(packageRoot, alias, 'junction');
   const app = { pid:90, created:'133820340000000001', ownerKnown:true, file };
   const terminal = { pid:75, created:'133820340000000002', ownerKnown:true, file:path.join(root,'bin','codex.exe') };
   const other = { ...app, pid:81, file:file.replace('2p2nqsd0c76g0','anotherpublisher').replace('ChatGPT.exe','Codex.exe') };
   const renderer = { pid:94, parent:90, created:'133820340000000004', ownerKnown:false, file:null };
-  let running = [renderer,app,terminal,other], registered = '', manifestUnreadable = false;
+  let running = [renderer,app,terminal,other], registered = '', manifestUnreadable = false, fallbackRoot = otherRoot;
   let closes = 0, manifests = 0, fallbacks = 0;
   t.mock.method(windows,'desktopCandidates',async () => running);
   t.mock.method(require('../dist/windows-helper'),'windowsHelper',() => 'desktop-helper');
@@ -86,11 +91,17 @@ test('Windows restarts the registered Codex desktop and waits for its backend wh
     if (exe !== 'desktop-helper') {
       assert.match(exe,/powershell\.exe$/i);
       assert.equal(opts.env.AGS_DESKTOP_FILE,file); assert.equal(opts.env.AGS_CODEX_FAMILY,family);
-      assert.equal(opts.timeout,10000); fallbacks++; return callback(null,registered);
+      assert.equal(opts.env.AGS_CODEX_PACKAGE,path.basename(packageRoot));
+      assert.equal(opts.timeout,10000); fallbacks++;
+      return callback(null,JSON.stringify({root:fallbackRoot,id:registered}));
     }
     if (args[0] === 'manifest') {
       manifests++; assert.deepEqual(args,['manifest',file]);
       return manifestUnreadable ? callback(Object.assign(new Error(),{code:3})) : callback(null,registered);
+    }
+    if (args[0] === 'same-package-root') {
+      assert.deepEqual(args,['same-package-root',packageRoot,fallbackRoot]);
+      return callback(null,String(fs.realpathSync.native(packageRoot) === fs.realpathSync.native(fallbackRoot)));
     }
     if (args[0] === 'processes') {
       assert.deepEqual(args,['processes']);
@@ -131,8 +142,13 @@ test('Windows restarts the registered Codex desktop and waits for its backend wh
   running = [renderer,app]; await clients.quitClients(await clients.runningClients('codex'));
   assert.deepEqual([manifests, fallbacks], [previousManifests,0]);
   fs.appendFileSync(manifest, 'updated'); manifestUnreadable = true;
-  running = [renderer,app]; await clients.quitClients(await clients.runningClients('codex'));
-  assert.deepEqual([manifests, fallbacks], [previousManifests+1,1]);
+  running = [renderer,app];
+  const priorCloses = closes;
+  await assert.rejects(clients.quitClients(await clients.runningClients('codex')), /启动项/);
+  assert.equal(closes, priorCloses);
+  fallbackRoot = alias;
+  await clients.quitClients(await clients.runningClients('codex'));
+  assert.deepEqual([closes, manifests, fallbacks], [priorCloses+1,previousManifests+2,2]);
   running = [app,terminal];
   const reopenConfirmed = await clients.runningClients('codex');
   running = [terminal,other]; // The user quit during the confirmation dialog.
@@ -146,6 +162,20 @@ test('Windows restarts the registered Codex desktop and waits for its backend wh
   assert.deepEqual(await clients.runningClients('codex'), []); // A CLI by itself has no desktop windows.
   fs.writeFileSync(path.join(resources, 'app.asar'), 'desktop');
   assert.deepEqual(await clients.runningClients('codex'), ['Codex']);
+});
+
+test('Windows native package identity accepts junctions and rejects distinct directories with the same name', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ags-package-root-'));
+  t.after(() => fs.rmSync(root, { recursive:true, force:true }));
+  const registered = path.join(root,'registered','package'), other = path.join(root,'other','package');
+  const alias = path.join(root,'relocated','package');
+  for (const dir of [registered, other, path.dirname(alias)]) fs.mkdirSync(dir, {recursive:true});
+  fs.symlinkSync(registered, alias, 'junction');
+  const matches = candidate => windows.desktopCommand(['same-package-root',candidate,registered]);
+  assert.equal(await matches(alias),'true');
+  assert.equal(await matches(other),'false');
 });
 
 test('Windows live session detection excludes a local isolated query and propagates an unknown inventory', async t => {
