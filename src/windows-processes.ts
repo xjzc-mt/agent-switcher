@@ -33,16 +33,26 @@ function currentUser(rows: WindowsProcess[]): WindowsProcess[] {
   return rows;
 }
 
-export async function windowsCodexProcesses(): Promise<number[]> {
-  return currentUser(await userProcesses(codexNames)).map(row => row.pid);
-}
-
-export function sharedWindowsAntigravityPids(rows: WindowsProcess[], isolated: ReadonlySet<number>): number[] {
+function excludeIsolatedTree(rows: WindowsProcess[], isolated: ReadonlySet<number>): Set<number> {
   const excluded = new Set(isolated);
   for (let count = -1; count !== excluded.size;) {
     count = excluded.size;
     for (const row of rows) if (excluded.has(row.parent)) excluded.add(row.pid);
   }
+  return excluded;
+}
+
+export function sharedWindowsCodexPids(rows: WindowsProcess[], isolated: ReadonlySet<number>): number[] {
+  const excluded = excludeIsolatedTree(rows, isolated);
+  return currentUser(rows.filter(row => !excluded.has(row.pid))).map(row => row.pid);
+}
+
+export async function windowsCodexProcesses(isolated: ReadonlySet<number> = new Set()): Promise<number[]> {
+  return sharedWindowsCodexPids(await userProcesses(codexNames), isolated);
+}
+
+export function sharedWindowsAntigravityPids(rows: WindowsProcess[], isolated: ReadonlySet<number>): number[] {
+  const excluded = excludeIsolatedTree(rows, isolated);
   return currentUser(rows.filter(row => {
     if (excluded.has(row.pid)) return false;
     if (!/^language_server/i.test(row.name)) return true;

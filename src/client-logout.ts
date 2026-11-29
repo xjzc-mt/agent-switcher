@@ -15,7 +15,7 @@ export function logoutSupport(agent: BaseAgent): string | undefined {
 
 export async function runningCodexSessions(options: { failClosed?: boolean } = {}): Promise<number[]> {
   if (process.platform === 'win32') {
-    const pids = await windowsCodexProcesses();
+    const pids = await windowsCodexProcesses(isolatedCodexPids);
     return pids.filter(pid => !isolatedCodexPids.has(pid));
   }
   if (process.platform !== 'darwin') {

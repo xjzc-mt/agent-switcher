@@ -180,6 +180,11 @@ test('Windows native package identity accepts junctions and rejects distinct dir
 
 test('Windows live session detection excludes a local isolated query and propagates an unknown inventory', async t => {
   asWindows(t);
+  assert.deepEqual(windows.sharedWindowsCodexPids([
+    { pid: 202, parent: 201, name: 'codex.exe', file: null, created: '133820340000000001', ownerKnown: true },
+    { pid: 203, parent: 202, name: 'codex-app-server.exe', file: null, created: '133820340000000002', ownerKnown: true },
+    { pid: 204, parent: 80, name: 'codex.exe', file: null, created: '133820340000000003', ownerKnown: true },
+  ], new Set([201])), [204]);
   const inventory = t.mock.method(windows, 'windowsCodexProcesses', async () => [201,202]);
   isolatedCodexPids.add(201);
   t.after(() => isolatedCodexPids.delete(201));
