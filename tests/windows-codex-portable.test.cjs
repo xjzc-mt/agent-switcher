@@ -12,6 +12,10 @@ function login(generation, expiry) {
 }
 
 if (process.argv[2] === 'rpc-fixture') {
+  if (process.argv[3] === 'job') {
+    process.on('exit', code => fs.writeFileSync(path.join(process.env.CODEX_HOME, '.ags-win-drained-' + process.pid), String(code ?? 0)));
+    process.stdin.on('end', () => process.exit(0));
+  }
   const file = path.join(process.env.CODEX_HOME, 'auth.json');
   let auth = JSON.parse(fs.readFileSync(file, 'utf8'));
   require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
@@ -73,16 +77,22 @@ if (process.argv[2] === 'rpc-fixture') {
     'LocalCache', 'Local', 'OpenAI', 'Codex', 'bin', '8aaf1547b825b104', 'codex.exe');
   fs.mkdirSync(path.dirname(cli), { recursive: true });
   fs.writeFileSync(cli, 'fixture');
+  t.mock.method(require('../dist/antigravity-windows'), 'createPrivateWindowsQuotaDirectory', dir => fs.mkdirSync(dir, { mode: 0o700 }));
   const cp = require('node:child_process'), spawn = cp.spawn;
   t.mock.method(cp, 'spawn', (binary, args, options) => {
-    assert.equal(binary, cli);
-    assert.equal(args[0], 'app-server');
+    const job = args[0] === 'job';
+    assert.equal(job ? args[2] : binary, cli);
+    assert.equal(job ? args[3] : args[0], 'app-server');
     assert.notEqual(options.env.CODEX_HOME, codexAgent.homeDir);
-    return spawn(process.execPath, [__filename, 'rpc-fixture'], options);
+    return spawn(process.execPath, [__filename, 'rpc-fixture', ...(job ? ['job'] : [])], options);
   });
   const status = await accounts.refreshAccount(codexAgent, name, true);
   assert.equal(status.quota?.primaryWindow?.usedPercent, 18, status.extra);
   assert.equal(JSON.parse(fs.readFileSync(live)).tokens.refresh_token, 'renewed');
   assert.deepEqual(readCredentialFile(file), fs.readFileSync(live));
   assert.equal(store.getActiveProfile('codex'), name);
+  if (typeof process.getuid !== 'function') {
+    const tempParent = path.join(process.env.LOCALAPPDATA, 'AGS-Temp');
+    for (const sub of fs.readdirSync(tempParent)) assert.deepEqual(fs.readdirSync(path.join(tempParent, sub)), []);
+  }
 });

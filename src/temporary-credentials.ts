@@ -102,10 +102,12 @@ export function groupHasLiveWriters(pgid: number): boolean {
     return states.some(state => !state.startsWith('Z'));
   } catch { return true; }
 }
-function writersRemain(owner: Owner): boolean {
+function writersRemain(owner: Owner, directory?: string): boolean {
   // On Windows a dead direct child does not prove its descendants have stopped.
   if (earlierWindowsBoot(owner.windowsBoot, boot)) return false;
-  return owner.launching || owner.processes.some(p => !p.jobDrained && (!p.group || groupHasLiveWriters(p.pid)));
+  return owner.launching || owner.processes.some(p => !p.jobDrained &&
+    !(directory && !p.group && windowsQuotaReceipt(directory, p.pid) !== undefined) &&
+    (!p.group || groupHasLiveWriters(p.pid)));
 }
 
 function ownerStillRunning(owner: Owner): boolean {
@@ -195,7 +197,8 @@ export function createTemporaryCredentials(purpose: Purpose, options: { store?: 
   if (!directoryIsOwned(parent)) throw new Error('临时凭据目录不安全');
   fs.chmodSync(parent, 0o700);
   const directory = path.join(parent, `${options.store ? '.import' : `ags-${purpose}`}-${randomUUID()}`);
-  if (process.platform === 'win32' && purpose === 'agy-quota') createPrivateWindowsQuotaDirectory(directory);
+  if (process.platform === 'win32' && (purpose === 'agy-quota' || (purpose === 'quota' && typeof process.getuid !== 'function')))
+    createPrivateWindowsQuotaDirectory(directory);
   else fs.mkdirSync(directory, { mode: 0o700 });
   const owner: Owner = { version: 1, pid: process.pid, nonce: randomUUID(), launching: false, processes: [], windowsBoot: boot };
   try { writeOwner(directory, owner); }
@@ -228,6 +231,10 @@ export async function drainTemporaryProcessGroup(child: ChildProcess, graceMs = 
 }
 
 /** Callers launch POSIX children with detached:true so descendants share a tracked group. */
+export function hasTemporaryOwner(directory: string): boolean {
+  return owned.has(directory);
+}
+
 export function withTemporaryProcess<T extends ChildProcess>(directory: string, launch: () => T): T {
   const owner = owned.get(directory);
   if (!owner) return launch(); // Also used with externally supplied homes by protocol tests.
@@ -362,7 +369,7 @@ export function pendingCodexQuota(identity: string, token: string, original: Buf
   return quotaRoots(prefix).flatMap(parent => matchingPending(parent, prefix, refreshDigest(prefix, identity, token), digest)).map(({ directory, record }) => {
     const check = () => {
       if (JSON.stringify(readOwner(directory)) !== JSON.stringify(record)) throw new PendingQuotaConflict();
-      if (writersRemain(record) || (ownerStillRunning(record) &&
+      if (writersRemain(record, directory) || (ownerStillRunning(record) &&
           !(record.recoveryDigest && owned.get(directory)?.nonce === record.nonce))) throw new PendingQuotaConflict(false);
     };
     check();
@@ -371,11 +378,11 @@ export function pendingCodexQuota(identity: string, token: string, original: Buf
       error.message += ` 恢复副本保留在 ${directory}`;
       throw error;
     }
-    if (process.platform === 'win32' ? !trustedWindowsQuotaDirectory(directory, true) :
-        [path.dirname(directory), directory].some(dir => fs.lstatSync(dir).mode & 0o077)) throw new PendingQuotaConflict();
     if (!codexRecoveryFile(path.join(directory, marker))) throw new PendingQuotaConflict();
     const output = codexRecoveryFile(path.join(directory, 'auth.json'));
     if (record.recoveryDigest && (!output || record.recoveryDigest !== bytesDigest(output))) throw new PendingQuotaConflict();
+    if (output && !original.equals(output) && (process.platform === 'win32' ? !trustedWindowsQuotaDirectory(directory, true) :
+        [path.dirname(directory), directory].some(dir => fs.lstatSync(dir).mode & 0o077))) throw new PendingQuotaConflict();
     return { directory, output, alreadyStored: record.recoveryDigest === digest,
       exactInput: record.inputDigest && (record.inputDigest === bytesDigest(original) || (!!revision && record.inputRevision === revision)),
       matchesInput: (bytes: Buffer, version?: string) => (!!version && record.inputRevision === version) || record.inputDigest === bytesDigest(bytes),
@@ -632,7 +639,7 @@ export function releaseTemporaryCredentials(directory: string): boolean {
     const owner = owned.get(directory);
     if (!owner || readOwner(directory)?.nonce !== owner.nonce) return false;
     const file = quotaIntentFile(owner);
-    if ((file || (owner.pendingCommit && process.platform !== 'win32')) && writersRemain(owner)) return false;
+    if ((file || (owner.pendingCommit && process.platform !== 'win32')) && writersRemain(owner, directory)) return false;
     const released = { ...owner, pendingCommit: false };
     writeOwner(directory, released);
     owned.set(directory, released);
@@ -653,7 +660,7 @@ export function removeTemporaryCredentials(directory: string): boolean {
       owned.delete(directory); return true;
     }
     const owner = readOwner(directory);
-    if (!owner || owner.nonce !== expected.nonce || owner.pendingCommit || writersRemain(owner)) return false;
+    if (!owner || owner.nonce !== expected.nonce || owner.pendingCommit || writersRemain(owner, directory)) return false;
     fs.rmSync(directory, { recursive: true });
     owned.delete(directory);
     return true;
@@ -674,7 +681,7 @@ export function reapTemporaryCredentials(): { removed: string[]; retained: strin
       const directory = path.join(parent, name);
       try {
         const owner = readOwner(directory);
-        if (!owner || owner.pendingCommit || ownerStillRunning(owner) || writersRemain(owner)) {
+        if (!owner || owner.pendingCommit || ownerStillRunning(owner) || writersRemain(owner, directory)) {
           result.retained.push(directory); continue;
         }
         fs.rmSync(directory, { recursive: true });

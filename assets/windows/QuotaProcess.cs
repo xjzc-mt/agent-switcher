@@ -443,7 +443,7 @@ internal static class QuotaProcess {
         return 125;
     }
     // 0/1 = official job drained, 124 = CLI never started, 125 = unconfirmed.
-    static int Run(string[] args, Process parent, Memory mem, bool isolated, string cwd, ref bool started) {
+    static int Run(string[] args, Process parent, Memory mem, bool isolated, bool jobOnly, string cwd, ref bool started) {
         using (WindowsIdentity user = isolated ? WindowsIdentity.GetCurrent(TokenAccessLevels.Query | TokenAccessLevels.Duplicate |
             TokenAccessLevels.AssignPrimary | TokenAccessLevels.AdjustDefault) : null)
         using (SafeFileHandle job = CreateJobObject(IntPtr.Zero, IntPtr.Zero))
@@ -453,7 +453,7 @@ internal static class QuotaProcess {
             Check(!job.IsInvalid);
             // The shared headless command renews through native storage. Its browser opener
             // launches rundll32; keep the CLI as the only process in this job.
-            JobLimits limits = new JobLimits { Flags = isolated ? 0x2000U : 0x2008U, ProcessLimit = isolated ? 0U : 1U };
+            JobLimits limits = new JobLimits { Flags = (isolated || jobOnly) ? 0x2000U : 0x2008U, ProcessLimit = (isolated || jobOnly) ? 0U : 1U };
             Check(SetInformationJobObject(job, 9, ref limits, Size<JobLimits>()));
             string stopFile;
             using (Process self = Process.GetCurrentProcess())
@@ -514,15 +514,15 @@ internal static class QuotaProcess {
         bool started = false;
         try {
             if (args.Length < 3 || !Path.IsPathRooted(args[2])) return 124;
-            bool isolated = args[0] == "isolated";
-            if (!isolated && args[0] != "shared") return 124;
+            bool isolated = args[0] == "isolated", jobOnly = args[0] == "job";
+            if (!isolated && !jobOnly && args[0] != "shared") return 124;
             using (Process parent = Process.GetProcessById(int.Parse(args[1])))
             using (Process self = Process.GetCurrentProcess())
             using (Memory mem = new Memory()) {
                 // Keep a handle to the original AGS instance across PID reuse.
                 if (parent.Handle == IntPtr.Zero || parent.StartTime > self.StartTime || parent.HasExited) return 124;
                 string cwd = isolated ? Path.Combine(Environment.CurrentDirectory, "cli-home") : Environment.CurrentDirectory;
-                return Run(args, parent, mem, isolated, cwd, ref started);
+                return Run(args, parent, mem, isolated, jobOnly, cwd, ref started);
             }
         } catch (Exception e) {
             var native = e as Win32Exception;
@@ -535,7 +535,7 @@ internal static class QuotaProcess {
         AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling", false);
         AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
         int result = Launch(args);
-        if (args.Length == 0 || args[0] != "isolated" || result == 125) return result;
+        if (args.Length == 0 || (args[0] != "isolated" && args[0] != "job") || result == 125) return result;
         // A killed Windows process may also exit with 1. Only the unrestricted launcher
         // can create a receipt in this directory outside the CLI's writable home.
         try {

@@ -120,7 +120,9 @@ test('Windows installs Mac personal credentials using exact bytes and rolls back
 });
 
 test('Windows window chrome and initial height adapt to display work area', () => {
-  const { initialWindowHeight, windowChromeOptions } = require('../dist/window-layout');
+  const { initialWindowWidth, initialWindowHeight, windowChromeOptions } = require('../dist/window-layout');
+  assert.equal(initialWindowWidth('win32'), 858);
+  assert.equal(initialWindowWidth('darwin'), 840);
   assert.deepEqual(windowChromeOptions('win32'), {
     titleBarStyle: 'hidden',
     titleBarOverlay: { color: '#ffffff', symbolColor: '#172033', height: 51 },
@@ -134,4 +136,21 @@ test('Windows window chrome and initial height adapt to display work area', () =
   assert.equal(initialWindowHeight('win32', 1392), 700);
   assert.equal(initialWindowHeight('darwin', 1400), 700);
   assert.equal(initialWindowHeight('darwin', 720), 640);
+});
+
+test('Windows Codex temporary quota process drains its kernel job and removes the directory immediately', {
+  skip: process.platform !== 'win32',
+}, async () => {
+  const temp = require('../dist/temporary-credentials');
+  const { startCodexProcess } = require('../dist/codex-process');
+  const dir = temp.createTemporaryCredentials('quota');
+  const seen = [];
+  const server = startCodexProcess(process.execPath, dir, {
+    onMessage: m => seen.push(m),
+    onError: err => assert.fail('unexpected start error: ' + err),
+    onClose() {},
+  });
+  await server.stop(50);
+  assert.equal(temp.releaseTemporaryCredentials(dir), true);
+  assert.equal(fs.existsSync(dir), false);
 });

@@ -16,7 +16,7 @@ import { atomicWrite } from './utils';
 import { readSettings, saveSettings } from './settings';
 import { randomUUID } from 'crypto';
 import { installApplicationMenu } from './application-menu';
-import { minimumWidth, defaultWidth, updateWindowSidebarLayout, initialWindowHeight, windowChromeOptions } from './window-layout';
+import { minimumWidth, updateWindowSidebarLayout, initialWindowWidth, initialWindowHeight, windowChromeOptions } from './window-layout';
 import { openPrivateBrowser } from './private-browser';
 import { CODEX_CLEANUP_PROMPT } from './cleanup-prompt';
 import { maintainCredentialStorage } from './storage-maintenance';
@@ -93,7 +93,7 @@ function createWindow(show = true) {
   mainWindow = new BrowserWindow({
     show,
     paintWhenInitiallyHidden: false,
-    width: defaultWidth,
+    width: initialWindowWidth(process.platform),
     height: initialWindowHeight(process.platform, workAreaHeight),
     center: true,
     minWidth: minimumWidth(152),

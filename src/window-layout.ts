@@ -18,6 +18,10 @@ export function updateWindowSidebarLayout(window: BrowserWindow | null, collapse
   return { minWidth, minHeight: 620 };
 }
 
+export function initialWindowWidth(platform: NodeJS.Platform): number {
+  return platform === 'win32' ? defaultWidth + 18 : defaultWidth;
+}
+
 export function initialWindowHeight(platform: NodeJS.Platform, workAreaHeight?: number): number {
   if (!Number.isFinite(workAreaHeight) || workAreaHeight! <= 0) return 700;
   const target = platform === 'win32' ? Math.round(workAreaHeight! * 0.62) : workAreaHeight! - 80;

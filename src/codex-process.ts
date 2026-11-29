@@ -3,7 +3,9 @@ import { createInterface } from 'readline';
 import path from 'node:path';
 import os from 'node:os';
 import { windowsCodexFileIssue } from './codex-file-auth';
-import { drainTemporaryProcessGroup, stopTemporaryProcess, withTemporaryProcess } from './temporary-credentials';
+import { confirmWindowsQuotaExit, drainTemporaryProcessGroup, hasTemporaryOwner, stopTemporaryProcess, withTemporaryProcess } from './temporary-credentials';
+import { windowsHelper } from './windows-helper';
+import { stopWindowsQuota } from './windows-usage';
 
 export const isolatedCodexPids = new Set<number>();
 
@@ -34,17 +36,23 @@ export function startCodexProcess(binary: string, home: string, handlers: Handle
     if (isolatedVariables.has(key.toUpperCase())) delete env[key];
   }
   env.CODEX_HOME = home;
-  const child = withTemporaryProcess(home, () => spawn(binary, ['app-server', '-c', 'cli_auth_credentials_store="file"'], {
-    cwd: home, env, detached: process.platform !== 'win32', windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
-  }));
+  const windowsJob = process.platform === 'win32' && typeof process.getuid !== 'function' && hasTemporaryOwner(home);
+  const child = withTemporaryProcess(home, () => windowsJob
+    ? spawn(windowsHelper('AgySandbox'), ['job', String(process.pid), binary, 'app-server', '-c', 'cli_auth_credentials_store="file"'], {
+        cwd: home, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+      })
+    : spawn(binary, ['app-server', '-c', 'cli_auth_credentials_store="file"'], {
+        cwd: home, env, detached: process.platform !== 'win32', windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+      }));
   if (handlers.onSpawn) child.once('spawn', handlers.onSpawn);
   if (child.pid) isolatedCodexPids.add(child.pid);
   let closing = false, closed = false, drainGraceMs = 200;
   let terminate: NodeJS.Timeout | undefined, kill: NodeJS.Timeout | undefined;
-  const stopped = new Promise<void>(resolve => child.once('close', () => {
+  const stopped = new Promise<void>(resolve => child.once('close', code => {
     if (child.pid) isolatedCodexPids.delete(child.pid);
     closed = true;
     clearTimeout(terminate); clearTimeout(kill);
+    if (windowsJob) confirmWindowsQuotaExit(home, child, code);
     void drainTemporaryProcessGroup(child, drainGraceMs).finally(() => {
       handlers.onClose();
       resolve();
@@ -68,7 +76,7 @@ export function startCodexProcess(binary: string, home: string, handlers: Handle
         drainGraceMs = graceMs;
         // Wait for close so callers can read credentials flushed after stdin EOF.
         child.stdin.end();
-        terminate = setTimeout(() => stopTemporaryProcess(child), graceMs);
+        terminate = setTimeout(() => windowsJob ? stopWindowsQuota(home, child) : stopTemporaryProcess(child), graceMs);
         kill = setTimeout(() => stopTemporaryProcess(child, 'SIGKILL'), Math.min(1500, Math.max(graceMs + 300, 400)));
       }
       return stopped;
