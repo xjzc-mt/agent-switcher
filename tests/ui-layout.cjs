@@ -5,7 +5,7 @@ module.exports = suite(
   { width: 1120, height: 740 },
   async ({ window: w, run, until, load, pause, capture }) => {
     const close=()=>run(`{const d=document.querySelector('dialog[open]');d.querySelector('[data-close-dialog]').click();d.dismissAccountDialog();}`);
-    const resize=async(width,height)=>{w.setSize(width,height);const target=w.getContentSize()[0];await until(`innerWidth===${target}&&(()=>{const e=$('workspaceContent'),s=getComputedStyle(e),cw=e.clientWidth-parseFloat(s.paddingLeft)-parseFloat(s.paddingRight),c=Math.max(1,Math.floor((cw+8)/188));return e.style.getPropertyValue('--pool-max-width')===\`\${c*208+(c-1)*8}px\`;})()`);};
+    const resize=async(width,height)=>{w.setSize(width,height);const [tw,th]=w.getContentSize();await until(`innerWidth===${tw}&&innerHeight===${th}&&(()=>{const e=$('workspaceContent'),s=getComputedStyle(e),cw=e.clientWidth-parseFloat(s.paddingLeft)-parseFloat(s.paddingRight),c=Math.max(1,Math.floor((cw+8)/188));return e.style.getPropertyValue('--pool-max-width')===\`\${c*208+(c-1)*8}px\`;})()`);};
 
     await load();
     await run(`localStorage.clear();accountLayout='cards';applySidebar();

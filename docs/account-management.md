@@ -29,7 +29,7 @@ Windows 从原生进程快照检查当前登录会话。AGS 核对桌面主进�
 
 如果 AGS 提示进程可能以管理员身份运行，请先手动退出对应的客户端或终端，再切换账号。若提示辅助组件被拦截，请检查安全软件隔离区或重新安装 AGS。探测超时会记入本机故障报告，切换会停在写入凭据之前。商店版 Codex 优先从安装包清单读取并缓存重开入口。注册路径和进程路径可以使用同一安装目录的不同别名，AGS 会核对目录身份。自定义目录中的桌面应用会核验发布者签名。
 
-Antigravity 的短凭据保存到当前用户的 Windows 凭据管理器。完整凭据超过 2,560 字节时，切换流程会请求确认，将桌面和 CLI 的两份官方登录文件分别写入并核对。备用账号的官方 CLI 使用单次查询专用的 Windows 受限令牌、`%LOCALAPPDATA%\AgentSwitcher-Temp` 下的隔离主目录与 `%LOCALAPPDATA%\AgentSwitcher-QuotaCLI` 只读程序缓存，可沿用用户配置的本机回环代理。只有 Job 内所有写入进程结束且回执已核对，AGS 才接受续期结果。[Windows 凭据大小限制](https://learn.microsoft.com/en-us/windows/win32/api/wincred/ns-wincred-credentialw)
+Antigravity 的短凭据保存到当前用户的 Windows 凭据管理器。完整凭据超过 2,560 字节时，切换流程会请求确认，将桌面和 CLI 的两份官方登录文件分别写入并核对。备用账号的官方 CLI 使用单次查询专用的 Windows 受限令牌、`%LOCALAPPDATA%\AGS-Temp` 下的隔离主目录与 `%LOCALAPPDATA%\AgentSwitcher-QuotaCLI` 只读程序缓存，可沿用用户配置的本机回环代理。只有 Job 内所有写入进程结束且回执已核对，AGS 才接受续期结果。[Windows 凭据大小限制](https://learn.microsoft.com/en-us/windows/win32/api/wincred/ns-wincred-credentialw)
 
 新建或改名时统一检查 Windows 保留名、非法字符和尾点。旧 macOS/Linux 账号仍可使用并改名；旧备份中的不兼容名称可在导入预览中修正，再确认恢复。[Windows 文件命名](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file)
 
