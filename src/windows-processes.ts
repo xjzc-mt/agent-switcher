@@ -14,7 +14,7 @@ export function windowsProcessError(error?: unknown, message = '无法读取 Win
   return failure;
 }
 
-export interface WindowsProcess { pid: number; parent: number; name: string; file: string | null; created: string; ownerKnown: boolean }
+export interface WindowsProcess { pid: number; parent: number; name: string; file: string | null; created: string; ownerKnown: boolean; hasWindow?: boolean }
 export const codexNames = ['codex.exe', 'codex-cli.exe', 'codex-app-server.exe', 'codex-x86_64-pc-windows-msvc.exe', 'codex-aarch64-pc-windows-msvc.exe'];
 
 export async function userProcesses(names: string[] = []): Promise<WindowsProcess[]> {
@@ -23,7 +23,8 @@ export async function userProcesses(names: string[] = []): Promise<WindowsProces
     const rows: unknown = JSON.parse(output);
     if (!Array.isArray(rows) || !rows.every(row => Number.isSafeInteger(row?.pid) && row.pid > 0 &&
       Number.isSafeInteger(row.parent) && row.parent >= 0 && typeof row.name === 'string' && typeof row.created === 'string' && /^(?:\d{16,19})?$/.test(row.created) &&
-      typeof row.ownerKnown === 'boolean' && (row.file === null || typeof row.file === 'string'))) throw new Error();
+      typeof row.ownerKnown === 'boolean' && (row.hasWindow === undefined || typeof row.hasWindow === 'boolean') &&
+      (row.file === null || typeof row.file === 'string'))) throw new Error();
     return rows;
   } catch (error) { throw windowsProcessError(error); }
 }

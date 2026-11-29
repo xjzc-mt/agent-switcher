@@ -112,9 +112,25 @@ internal static class DesktopWindows {
         }
         return text.Append('"').ToString();
     }
+    private static HashSet<int> WindowOwners() {
+        var pids = new HashSet<int>();
+        EnumWindows(delegate(IntPtr hwnd, IntPtr data) {
+            if (GetWindow(hwnd, 4) == IntPtr.Zero) {
+                var name = new StringBuilder(80);
+                if (GetClassName(hwnd, name, name.Capacity) > 0 &&
+                    name.ToString().StartsWith("Chrome_WidgetWin_", StringComparison.Ordinal)) {
+                    int pid; GetWindowThreadProcessId(hwnd, out pid);
+                    if (pid > 0) pids.Add(pid);
+                }
+            }
+            return true;
+        }, IntPtr.Zero);
+        return pids;
+    }
     private static void Processes(string[] args) {
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         for (int i = 1; i < args.Length; i++) names.Add(args[i]);
+        var windowed = WindowOwners();
         var rows = new List<string>();
         Dictionary<int, SystemProcess> restricted = null;
         using (var self = Process.GetCurrentProcess())
@@ -152,9 +168,10 @@ internal static class DesktopWindows {
                         string full = !handle.IsInvalid && QueryFullProcessImageName(handle, 0, file, ref capacity) ? file.ToString() : null;
                         if (full != null && !String.Equals(entry.Name, Path.GetFileName(full), StringComparison.OrdinalIgnoreCase)) continue;
                         rows.Add(String.Format(CultureInfo.InvariantCulture,
-                            "{{\"pid\":{0},\"parent\":{1},\"name\":{2},\"file\":{3},\"created\":\"{4}\",\"ownerKnown\":{5}}}",
+                            "{{\"pid\":{0},\"parent\":{1},\"name\":{2},\"file\":{3},\"created\":\"{4}\",\"ownerKnown\":{5},\"hasWindow\":{6}}}",
                             entry.Pid, entry.Parent, JsonString(entry.Name), JsonString(full),
-                            born > 0 ? born.ToString(CultureInfo.InvariantCulture) : "", owner != null ? "true" : "false"));
+                            born > 0 ? born.ToString(CultureInfo.InvariantCulture) : "", owner != null ? "true" : "false",
+                            windowed.Contains(entry.Pid) ? "true" : "false"));
                     }
                 } while (Process32NextW(snapshot, ref entry));
                 if (Marshal.GetLastWin32Error() != 18) throw new Win32Exception(); // ERROR_NO_MORE_FILES

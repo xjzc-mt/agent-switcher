@@ -34,7 +34,9 @@ test('Windows Antigravity guards shared sessions and only reopens the desktop it
   const desktop = path.join(root, 'custom', 'Antigravity.exe');
   fs.mkdirSync(path.join(path.dirname(desktop), 'resources'), { recursive: true });
   fs.writeFileSync(desktop, 'desktop'); fs.writeFileSync(path.join(root, 'custom', 'resources', 'app.asar'), 'app');
-  const agy = { pid: 65, file: desktop, name:'Antigravity.exe', ownerKnown:true, created:'133820340000000002' };
+  const sidecar = { pid: 61, parent: 60, file: desktop, name:'Antigravity.exe', ownerKnown:true, created:'133820340000000001', hasWindow:false };
+  const agy = { pid: 65, parent: 1, file: desktop, name:'Antigravity.exe', ownerKnown:true, created:'133820340000000002', hasWindow:true };
+  const agyRenderer = { pid: 66, parent: 65, file: desktop, name:'Antigravity.exe', ownerKnown:true, created:'133820340000000003', hasWindow:false };
   let running = [agy], publisher = 'Unrelated company';
   t.mock.method(windows, 'desktopCandidates', async () => running);
   t.mock.method(require('../dist/windows-helper'), 'windowsHelper', () => 'fixture-helper');
@@ -51,6 +53,11 @@ test('Windows Antigravity guards shared sessions and only reopens the desktop it
     assert.equal(file, desktop); assert.deepEqual(args, []);
     const child = new EventEmitter(); child.unref = () => {}; queueMicrotask(() => child.emit('spawn')); return child;
   });
+  running = [sidecar];
+  assert.deepEqual(await clients.runningClients('agy'), []);
+  running = [sidecar, agy, agyRenderer];
+  assert.deepEqual(await require('../dist/windows-desktop').windowsDesktop('Antigravity'), [agy, agyRenderer]);
+  running = [sidecar, agy];
   assert.deepEqual(await clients.runningClients('agy'), ['Antigravity']);
   await assert.rejects(clients.quitClients(['Antigravity']), /安装位置/);
   assert.equal(closes, 0);

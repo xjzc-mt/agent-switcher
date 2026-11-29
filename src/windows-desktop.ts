@@ -51,7 +51,7 @@ function elevatedDesktop(name: Desktop) {
 }
 
 export async function windowsDesktop(name: Desktop) {
-  const rows = (await desktopCandidates(name)).filter(({ file }) => {
+  const candidates = (await desktopCandidates(name)).filter(({ file }) => {
     if (name === 'Antigravity' || !file) return true;
     if (/[\\/]WindowsApps[\\/]/i.test(file)) return isCodexStoreDesktop(file);
     if (path.basename(file).toLowerCase() !== 'codex.exe') return false;
@@ -59,10 +59,20 @@ export async function windowsDesktop(name: Desktop) {
   });
   // A sandbox renderer can hide both its image path and its owner. Only roots
   // need authority to close windows; descendants are observed and waited for.
-  const roots = rootProcesses(rows);
-  if (roots.some(row => !row.ownerKnown)) throw elevatedDesktop(name);
-  if (rows.some(row => !row.created) || roots.some(row => !row.file)) throw windowsProcessError();
-  return rows;
+  const candidateRoots = rootProcesses(candidates);
+  if (candidateRoots.some(row => !row.ownerKnown)) throw elevatedDesktop(name);
+  if (candidates.some(row => !row.created) || candidateRoots.some(row => !row.file)) throw windowsProcessError();
+  // Headless ELECTRON_RUN_AS_NODE sidecars (e.g. agy-node.cmd) share the desktop binary without owning a window.
+  const active = new Set(candidateRoots.filter(row => row.hasWindow !== false).map(row => row.pid));
+  const byPid = new Map(candidates.map(row => [row.pid, row]));
+  for (let count = -1; count !== active.size;) {
+    count = active.size;
+    for (const row of candidates) {
+      const parent = byPid.get(row.parent);
+      if (parent && active.has(parent.pid) && BigInt(parent.created) < BigInt(row.created)) active.add(row.pid);
+    }
+  }
+  return candidates.filter(row => active.has(row.pid));
 }
 
 function revision(file: string): string {
