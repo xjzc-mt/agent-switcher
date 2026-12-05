@@ -7,8 +7,8 @@ import { startCodexProcess } from '../codex-process';
 import { findWindowsCodexBinary, missingWindowsCodexRuntime } from '../windows-codex';
 import { windowsCodexFileIssue } from '../codex-file-auth';
 import { codexRpcSteps, stepDiagnostic } from '../diagnostics';
-import { BaseAgent, StatusResult, QuotaDetail, QuotaWindow, Identity, CredentialQuery, QueryOptions } from './base';
-import { atomicWrite, readBuffer, readJsonFile, parseJsonBytes, jwtInfo, fingerprint, differentEmail } from '../utils';
+import { BaseAgent, StatusResult, QuotaDetail, QuotaWindow, Identity, CredentialFiles, CredentialQuery, QueryOptions } from './base';
+import { atomicWrite, readBuffer, readJsonFile, parseJsonBytes, jwtInfo, fingerprint, differentEmail, validCalendarDate } from '../utils';
 import { CredentialChangedError, QuotaBearerRejected } from '../credential-state';
 import { ConsumedCodexRotation, createTemporaryCredentials, markTemporaryCredentialsPending, quarantineCodexQuota, releaseTemporaryCredentials } from '../temporary-credentials';
 
@@ -141,11 +141,25 @@ export function parseQuota(response?: RateResponse | null): QuotaDetail | undefi
   };
 }
 
-const SENTINEL_SUB = 'ags-unverified-sentinel';
-const SENTINEL_EMAIL = 'unverified@ags.invalid';
-function makeSentinelJwt(payload: Record<string, unknown>): string {
+function minimalIdToken(payload: Record<string, unknown>): string {
   const enc = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
   return `${enc({ alg: 'none', typ: 'JWT' })}.${enc(payload)}.sig`;
+}
+
+function parseSubscriptionDate(value: unknown): string | undefined {
+  let timestamp: number;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    const day = /^(\d{4}-\d{2}-\d{2})(?:$|[T ])/i.exec(trimmed)?.[1];
+    if (!validCalendarDate(day)) return undefined;
+    if (trimmed === day) return day;
+    timestamp = Date.parse(trimmed);
+  } else if (typeof value === 'number' && value > 0) {
+    timestamp = value > 1e11 ? value : value * 1000;
+  } else return undefined;
+  const date = new Date(timestamp);
+  if (!Number.isFinite(date.getTime())) return undefined;
+  return `${String(date.getFullYear()).padStart(4, '0')}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
 function tokenClaims(token?: string) {
@@ -156,6 +170,9 @@ function tokenClaims(token?: string) {
     sub: text(info.sub), member: isRecord(auth) ? text(auth.user_id) || text(auth.chatgpt_user_id) : undefined,
     email: text(info.email) || (isRecord(profile) ? text(profile.email) : undefined),
     workspace: isRecord(auth) ? text(auth.chatgpt_account_id) : undefined,
+    plan: isRecord(auth) ? text(auth.chatgpt_plan_type)?.toLowerCase() : undefined,
+    subscriptionStart: isRecord(auth) ? parseSubscriptionDate(auth.chatgpt_subscription_active_start) : undefined,
+    subscriptionUntil: isRecord(auth) ? parseSubscriptionDate(auth.chatgpt_subscription_active_until) : undefined,
   };
 }
 
@@ -170,13 +187,7 @@ function codexAuthClaims(auth: CodexAuth | null) {
     (id.member && access.member && id.member !== access.member) || differentEmail(id.email, access.email) ||
     differentEmail(email, listedEmail) || (id.workspace && access.workspace && id.workspace !== access.workspace) ||
     (accountId && jwtAccountId && accountId !== jwtAccountId));
-  // A successful quota request authenticates the bearer sent to the service.
-  // account/read alone can simply echo an unverified id_token on disk.
-  const userBound = id.sub ? access.sub === id.sub : id.member ? access.member === id.member :
-    Boolean(access.sub || access.member || (access.email && !differentEmail(access.email, email)));
-  const bearerBound = !conflict && userBound && (!email || !!access.email) &&
-    (!accountId && !jwtAccountId || access.workspace === (accountId || jwtAccountId));
-  return { tokens, email, sub, accountId, jwtAccountId, conflict, bearerBound };
+  return { tokens, email, sub, accountId, jwtAccountId, conflict };
 }
 
 function consumedRotation(original: CodexAuth | null, updated: CodexAuth | null, account: string, checkedAt: string, directory: string): CredentialQuery | undefined {
@@ -190,9 +201,6 @@ function consumedRotation(original: CodexAuth | null, updated: CodexAuth | null,
 export class CodexAgent extends BaseAgent {
   readonly id = 'codex';
   readonly label = agentMetadata.codex.label;
-  // Remember the exact bearer/identity pair issued together by the official exchange.
-  // Quota still requires a successful authenticated request. Imported metadata confers no trust.
-  private readonly verifiedGenerations = new Set<string>();
   readonly homeDir = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
   readonly authFiles = [agentMetadata.codex.credential];
 
@@ -245,6 +253,34 @@ export class CodexAgent extends BaseAgent {
     super.writeCredentials(dir, files);
   }
 
+  subscriptionBilling(bytes: Buffer | null): { expiresAt?: string; monthly?: boolean; anchorDay?: number; plan?: string } | undefined {
+    const auth = parseJsonBytes<CodexAuth>(bytes);
+    if (!auth || auth.OPENAI_API_KEY) return undefined;
+    const id = tokenClaims(auth.tokens?.id_token), access = tokenClaims(auth.tokens?.access_token);
+    const idPreferred = id.subscriptionUntil && (!access.subscriptionUntil || id.subscriptionUntil > access.subscriptionUntil ||
+      (id.subscriptionUntil === access.subscriptionUntil && (Boolean(id.subscriptionStart) || !access.subscriptionStart)));
+    const source = idPreferred ? id : access.subscriptionUntil ? access : (id.plan ? id : access);
+    const plan = source.plan ?? id.plan ?? access.plan;
+    if (plan === 'free') return { plan: 'free' };
+    if (!source.subscriptionUntil) return plan ? { plan } : undefined;
+    let monthly = false, anchorDay: number | undefined;
+    if (source.subscriptionStart) {
+      const [sy, sm, sd] = source.subscriptionStart.split('-').map(Number);
+      const [uy, um, ud] = source.subscriptionUntil.split('-').map(Number);
+      const span = (Date.UTC(uy, um - 1, ud) - Date.UTC(sy, sm - 1, sd)) / 86400000;
+      monthly = span >= 27 && span <= 35;
+      if (monthly) {
+        const maxUntilDay = new Date(Date.UTC(uy, um, 0)).getUTCDate();
+        anchorDay = ud === maxUntilDay && sd > ud ? sd : ud;
+      }
+    }
+    return { expiresAt: source.subscriptionUntil, ...(monthly ? { monthly: true, anchorDay } : {}), ...(plan ? { plan } : {}) };
+  }
+
+  subscriptionUntil(bytes: Buffer | null): string | undefined {
+    return this.subscriptionBilling(bytes)?.expiresAt;
+  }
+
   identityFromAuth(auth: CodexAuth | null): Identity | undefined {
     if (typeof auth?.OPENAI_API_KEY === 'string' && auth.OPENAI_API_KEY.trim()) return { id: fingerprint(auth.OPENAI_API_KEY) };
     const { tokens, email, sub, accountId, jwtAccountId } = codexAuthClaims(auth);
@@ -256,12 +292,11 @@ export class CodexAgent extends BaseAgent {
     return { id: id || fingerprint(`${workspace || ''}:${tokens.refresh_token}`), email };
   }
 
-  canVerifyReplacement(targetBytes: Buffer | null): boolean {
-    const auth = parseJsonBytes<CodexAuth>(targetBytes);
-    if (!auth || auth.OPENAI_API_KEY) return false;
-    const { sub, email, accountId, jwtAccountId, conflict } = codexAuthClaims(auth);
-    if (conflict) return false;
-    return Boolean((sub || email) && (accountId || jwtAccountId));
+  validateReplacement(files: CredentialFiles): string | undefined {
+    const auth = parseJsonBytes<CodexAuth>(files[this.authFiles[0]]);
+    if (auth && !auth.OPENAI_API_KEY && codexAuthClaims(auth).conflict) {
+      return '凭据与登记用户或工作区的声明冲突，已保留原凭据';
+    }
   }
 
   sameRefreshedIdentity(before: CodexAuth | null, after: CodexAuth | null): boolean {
@@ -280,16 +315,8 @@ export class CodexAgent extends BaseAgent {
     if (before?.OPENAI_API_KEY || after?.OPENAI_API_KEY || !this.sameRefreshedIdentity(before, after)) return false;
     const claims = codexAuthClaims(after), issued = claims.tokens, previous = before?.tokens;
     const expectedEmail = registeredEmail || codexAuthClaims(before).email;
-    if (!issued || !previous || !claims.jwtAccountId || (expectedEmail && (!claims.email || differentEmail(expectedEmail, claims.email)))) return false;
-    if (claims.bearerBound) return true;
-    // An opaque bearer must either be issued alongside a new ID token, or be the exact pair verified in this session.
-    return typeof issued.id_token === 'string' && !!issued.id_token && (issued.id_token !== previous.id_token && issued.access_token !== previous.access_token ||
-      issued.id_token === previous.id_token && issued.access_token === previous.access_token && this.verifiedGenerations.has(fingerprint(original.toString())));
-  }
-
-  /** Only an accepted exchange or a verified, persisted recovery may vouch for an opaque pair. */
-  adoptRecoveredQuota(output: Buffer, bearerBound = codexAuthClaims(parseJsonBytes<CodexAuth>(output)).bearerBound): void {
-    if (!bearerBound) this.verifiedGenerations.add(fingerprint(output.toString()));
+    return Boolean(issued?.access_token && issued.refresh_token && previous &&
+      (!expectedEmail || (claims.email && !differentEmail(expectedEmail, claims.email))));
   }
 
   missingRuntimeMessage(fallback: string): string {
@@ -410,32 +437,9 @@ export class CodexAgent extends BaseAgent {
     if (auth?.OPENAI_API_KEY) return { status: { available: true, account: 'API Key', state: 'unsupported', extra: 'API Key 不提供订阅额度', checkedAt } };
     // Without a known live backend we cannot prove a saved token belongs to a separate login.
     const allowRefresh = !backendIssue && options.allowRefresh !== false;
-    if (options.verifyTarget !== undefined) {
-      if (backendIssue) throw new Error(backendIssue); // Settings changed after the staged check; retain the candidate.
-      if (!allowRefresh) {
-        return {
-          status: {
-            available: true, account, state: 'unverified', authExpired: false, checkedAt,
-            extra: '客户端正在运行，为避免续期冲突暂不验证新凭据；请先关闭客户端后刷新验证',
-          },
-          verifiedReplacement: false,
-        };
-      }
-      return this.verifyCredentialExchange(auth!, options.verifyTarget, account, checkedAt, false, options.expectedEmail);
-    }
     const claims = codexAuthClaims(auth);
     if (claims.conflict || differentEmail(claims.email, options.expectedEmail)) {
       return { status: { available: true, account, state: 'error', extra: 'Codex 凭据与登记身份或工作区冲突，已保留原凭据', checkedAt } };
-    }
-    const verifiedInSession = !claims.bearerBound && this.verifiedGenerations.has(fingerprint(original.toString()));
-    const requiresBinding = !claims.jwtAccountId || (!claims.bearerBound && !verifiedInSession) ||
-      (options.expectedEmail && !claims.email) || (allowRefresh && !claims.tokens?.id_token);
-    if (requiresBinding) {
-      if (!allowRefresh) return { status: { available: true, account, state: 'unverified', checkedAt,
-        extra: backendIssue || '客户端正在运行，已延后验证访问令牌的用户与工作区' } };
-      const verified = await this.verifyCredentialExchange(auth!, original, account, checkedAt, true, options.expectedEmail);
-      // Rejected outputs remain in the recovery directory named in status.extra.
-      return verified.verifiedReplacement ? verified : { status: verified.status };
     }
     const accessExp = jwtInfo(auth?.tokens?.access_token).exp;
     const remainingMs = typeof accessExp === 'number' && Number.isFinite(accessExp) ? accessExp * 1000 - Date.now() : undefined;
@@ -464,13 +468,11 @@ export class CodexAgent extends BaseAgent {
           tokens: {
             access_token: claims.tokens!.access_token, account_id: claims.accountId || claims.jwtAccountId,
             // Older imports may omit the ID token required by the CLI's file parser.
-            // This read-only login derives its display fields from the bearer we verify below.
-            id_token: claims.tokens?.id_token || makeSentinelJwt({ sub: claims.sub, email: claims.email }),
+            id_token: claims.tokens?.id_token || minimalIdToken({ sub: claims.sub, email: claims.email }),
             refresh_token: 'ags-refresh-disabled',
           },
         }));
         atomicWrite(authPath, nonRotating);
-        fs.chmodSync(authPath, 0o400);
       }
       let status: StatusResult;
       let rpcEmail: string | undefined, wrongAccount = false;
@@ -513,8 +515,6 @@ export class CodexAgent extends BaseAgent {
           if (consumed) return consumed;
           throw new CredentialChangedError();
         }
-        this.adoptRecoveredQuota(updated, refreshed.bearerBound);
-        this.verifiedGenerations.delete(fingerprint(original.toString()));
         return { status, rotated: updated, temporaryDirectory: temp };
       }
       releaseTemporaryCredentials(temp);
@@ -524,133 +524,8 @@ export class CodexAgent extends BaseAgent {
       if (mayHaveRotated) failure.message += `；临时凭据已保留在 ${temp}`;
       throw failure;
     } finally {
-      if (!mayHaveRotated) {
-        if (!canRotate) { try { fs.chmodSync(authPath, 0o600); } catch {} }
-        releaseTemporaryCredentials(temp);
-      }
+      if (!mayHaveRotated) releaseTemporaryCredentials(temp);
     }
   }
-
-  private async verifyCredentialExchange(candidate: CodexAuth, targetBytes: Buffer | null, fallbackAccount: string, checkedAt: string, bindOriginal = false, registeredEmail?: string): Promise<CredentialQuery> {
-    const targetAuth = parseJsonBytes<CodexAuth>(targetBytes);
-    const targetClaims = codexAuthClaims(targetAuth);
-    const candidateClaims = codexAuthClaims(candidate);
-    const expectedAccount = registeredEmail || targetClaims.email || fallbackAccount;
-    const reject = (extra: string, expired = false, rotated?: Buffer, tempDir?: string): CredentialQuery => ({
-      status: { available: true, account: expectedAccount, state: expired ? 'expired' : 'error', authExpired: expired, extra, checkedAt },
-      rotated,
-      temporaryDirectory: tempDir,
-      verifiedReplacement: false,
-    });
-    if (!bindOriginal && !this.canVerifyReplacement(targetBytes)) {
-      return reject('原账号缺少可验证的用户身份，已保留原凭据；请使用「重新登录」完成官方授权');
-    }
-    if (candidateClaims.conflict || differentEmail(targetClaims.email, registeredEmail) || differentEmail(candidateClaims.email, registeredEmail)) {
-      return reject('待验证凭据与登记用户或工作区的声明冲突，已保留原凭据；请使用「重新登录」完成官方授权');
-    }
-    const expectedWorkspace = targetClaims.accountId || targetClaims.jwtAccountId || '';
-    const candidateWorkspace = candidateClaims.accountId || candidateClaims.jwtAccountId || '';
-    if (expectedWorkspace !== candidateWorkspace) {
-      return reject('待验证凭据不属于原工作区，已保留原凭据；请使用「重新登录」完成官方授权');
-    }
-    // Managed auth needs a workspace selector to refresh. Only newly issued JWTs can prove it.
-    const sentinelIdToken = makeSentinelJwt({ sub: SENTINEL_SUB, email: SENTINEL_EMAIL });
-    const sentinelAccessToken = makeSentinelJwt({ sub: SENTINEL_SUB, exp: Math.floor(Date.now() / 1000) + 3600 });
-    const sanitized = Buffer.from(JSON.stringify({
-      auth_mode: 'chatgpt',
-      last_refresh: checkedAt,
-      tokens: {
-        account_id: expectedWorkspace || SENTINEL_SUB,
-        id_token: sentinelIdToken,
-        access_token: sentinelAccessToken,
-        refresh_token: candidate.tokens!.refresh_token,
-      },
-    }));
-    const temp = createTemporaryCredentials('quota');
-    const authPath = path.join(temp, 'auth.json');
-    let mayHaveRotated = false;
-    try {
-      atomicWrite(authPath, sanitized);
-      markTemporaryCredentialsPending(temp, this.identityFromAuth(targetAuth)?.id, candidate.tokens?.refresh_token, undefined, true);
-      mayHaveRotated = true;
-      let live: { account?: Account | null; rates?: RateResponse } = {};
-      let exchangeError: unknown;
-      try { live = await this.queryLiveRpc(temp, true, true); }
-      catch (error) { exchangeError = error; }
-      const disk = readBuffer(authPath);
-      const didRotate = !!disk && !sanitized.equals(disk);
-      const refreshedAuth = parseJsonBytes<CodexAuth>(disk);
-      const issued = refreshedAuth?.tokens;
-      const issuedWorkspace = codexAuthClaims(refreshedAuth).jwtAccountId;
-      // Managed Codex persists its local routing selector across a successful exchange.
-      // With no registered workspace, replace the temporary selector only with the issuer's value.
-      if (!expectedWorkspace && issued?.account_id === SENTINEL_SUB && issuedWorkspace) issued.account_id = issuedWorkspace;
-      const refreshed = codexAuthClaims(refreshedAuth);
-      const minted = Boolean(didRotate && issued?.refresh_token && issued.id_token && issued.id_token !== sentinelIdToken &&
-        issued.access_token && issued.access_token !== sentinelAccessToken &&
-        refreshed.sub !== SENTINEL_SUB && refreshed.email !== SENTINEL_EMAIL);
-      const expectedEmail = registeredEmail || targetClaims.email;
-      const userBound = Boolean((refreshed.sub || refreshed.email) && (!targetClaims.sub || refreshed.sub === targetClaims.sub) &&
-        (!expectedEmail || (refreshed.email && !differentEmail(expectedEmail, refreshed.email))));
-      const workspaceBound = !!issuedWorkspace && issuedWorkspace !== SENTINEL_SUB && (!expectedWorkspace || issuedWorkspace === expectedWorkspace);
-      const proven = minted && !refreshed.conflict && workspaceBound && userBound;
-      const refreshedBytes = disk && refreshedAuth && !expectedWorkspace && proven ? Buffer.from(JSON.stringify(refreshedAuth)) : disk;
-      if (!expectedWorkspace && proven && refreshedBytes) {
-        atomicWrite(authPath, refreshedBytes);
-        // The first RPC can report a missing workspace after it already consumed the refresh token.
-        // Verify quota under the actual workspace, in a second home without a usable refresh token.
-        const probe = createTemporaryCredentials('quota');
-        try {
-          atomicWrite(path.join(probe, 'auth.json'), JSON.stringify({ ...refreshedAuth, tokens: { ...issued, refresh_token: 'ags-refresh-disabled' } }));
-          live = await this.queryLiveRpc(probe, false);
-          exchangeError = undefined;
-        } catch (error) { exchangeError = error; }
-        finally { releaseTemporaryCredentials(probe); }
-      }
-      const quota = live.rates ? parseQuota(live.rates) : undefined;
-      const rpcError = exchangeError instanceof CodexQueryError ? exchangeError : undefined;
-      const wrongRpcUser = Boolean(live.account?.type && live.account.type !== 'chatgpt') || differentEmail(live.account?.email, refreshed.email || expectedEmail);
-      if (proven && refreshedBytes && !wrongRpcUser && bindOriginal && (exchangeError || !quota)) {
-        // The isolated authority accepted this card's own refresh token, and the issued
-        // identity matches every prior anchor. A quota outage must not replay its old token.
-        this.adoptRecoveredQuota(refreshedBytes, refreshed.bearerBound);
-        return { status: { available: true, account: refreshed.email || expectedAccount, state: 'error',
-          extra: rpcError && !rpcError.authFailure ? rpcError.message : '已核对换发凭据的用户与工作区，本次额度读取失败，请稍后刷新', checkedAt },
-          rotated: refreshedBytes, temporaryDirectory: temp, verifiedReplacement: true };
-      }
-      if (exchangeError || !quota || !refreshedBytes || !proven || wrongRpcUser) {
-        if (bindOriginal && didRotate) {
-          const consumed = consumedRotation(candidate, refreshedAuth, expectedAccount, checkedAt, temp);
-          if (consumed) return consumed;
-        }
-        if (!didRotate) releaseTemporaryCredentials(temp);
-        const authFailure = rpcError ? rpcError.authFailure : codexAuthFailure((exchangeError as Error)?.message);
-        const reason = exchangeError ? (exchangeError as Error).message :
-          !proven || wrongRpcUser ? '未能通过服务端刷新绑定原账号与工作区身份' : '未能读取额度以完成验证';
-        const extra = reason + (rpcError ? '' : '；已保留原凭据，可使用「重新登录」完成官方授权') +
-          (didRotate ? `；未写回的凭据已保留在 ${temp}，恢复前请勿清理该目录` : '');
-        const result = reject(extra, !!authFailure?.startsWith('refresh-'), didRotate ? refreshedBytes ?? undefined : undefined, didRotate ? temp : undefined);
-        result.status.authFailure = authFailure;
-        return result;
-      }
-      const status: StatusResult = {
-        available: true, account: refreshed!.email || live.account?.email || expectedAccount,
-        plan: quota.plan && quota.plan !== 'unknown' ? quota.plan : live.account?.planType,
-        quota, state: 'ok', authExpired: false, checkedAt, fetchedAt: checkedAt,
-      };
-      this.adoptRecoveredQuota(refreshedBytes, refreshed.bearerBound);
-      return { status, rotated: refreshedBytes, temporaryDirectory: temp, verifiedReplacement: true };
-    } catch (error) {
-      if (!mayHaveRotated) { releaseTemporaryCredentials(temp); throw error; }
-      const currentBytes = readBuffer(authPath);
-      const didRotate = Boolean(currentBytes && !sanitized.equals(currentBytes));
-      if (!didRotate) releaseTemporaryCredentials(temp);
-      else if (error instanceof Error && !error.message.includes(temp)) {
-        error.message += `；未写回的凭据已保留在 ${temp}，恢复前请勿清理该目录`;
-      }
-      throw error;
-    }
-  }
-
 }
 export const codexAgent = new CodexAgent();

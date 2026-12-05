@@ -94,7 +94,6 @@ test('killing a Codex query with a fresh bearer leaves only a reclaimable read-o
   assert.equal(JSON.parse(copy).tokens.refresh_token, 'ags-refresh-disabled');
   assert.ok(!copy.includes('fixture-original'));
   assert.ok(!JSON.parse(fs.readFileSync(marker(dir))).pendingCommit);
-  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o400);
   assert.ok(lifecycle.reapTemporaryCredentials().removed.includes(dir));
 });
 

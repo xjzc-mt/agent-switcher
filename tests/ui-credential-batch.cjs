@@ -65,6 +65,43 @@ module.exports = suite(
     assert.deepEqual(await run(`window.testApi.calls().filter(c=>c.method==='import').at(-1).names`),{'codex/import-A':'工作账号'});
     assert.deepEqual(await run(`window.testApi.calls().filter(c=>c.method==='refresh').slice(${refreshBefore}).map(c=>c.name)`),['工作账号']);
 
+    // When a running client defers live sync during normal import, toast displays the switch warning.
+    await run(`openSaveModal('codex');selectAddTab('session')`);
+    await run(`window.testApi.setImportMode('batch-update-busy');$('btnChooseSessionFile').click()`);await pause(80);
+    await run(`document.querySelector('[data-state="ready"] [name="account"]').click()`);
+    await run(`submitAddAccount({preventDefault(){}})`);
+    assert.match(await run(`$('toastBox').textContent`),/更新 1 个.*切换到此账号/);
+    assert.equal(await run(`!!$('toastBox').querySelector('.toast-item.warn')`),true);
+
+    // Manual refresh preference still triggers automatic verification for updated credentials (both batch and single-card), while preview distinguishes older pool copies and updated .ags wording.
+    await run(`openSaveModal('codex');selectAddTab('session')`);
+    await run(`showAddPreview({id:'older-preview',kind:'credentials',items:[{key:'codex/older',agent:'codex',profile:'老备份',email:'old@example.test',state:'duplicate',duplicate:{key:'codex/个人主力',profile:'个人主力',source:'pool',reason:'older'}}]})`);
+    assert.match(await run(`document.querySelector('[data-state="duplicate"] .credential-import-state').textContent`),/本机较新 · 个人主力/);
+    await run(`showAddPreview({id:'ags-note',items:[{key:'codex/a',agent:'codex',profile:'工作账号',email:'account-2@example.test',state:'update'},{key:'codex/c',agent:'codex',profile:'工作账号',sourceProfile:'backup-1',email:'account-2@example.test',state:'update'},{key:'codex/b',agent:'codex',profile:'老备份',email:'old@example.test',state:'duplicate',duplicate:{key:'codex/个人主力',profile:'个人主力',source:'pool',reason:'older'}}]})`);
+    assert.match(await run(`$('addImportPreview').textContent`),/同一账号凭据较新或本机已失效时自动更新，较旧或相同时跳过/);
+    assert.match(await run(`document.querySelectorAll('[data-state="update"]')[0].textContent`),/更新 · 工作账号/);
+    assert.match(await run(`document.querySelectorAll('[data-state="update"]')[1].textContent`),/更新 · 工作账号（backup-1）/);
+    assert.match(await run(`document.querySelector('[data-state="duplicate"]').textContent`),/本机较新 · 个人主力/);
+    assert.equal(await run(`document.querySelector('[data-state="duplicate"] input').disabled`),true);
+    assert.equal(await run(`$('btnConfirmSave').textContent`),'更新 2 个账号');
+    await run(`document.querySelectorAll('[data-state="update"] input').forEach(el=>el.click())`);
+    assert.equal(await run(`$('btnConfirmSave').disabled`),true);
+    await run(`closeSaveModal()`);
+    await run(`settings.liveRefreshInterval='manual';settings.spareRefreshInterval='manual'`);
+    await run(`openSaveModal('codex');selectAddTab('session')`);
+    await run(`window.testApi.setImportMode('batch-update');$('btnChooseSessionFile').click()`);await pause(80);
+    const manualBatchBefore=await run(`window.testApi.calls().filter(c=>c.method==='refresh').length`);
+    await run(`submitAddAccount({preventDefault(){}})`);
+    assert.deepEqual(await run(`window.testApi.calls().filter(c=>c.method==='refresh').slice(${manualBatchBefore}).map(c=>c.name)`),['工作账号']);
+    await run(`window.loginTestApi.expire('工作账号');loadStatus()`);
+    await run(`openCredentialUpdate('codex','工作账号')`);
+    await run(`selectAddTab('session')`);
+    await run(`$('sessionCredentials').value='{"tokens":{"account_id":"matching"}}';submitAddAccount({preventDefault(){}})`);
+    const manualSingleBefore=await run(`window.testApi.calls().filter(c=>c.method==='refresh').length`);
+    await run(`submitAddAccount({preventDefault(){}})`);
+    assert.deepEqual(await run(`window.testApi.calls().filter(c=>c.method==='refresh').slice(${manualSingleBefore}).map(c=>c.name)`),['工作账号']);
+    await run(`settings.liveRefreshInterval='10m';settings.spareRefreshInterval='30m'`);
+
     // The local-login page also offers an in-place update, even after typing another name.
     await run(`window.loginTestApi.expire('工作账号');loadStatus()`);
     await run(`openSaveModal('codex');handleLaunchLogin('codex','copy')`);

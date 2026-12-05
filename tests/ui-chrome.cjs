@@ -207,14 +207,14 @@ module.exports = suite(
     await until('!switchingAccount');
     for(let i=0;i<80 && panel.isVisible();i++)await pause(25);
     assert.ok(!panel.isVisible());
-    await run("accountTestApi.trayConfirmation({token:'test',clients:['Codex'],unmanaged:true,migration:true,interrupted:true})");
+    await run("accountTestApi.trayConfirmation({token:'test',clients:['Codex'],unsaved:{detail:'CLI 登录 fixture@example.test 尚未保存。',saveByDefault:true},migration:true,interrupted:true})");
     await openPanel();
     const prompt = async () => {
       await panelRun("document.querySelector('#codex').click(); choices.firstElementChild.click()");
       await panelUntil("document.activeElement.id==='confirmSwitch'");
     };
     await prompt();
-    assert.match(await panelRun("document.querySelector('#switchPrompt').innerText"),/Codex[\s\S]*中断[\s\S]*尚未保存[\s\S]*私有登录文件[\s\S]*直接切换[\s\S]*保存并切换/);
+    assert.match(await panelRun("document.querySelector('#switchPrompt').innerText"),/Codex[\s\S]*中断[\s\S]*CLI 登录 fixture@example.test 尚未保存[\s\S]*私有登录文件[\s\S]*直接切换[\s\S]*保存并切换/);
     key('Escape');await panelUntil("document.activeElement.matches('.alternative') && document.querySelector('#switchPrompt').hidden");
     await prompt();await panelRun("document.querySelector('#agy').click()");
     assert.equal(await panelRun("document.querySelector('#switchPrompt').hidden"), true);

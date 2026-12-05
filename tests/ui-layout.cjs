@@ -68,10 +68,27 @@ module.exports = suite(
       if(layout==='rows'&&width===1440&&!collapsed)await capture('accounts-rows-wide.png');
     }
     await run(`accountLayout='cards';writeLayout('sidebarCollapsed','false');applySidebar();renderWorkbench()`);w.setSize(1120,740);await pause(50);
-    await run(`{const p=agentsData[0].profiles[8];p.meta.snapshot.plan='prolite';p.meta.snapshot.quota.secondaryWindow={usedPercent:0,resetsAt:Math.floor(Date.now()/1000)+2590000};p.meta.snapshot.quota.resetCredits={availableCount:120,credits:null};p.meta.snapshot.quota.credits={balance:'0.001'};renderWorkbench();}`);
+    await run(`{const p=agentsData[0].profiles[8];const tm=new Date();tm.setDate(tm.getDate()+1);p.meta.subscription={mode:'date',expiresAt:\`\${tm.getFullYear()}-\${String(tm.getMonth()+1).padStart(2,'0')}-\${String(tm.getDate()).padStart(2,'0')}\`};p.meta.snapshot.plan='prolite';p.meta.snapshot.quota.secondaryWindow={usedPercent:0,resetsAt:Math.floor(Date.now()/1000)+2590000};p.meta.snapshot.quota.resetCredits={availableCount:120,credits:null};p.meta.snapshot.quota.credits={balance:'0.001'};renderWorkbench();}`);
     w.setSize(920,620);await pause(50);
-    const edge=await run(`(()=>{const c=document.querySelector('[data-profile="很长的账号昵称需要省略显示"]');return {overflow:[c,...c.querySelectorAll('.card-resources,.quota-cells,.quota-cell-line')].filter(e=>e.scrollWidth>e.clientWidth+1).map(e=>e.className),tier:c.querySelector('.plan-tier')?.textContent,ticket:c.querySelector('.reset-ticket').textContent,tip:c.querySelector('.credit-corner').dataset.tooltip};})()`);
-    assert.deepEqual(edge.overflow,[],JSON.stringify(edge));assert.equal(edge.tier,'Pro·100');assert.match(edge.ticket,/99\+/);assert.match(edge.tip,/<0.01/);
+    for (const width of [180,208]) {
+      const edge=await run(`(()=>{
+        const c=document.querySelector('[data-profile="很长的账号昵称需要省略显示"]');
+        c.style.width='${width}px';
+        const bounds=selector=>c.querySelector(selector).getBoundingClientRect();
+        const strip=bounds('.account-secondary'), badge=bounds('.account-expiry-pill'), email=bounds('.account-email-sub');
+        return {width:c.getBoundingClientRect().width, emailWidth:email.width, visible:badge.left>=strip.left&&badge.right<=email.left&&email.right<=strip.right+1,
+          tier:c.querySelector('.plan-tier').textContent,expiry:c.querySelector('.account-expiry-pill').textContent,ticket:c.querySelector('.reset-ticket').textContent,
+          tip:c.querySelector('.credit-corner').dataset.tooltip, height:c.getBoundingClientRect().height};
+      })()`);
+      assert.equal(edge.width,width);assert.ok(edge.visible&&edge.emailWidth>=40,JSON.stringify(edge));assert.equal(edge.tier,'Pro·100');
+      assert.equal(edge.expiry,'明日到期');assert.match(edge.ticket,/99\+/);assert.match(edge.tip,/<0.01/);
+      const heightWithoutBadge=await run(`(()=>{const c=document.querySelector('[data-profile="很长的账号昵称需要省略显示"]'),badge=c.querySelector('.account-expiry-pill'),next=badge.nextElementSibling;badge.remove();const h=c.getBoundingClientRect().height;next.before(badge);return h;})()`);
+      assert.equal(edge.height,heightWithoutBadge);
+    }
+    await run(`accountLayout='rows';renderWorkbench()`);
+    assert.equal(await run(`document.querySelector('[data-profile="很长的账号昵称需要省略显示"]').getBoundingClientRect().height`),44);
+    await run(`accountLayout='cards';renderWorkbench()`);
+    await run(`delete agentsData[0].profiles[8].meta.subscription`);
     w.setSize(1120,740);await pause(50);
     const selector='[data-profile="个人主力"]';
     const hover=async suffix=>{await run(`document.querySelector('${selector+suffix}').dispatchEvent(new PointerEvent('pointerover',{bubbles:true,pointerType:'mouse'}))`);await pause(600);const t=await run(`document.querySelector('[role=tooltip]')?.textContent||''`);await run(`document.querySelector('${selector+suffix}').dispatchEvent(new PointerEvent('pointerout',{bubbles:true,pointerType:'mouse'}))`);return t;};

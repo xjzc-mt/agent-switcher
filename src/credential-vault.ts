@@ -11,7 +11,6 @@ import { Worker, isMainThread } from 'worker_threads';
 
 const MAGIC = Buffer.from('AGS-CREDENTIALS-1\n');
 const PREFIX = Buffer.from('AGS-CREDENTIALS-');
-export const STAGED_CREDENTIAL_SUFFIX = '.pending';
 export const ANTIGRAVITY_SWITCH_FILE = '.antigravity-switch.pending';
 const quotaRecoveryFile = /^\.antigravity-quota-[0-9a-f]{64}-[0-9a-f]{64}$/;
 const credentialNames: Record<string, string> = Object.fromEntries(Object.entries(agentMetadata).map(([id, meta]) => [id, meta.credential]));
@@ -22,7 +21,7 @@ const poolRoot = () => path.join(os.homedir(), '.agent-switcher');
 /** The temporary rotation output may be removed immediately after a pool credential is replaced. */
 export function commitsAntigravityQuota(file: string): boolean {
   const name = path.basename(file);
-  return name === credentialNames.agy || name === credentialNames.agy + STAGED_CREDENTIAL_SUFFIX || quotaRecoveryFile.test(name);
+  return name === credentialNames.agy || quotaRecoveryFile.test(name);
 }
 
 export interface CredentialKeyProvider {
@@ -48,7 +47,7 @@ export function managedCredentialKind(file: string): string | undefined {
   const parts = relative.split(path.sep);
   if (parts[0]?.startsWith('.import-')) parts.shift();
   const expected = credentialNames[parts[0]];
-  if (parts.length !== 3 || !parts[1] || !expected || (parts[2] !== expected && parts[2] !== expected + STAGED_CREDENTIAL_SUFFIX)) return undefined;
+  if (parts.length !== 3 || !parts[1] || !expected || parts[2] !== expected) return undefined;
   checkDirectories(path.resolve(file));
   return `${parts[0]}/${parts[2]}`;
 }
@@ -156,7 +155,7 @@ function poolFiles(includeStaging = false, corrupted?: string[]): string[] {
           continue;
         }
         if (!entry.isDirectory()) continue;
-        const candidates = [name, name + STAGED_CREDENTIAL_SUFFIX];
+        const candidates = [name];
         if (includeStaging) {
           // Even an unrecognized encrypted sidecar belongs to the previous master key.
           // Look for private regular files only; never adopt them as managed credentials.
@@ -332,7 +331,7 @@ export async function createImportCredentialWriter(staging: string) {
     const parts = path.relative(inStaging ? staging : root, dest).split(path.sep);
     const authFile = credentialNames[parts[0]];
     const allowed = (inStaging || path.dirname(dest) === replacementDir) && parts.length === 3 && authFile &&
-      (parts[2] === '_meta.json' || parts[2] === (inStaging ? authFile : authFile + STAGED_CREDENTIAL_SUFFIX));
+      (parts[2] === '_meta.json' || parts[2] === authFile);
     if (!active || root !== poolRoot() || !allowed) {
       throw new Error('凭据文件不在本次导入范围内');
     }

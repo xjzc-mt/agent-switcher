@@ -36,8 +36,8 @@
     'stage.altAgy': 'Antigravity：当前与备用账号的模型组额度',
     'stage.altSettings': '设置：紧凑的偏好、清理辅助与应用更新',
     'f1.cap2': 'Gemini 和 Claude / GPT 的额度分别显示。暂时无法更新时，可在账号详情查看原因和上次成功时间。',
-    'f2.cap2': '批量导入前可逐条筛选、改名、按身份去重并原位更新过期凭据。',
-    'f3.cap2': '移除前先摊开核对同身份备份数量，退出客户端登录默认不勾选，由你主动决定。',
+    'f2.cap2': '批量导入前可逐条筛选、改名、按身份去重，并原位更新较新或过期的同账号凭据。',
+    'f3.cap2': '移除前先核对即将删除的账号目录，退出客户端登录默认不勾选，由你主动决定。',
     'install.choose': '请选择与系统和处理器匹配的安装包。',
     'meta.title': document.title,
     'meta.desc': document.querySelector('meta[name="description"]')?.content,
@@ -100,18 +100,18 @@
     'f1.cap2': 'Gemini and Claude / GPT quotas are shown separately. If a refresh is delayed, account details show why and when the last refresh succeeded.',
     'f2.title': 'Add accounts without signing out',
     'f2.desc':
-      'Sign in through your browser and add accounts in succession while your current client stays signed in. Preview, rename and deduplicate accounts before importing JSON. You can update expired credentials after identity verification and keep the account nickname.',
+      'Sign in through your browser and add accounts in succession while your current client stays signed in. Preview, rename, and deduplicate accounts before importing JSON or .ags backups — newer or expired credentials for an existing account update in place after local identity checks while keeping your nickname and subscription date.',
     'f2.tab1': 'Isolated Browser Login',
     'f2.tab2': 'Batch Import Preview',
     'f2.cap1': 'For private sign-in, AGS can open a private window in a supported Mac browser. On Windows it copies the link for you to paste into a private window.',
-    'f2.cap2': 'Review every entry before import: select, rename, deduplicate by identity, and update expired tokens in place.',
+    'f2.cap2': 'Review every entry before import: select, rename, deduplicate by identity, and update newer or expired tokens in place.',
     'f3.title': 'Back up and remove without collateral damage',
     'f3.desc':
       'Select accounts and set a password of at least 6 characters to export an encrypted .ags backup that you can restore on another computer. Review which accounts will be removed. By default, your client stays signed in and your chat history and project files are preserved.',
     'f3.tab1': 'Encrypted .ags Backup',
     'f3.tab2': 'Safe Removal Scope',
     'f3.cap1': 'Password-derived encryption protects exported .ags backups during local archival or migration.',
-    'f3.cap2': 'Inspect every matching backup before deletion; signing out of the official client is opt-in and off by default.',
+    'f3.cap2': 'Inspect the selected account directory before deletion; signing out of the official client is opt-in and off by default.',
     'security.title': 'Security boundaries & platform support',
     'security.subtitle':
       'Credential tools should be boring and auditable: no custom servers, open source, and strict separation between login tokens and your workspaces.',
@@ -137,7 +137,7 @@
       'Requires the official Codex CLI. Supports isolated sign-in, switching via auth.json, 5h and 7d quotas, and Credits. Keychain-only logins are unsupported. API keys have no subscription quota.',
     'support.agyDesc':
       'Save, import, and manually switch personal Google accounts on macOS and Windows with just the Antigravity 2.x desktop app. Model-group quotas and isolated sign-in require official agy 1.5.9 or later. Enterprise authentication is unverified.',
-    'support.foot': 'Both 0.1.2 Mac builds and the Windows x64 installer passed architecture-specific installation, launch, and automated checks, and both Microsoft Store Codex and Antigravity 2.x have been verified end-to-end on Windows 11. Two-account round trips under a clean macOS test user still await independent verification.',
+    'support.foot': 'Both 0.1.3 Mac builds and the Windows x64 installer passed architecture-specific installation, launch, and automated checks, and both Microsoft Store Codex and Antigravity 2.x have been verified end-to-end on Windows 11. Two-account round trips under a clean macOS test user still await independent verification.',
     'install.title': 'Download & quick install',
     'install.subtitle':
       'Mac requires macOS 13 or later. Use the one-line terminal command to auto-detect your chip and verify the install, or download an installer directly. Once installed, both macOS and Windows x64 support one-click updates in Settings → App & Updates.',

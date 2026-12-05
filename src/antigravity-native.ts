@@ -479,33 +479,32 @@ export function readUnavailableDesktopQuotaFile(): Buffer | undefined {
   if (readActiveDesktopQuotaFile() && !canReadNormalQuotaLogin()) return readActiveDesktopQuotaFile();
 }
 
-export function readAuxiliaryNativeTokens(primaryBytes?: Buffer | null, requireAllReadable = false): Buffer[] {
+export function readAuxiliaryNativeLogins(primaryBytes?: Buffer | null, requireAllReadable = false) {
   if (!supportedNativePlatform()) return [];
   const paths = nativePaths();
   let primary: ConsumerEntry | null = null;
   if (primaryBytes) {
     try { primary = toConsumer(primaryBytes); } catch {}
   }
-  const kept: ConsumerEntry[] = [];
-  const add = (entry?: ConsumerEntry) => {
-    if (!entry) return;
+  const kept: { entry: ConsumerEntry; source: string }[] = [];
+  const add = (entry: ConsumerEntry, source: string) => {
     if (primary && sameSession(entry, primary) && compareCopies(entry, primary) <= 0) return;
     for (let i = 0; i < kept.length; i++) {
-      if (!sameSession(kept[i], entry)) continue;
-      if (compareCopies(entry, kept[i]) > 0) kept[i] = entry;
+      if (!sameSession(kept[i].entry, entry)) continue;
+      if (compareCopies(entry, kept[i].entry) > 0) kept[i] = { entry, source };
       return;
     }
-    kept.push(entry);
+    kept.push({ entry, source });
   };
   const kc = usingRealRead() ? decodeKeychain(readRawKeychain()) : undefined;
   if (kc?.kind === 'protected' || (requireAllReadable && kc?.kind === 'corrupt')) throw kc.error;
   const files = readFallbacks(paths, kc);
-  if (kc?.kind === 'consumer') add(kc.consumer);
+  if (kc?.kind === 'consumer') add(kc.consumer, '系统登录');
   for (const entry of files) {
     if (requireAllReadable && entry.kind === 'blocked') throw new Error(entry.reason);
-    if (entry.kind === 'consumer') add(entry);
+    if (entry.kind === 'consumer') add(entry, entry.path === paths.cli ? 'CLI 登录' : '桌面登录');
   }
-  return kept.map(entry => entry.bytes);
+  return kept.map(({ entry, source }) => ({ bytes: entry.bytes, source }));
 }
 
 export function hasPendingNativeCleanup(): boolean {

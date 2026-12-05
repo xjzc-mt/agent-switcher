@@ -21,13 +21,13 @@ module.exports = suite(
         make('短期充足','plus',100,55),make('缺少5h','plus',null,9),make('缺少7d','plus',90,null),
         make('缓存查询','plus',85,62,'error'),make('首次查询','plus',null,null,'error'),make('刚导入','plus',null,null,'unverified'),
         make('失效Plus','plus',100,90,'expired'),make('鉴权拒绝','pro',50,60,'error',{authFailure:'authentication-rejected'}),
-        make('候选凭据','prolite',null,null,'unverified',{stagedReplacement:true}),make('文件损坏',null,null,null,'error',{available:false})];
+        make('文件损坏',null,null,null,'error',{available:false})];
       $('badge-count-codex').textContent=agent.profiles.length;syncSidebarLabels();
       accountLayout='cards';selectTab('codex');
     }`);
     const invalid = '[data-family="__invalid__"]', foldInvalid = fold('__invalid__');
     const invalidPlans = () => run(`Object.fromEntries([...document.querySelectorAll('${invalid} .account-card')].map(c => [c.dataset.profile, c.querySelector('.plan-tier')?.textContent ?? '']))`);
-    const plans = { '失效Plus':'Plus', '鉴权拒绝':'Pro·200', '候选凭据':'Pro·100', '文件损坏':'' };
+    const plans = { '失效Plus':'Plus', '鉴权拒绝':'Pro·200', '文件损坏':'' };
     const geometry = () => run(`(()=>{
       const cards=[...document.querySelectorAll('.account-card')],get=name=>cards.find(c=>c.dataset.profile===name);
       return {heights:Object.fromEntries(cards.map(c=>[c.dataset.profile,c.offsetHeight])),
@@ -93,7 +93,7 @@ module.exports = suite(
     assert.deepEqual(await invalidPlans(), plans);
     assert.equal(await run(`document.querySelector('${invalid} .accounts-grid').hidden`),false);
     assert.equal(await run(`document.querySelector('.account-group-toggle').disabled`),true);
-    for (const [word, profile] of [['待验证凭据','候选凭据'], ['凭据不可用','文件损坏']]) {
+    for (const [word, profile] of [['凭据不可用','文件损坏']]) {
       await search(word);
       assert.deepEqual(await invalidPlans(), { [profile]: plans[profile] });
     }

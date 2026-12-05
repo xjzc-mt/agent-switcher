@@ -25,9 +25,72 @@ module.exports = suite(
     const release = { version: '1.1.0', name: 'AgentSwitcher-1.1.0-arm64.dmg', size: 125829120,
       downloadable: true, notes: '优化账号切换\n<img src=x onerror="window.updateInjected=true">', url: 'https://github.com/example/ags/releases/tag/v1.1.0' };
 
+    const badgeInfo = () => run(`(() => {
+      const btn = document.querySelector('#utilitySettings'), badge = document.querySelector('#settingsUpdateBadge');
+      const defIcon = btn.querySelector('.settings-icon-default'), updIcon = btn.querySelector('.settings-icon-update');
+      const b = btn.getBoundingClientRect(), u = updIcon.getBoundingClientRect();
+      return { hidden: badge.hidden, badgeDisplay: getComputedStyle(badge).display, text: badge.textContent,
+        btnState: btn.dataset.updateState || '', title: btn.title, aria: btn.getAttribute('aria-label'),
+        btnSize: [Math.round(b.width), Math.round(b.height)], overflow: btn.scrollWidth > btn.clientWidth + 1,
+        defShown: getComputedStyle(defIcon).display !== 'none', updShown: getComputedStyle(updIcon).display !== 'none',
+        updSize: [Math.round(u.width), Math.round(u.height)], updCentered: Math.abs((u.left + u.right) - (b.left + b.right)) < 2 };
+    })()`);
+
+    await load();
+    await until('agentsData.length > 0');
+    assert.equal(await run(`!!document.querySelector('#appUpdatePanel')`), false);
+    assert.deepEqual(await run(`({ hidden: document.querySelector('#settingsUpdateBadge').hidden, title: document.querySelector('#utilitySettings').title })`), { hidden: true, title: '设置' });
+    for (const [status, expectedText, expectedTitle] of [
+      ['available', '有新版', '设置 · 发现新版本 v1.1.0'],
+      ['downloading', '有新版', '设置 · 发现新版本 v1.1.0'],
+      ['verifying', '有新版', '设置 · 发现新版本 v1.1.0'],
+      ['downloaded', '待安装', '设置 · 新版本 v1.1.0 待安装'],
+    ]) {
+      await state({ status, release, progress: status === 'downloading' ? 35 : 100 });
+      const expanded = await badgeInfo();
+      assert.ok(!expanded.hidden && expanded.defShown && !expanded.updShown, status);
+      assert.equal(expanded.text, expectedText);
+      assert.equal(expanded.title, expectedTitle);
+      assert.equal(expanded.aria, expectedTitle);
+      assert.equal(expanded.btnSize[1], 32);
+      assert.equal(expanded.overflow, false);
+    }
+    await run(`writeLayout('sidebarCollapsed', 'true'); applySidebar()`);
+    const collapsedBadge = await badgeInfo();
+    assert.equal(collapsedBadge.btnState, 'downloaded');
+    assert.deepEqual(collapsedBadge.btnSize, [36, 36]);
+    assert.deepEqual(collapsedBadge.updSize, [20, 20]);
+    assert.ok(!collapsedBadge.defShown && collapsedBadge.updShown && collapsedBadge.badgeDisplay === 'none' && collapsedBadge.updCentered && !collapsedBadge.overflow, JSON.stringify(collapsedBadge));
+    assert.equal(collapsedBadge.title, '设置 · 新版本 v1.1.0 待安装');
+    assert.equal(collapsedBadge.aria, '设置 · 新版本 v1.1.0 待安装');
+    await run(`writeLayout('sidebarCollapsed', 'false'); applySidebar()`);
+    for (const status of ['current', 'checking', 'unavailable', 'error', 'idle']) {
+      await state({ status, message: '' });
+      const info = await badgeInfo();
+      assert.ok(info.hidden && !info.btnState && info.defShown && !info.updShown && info.title === '设置' && info.aria === '设置', status);
+    }
+    await run(`sessionStorage.setItem('fixtureAppUpdateState', JSON.stringify(${JSON.stringify({ currentVersion: '1.0.0', status: 'downloaded', autoCheck: true, installMode: 'restart', release })}))`);
+    await load();
+    await until(`!document.querySelector('#settingsUpdateBadge').hidden && agentsData.length > 0`);
+    assert.equal(await run(`currentTab === 'codex' && !document.querySelector('#appUpdatePanel') && document.querySelector('#settingsUpdateBadge').textContent === '待安装'`), true);
+    window.setSize(880, 500); await pause(40);
+    await click('#utilitySettings');
+    await until(`(() => { const v = document.querySelector('#workspaceContent').getBoundingClientRect(), p = document.querySelector('#appUpdatePanel')?.getBoundingClientRect(); return !!p && p.bottom <= v.bottom + 1; })()`);
+    const inSettings = await badgeInfo();
+    assert.ok(inSettings.hidden && !inSettings.btnState && inSettings.title === '返回账号' && inSettings.aria === '返回账号');
+    assert.deepEqual(await run(`({ state: document.querySelector('#appUpdatePanel').dataset.updateState, badge: document.querySelector('#appUpdateBadge').textContent, diffBorder: getComputedStyle(document.querySelector('.app-update-card')).borderTopColor !== getComputedStyle(document.querySelector('.settings-preferences')).borderTopColor })`), { state: 'downloaded', badge: '待安装', diffBorder: true });
+    await run(`sessionStorage.removeItem('fixtureAppUpdateState')`);
+    window.setSize(880, 740);
     await load();
     await window.webContents.insertCSS('.btn { transition: none !important; }');
     await until('agentsData.length > 0');
+    window.webContents.send('app-quit-state', { waiting: true });
+    await until('!document.querySelector("#quitWaiting").hidden && document.querySelector("#viewTitle").hidden');
+    await run("selectTab('settings')");
+    assert.ok(await run('document.querySelector("#quitWaiting").getBoundingClientRect().width > 0'));
+    window.webContents.send('app-quit-state', { waiting: false });
+    await until('document.querySelector("#quitWaiting").hidden && !document.querySelector("#viewTitle").hidden');
+    await run("selectTab('codex')");
     assert.equal(await run(`!!document.querySelector('#appUpdatePanel')`), false);
     await run(`selectTab('settings')`);
     await until(`document.querySelector('#appUpdateVersion').textContent.includes('1.0.0')`);

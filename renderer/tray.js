@@ -55,6 +55,11 @@ function renderChoices(data) {
     row.replaceChildren(identity);
     const slots = account.windows.map(quotaView);
     if (account.weeklyPro || (!hasQuota && account.plan)) identity.append(element('span', 'plan', account.weeklyPro ? 'PRO' : account.plan));
+    if (account.expiry) {
+      const exp = element('span', 'expiry', account.expiry.text);
+      exp.dataset.expiry = account.expiry.level;
+      identity.append(exp);
+    }
     const description = slots.map(w => w.label + ' ' + w.text).join(' · ');
     row.title = [account.label, description, (account.cached || slots.some(w => w.invalidated)) && '上次记录'].filter(Boolean).join(' · ');
     if (hasQuota) {
@@ -120,6 +125,11 @@ function renderHome(content, data) {
     name.title = account.label;
     identity.append(name);
     if (account.plan) identity.append(element('span', 'plan', account.weeklyPro ? 'PRO' : account.plan));
+    if (account.expiry) {
+      const exp = element('span', 'expiry', account.expiry.text);
+      exp.dataset.expiry = account.expiry.level;
+      identity.append(exp);
+    }
     if (slots.length && (account.cached || slots.some(w => w.invalidated))) identity.append(element('span', 'cached', '上次记录'));
     content.append(identity);
   }
@@ -169,14 +179,14 @@ function renderSwitch() {
   $('switchDetail').textContent = busy ? '正在切换…' : message || [
     confirmation.clients.length && `将退出 ${confirmation.clients.join('、')}，切换后重新打开。请先结束正在进行的任务。`,
     confirmation.interrupted && '将先核对上次中断的切换。',
-    confirmation.unmanaged && '当前登录尚未保存。直接切换后可能需要重新登录。',
+    confirmation.unsaved?.detail,
     confirmation.migration && '完整凭据将存入桌面和 CLI 的私有登录文件，核对后移除旧钥匙串项。',
   ].filter(Boolean).join('\n');
   $('cancelSwitch').hidden = busy;
   $('cancelSwitch').textContent = message ? '返回' : '取消';
-  $('skipSave').hidden = busy || !confirmation?.unmanaged;
+  $('skipSave').hidden = busy || !confirmation?.unsaved;
   $('confirmSwitch').hidden = busy || !confirmation;
-  if (confirmation) $('confirmSwitch').textContent = confirmation.unmanaged ? '保存并切换' : confirmation.clients.length ? '退出并切换' : '确认切换';
+  if (confirmation) $('confirmSwitch').textContent = confirmation.unsaved ? '保存并切换' : confirmation.clients.length ? '退出并切换' : '确认切换';
 }
 async function switchAccount(row, saveUnmanaged) {
   if (switching?.busy || (!row && !switching?.confirmation)) return;
@@ -197,7 +207,7 @@ async function switchAccount(row, saveUnmanaged) {
     return panel.close();
   }
   render();
-  $(draft.confirmation ? 'confirmSwitch' : 'cancelSwitch').focus();
+  $(draft.confirmation && draft.confirmation.unsaved?.saveByDefault !== false ? 'confirmSwitch' : 'cancelSwitch').focus();
 }
 function cancelSwitch() {
   const name = switching?.name;

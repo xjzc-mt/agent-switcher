@@ -49,6 +49,13 @@ function validAsset(asset: any, tag: string): boolean {
     Number.isSafeInteger(asset.size) && asset.size > 0 && asset.size < 2 ** 31 &&
     asset.browser_download_url === assetUrl(tag, asset.name);
 }
+function releaseNotice(expectedName: string, hasAsset: boolean, hasManifest: boolean, invalidBundle?: boolean): string | undefined {
+  if (invalidBundle) return InvalidMacBundle.messageForUser;
+  if (!expectedName) return '请前往 GitHub 发布页查看适用于此系统的安装包';
+  if (!hasAsset) return '此版本没有适用于当前系统和架构的安装包，可在 GitHub 项目页查看发布信息';
+  if (!hasManifest) return '此版本缺少有效的发布者签名，可在 GitHub 项目页查看发布信息';
+  return undefined;
+}
 async function sha256(file: string): Promise<string> {
   const hash = createHash('sha256');
   for await (const bytes of fs.createReadStream(file)) hash.update(bytes);
@@ -106,15 +113,19 @@ export class AppUpdates {
       this.nextAutomaticCheck = Math.min(Number(cached.nextAutomaticCheck) || 0, now + DAY);
       this.retryAt = Math.min(Number(cached.retryAt) || 0, now + DAY);
       const record: ReleaseRecord = cached.record, info = record?.info;
-      if (info && info.name !== releaseAssetName(info.version, this.options.platform, this.options.arch)) {
+      if (!info || typeof info.version !== 'string' || typeof info.name !== 'string') return;
+      const expectedName = releaseAssetName(info.version, this.options.platform, this.options.arch) ?? '';
+      if (info.name !== expectedName) {
         this.nextAutomaticCheck = 0;
         return;
       }
-      if (!info || !newerVersion(info.version, this.options.currentVersion) ||
-        ![`v${info.version}`, info.version].some(tag => info.url === releaseUrl(tag) && record.assetUrl === assetUrl(tag, info.name)) ||
-        typeof info.name !== 'string' || !Number.isSafeInteger(info.size) || info.size <= 0 ||
+      const tag = [`v${info.version}`, info.version].find(candidate => info.url === releaseUrl(candidate));
+      if (!newerVersion(info.version, this.options.currentVersion) || !tag ||
+        !Number.isSafeInteger(info.size) || info.size < 0 ||
         typeof info.notes !== 'string' || typeof info.publishedAt !== 'string') return;
-      if (!verifyReleaseManifest(record.manifest, info, this.releaseKey)) record.manifest = undefined;
+      const hasAsset = !!expectedName && info.size > 0 && info.size < 2 ** 31 && record.assetUrl === assetUrl(tag, expectedName);
+      if (!hasAsset && (record.assetUrl !== '' || info.size !== 0)) return;
+      if (!hasAsset || !verifyReleaseManifest(record.manifest, info, this.releaseKey)) record.manifest = undefined;
       info.downloadable = !!record.manifest && !record.invalidBundle;
       this.record = record;
       if (info.downloadable && this.ownedFile(cached.downloadedPath, info.name)) {
@@ -122,7 +133,7 @@ export class AppUpdates {
         this.state.status = 'downloaded';
       } else {
         this.state.status = 'available';
-        if (record.invalidBundle) this.state.message = InvalidMacBundle.messageForUser;
+        this.state.message = releaseNotice(expectedName, hasAsset, !!record.manifest, record.invalidBundle);
       }
     } catch { /* An absent or stale cache must not block the application. */ }
   }
@@ -220,9 +231,7 @@ export class AppUpdates {
           notes: typeof release.body === 'string' ? release.body.slice(0, 8000) : '',
           publishedAt: typeof release.published_at === 'string' ? release.published_at : '',
           downloadable: !!manifest && !invalidBundle }, assetUrl: asset?.browser_download_url || '', manifest, invalidBundle };
-        const message = invalidBundle ? InvalidMacBundle.messageForUser : !name ? '请前往 GitHub 发布页查看适用于此系统的安装包' :
-          !asset ? '此版本没有适用于当前系统和架构的安装包，可在 GitHub 项目页查看发布信息' :
-          !manifest ? '此版本缺少有效的发布者签名，可在 GitHub 项目页查看发布信息' : undefined;
+        const message = releaseNotice(name, !!asset, !!manifest, invalidBundle);
         this.changed({ status: this.downloadedPath ? 'downloaded' : 'available', message });
       }
       this.save();

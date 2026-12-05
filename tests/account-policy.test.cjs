@@ -123,3 +123,121 @@ test('Antigravity ranks Gemini independently and keeps other limits available fo
   assert.equal(policy.quotaSlots(missing,'agy').length,2,'Keep an explicitly missing period for display');
   assert.equal(policy.quotaConfirmed(missing,now,'agy'),false);
 });
+
+test('subscription expiry defaults edit date to savedAt+1m without false alarms and extracts Codex JWT until', () => {
+  const refNow = new Date(2026, 11, 3, 12, 0).getTime(); // 2026-12-03
+  const unset = policy.subscriptionInfo({ savedAt: new Date(2026, 0, 31, 12).toISOString() }, undefined, refNow);
+  assert.equal(unset.unset, true);
+  assert.equal(unset.cardBadge, undefined);
+  assert.equal(unset.detailDate, '未设置');
+  assert.equal(unset.defaultExpiresAt, '2026-02-28');
+
+  const autoFar = policy.subscriptionInfo({ savedAt: '2026-11-12T00:00:00Z' }, '2026-12-18', refNow);
+  assert.equal(autoFar.cardBadge, undefined);
+  assert.deepEqual(autoFar.detailTag, { text: '剩 15 天', level: 'normal' });
+  assert.equal(autoFar.detailDate, '2026-12-18');
+
+  const tomorrow = policy.subscriptionInfo({}, '2026-12-04', refNow);
+  assert.deepEqual(tomorrow.cardBadge, { text: '明日到期', level: 'urgent' });
+  const soon = policy.subscriptionInfo({ subscription: { mode: 'date', expiresAt: '2026-12-08' } }, '2026-12-04', refNow);
+  assert.deepEqual(soon.cardBadge, { text: '剩 5 天', level: 'soon' });
+  const expired = policy.subscriptionInfo({ subscription: { mode: 'date', expiresAt: '2026-12-01' } }, undefined, refNow);
+  assert.deepEqual(expired.cardBadge, { text: '已到期', level: 'expired' });
+  const perpetual = policy.subscriptionInfo({ subscription: { mode: 'perpetual' } }, '2026-12-04', refNow);
+  assert.equal(perpetual.cardBadge, undefined);
+  assert.equal(perpetual.detailDate, '长期');
+
+  const { codexAgent } = require('../dist/agents/codex');
+  const { jwt } = require('./helpers/test-env.cjs');
+  const billing = (value, start, plan) => codexAgent.subscriptionBilling(Buffer.from(JSON.stringify({tokens:{access_token:'a', refresh_token:'r',
+    id_token:jwt({sub:'u','https://api.openai.com/auth':{
+      ...(plan !== undefined ? { chatgpt_plan_type: plan } : {}),
+      ...(start !== undefined ? { chatgpt_subscription_active_start: start } : {}),
+      chatgpt_subscription_active_until: value,
+    }})}})));
+  const until = value => billing(value)?.expiresAt;
+  const previousZone = process.env.TZ;
+  try {
+    process.env.TZ = 'Asia/Shanghai';
+    for (const value of ['2026-12-03T20:00:00Z', Date.UTC(2026,11,3,20)/1000]) assert.equal(until(value), '2026-12-04');
+    assert.equal(until('2028-02-29'), '2028-02-29');
+    for (const value of ['2026-02-31','2026-02-31T20:00:00Z']) assert.equal(until(value), undefined);
+    assert.deepEqual(billing('2026-11-02T17:32:56+00:00', '2026-10-02T16:32:56+00:00'), { expiresAt: '2026-11-03', monthly: true, anchorDay: 3 });
+    assert.deepEqual(billing('2026-02-28', '2026-01-31'), { expiresAt: '2026-02-28', monthly: true, anchorDay: 31 });
+    assert.deepEqual(billing('2028-02-29', '2028-01-31'), { expiresAt: '2028-02-29', monthly: true, anchorDay: 31 });
+    assert.deepEqual(billing('2026-04-30', '2026-03-31'), { expiresAt: '2026-04-30', monthly: true, anchorDay: 31 });
+    assert.deepEqual(billing('2026-11-21T04:23:24+00:00', '2026-09-21T04:23:24+00:00'), { expiresAt: '2026-11-21' });
+    assert.deepEqual(billing('2026-11-03', '2025-11-03'), { expiresAt: '2026-11-03' });
+
+    const shortFeb = billing('2026-02-28', '2026-01-31');
+    const mar30 = policy.subscriptionInfo({}, { ...shortFeb,
+      status: { plan: 'plus', state: 'ok', fetchedAt: '2026-03-30T04:00:00Z' } }, new Date(2026, 2, 30, 12).getTime());
+    assert.equal(mar30.detailDate, '2026-03-31');
+    assert.deepEqual(mar30.cardBadge, { text: '明日到期', level: 'urgent' });
+    assert.equal(policy.subscriptionInfo({}, { ...shortFeb,
+      status: { plan: 'plus', state: 'ok', fetchedAt: '2026-04-01T04:00:00Z' } }, new Date(2026, 3, 1, 12).getTime()).detailDate, '2026-04-30');
+    assert.equal(policy.subscriptionInfo({}, { ...shortFeb,
+      status: { plan: 'plus', state: 'ok', fetchedAt: '2026-05-01T04:00:00Z' } }, new Date(2026, 4, 1, 12).getTime()).detailDate, '2026-05-31');
+
+    const leapFeb = billing('2028-02-29', '2028-01-31');
+    const leapMar30 = policy.subscriptionInfo({}, { ...leapFeb,
+      status: { plan: 'pro', state: 'ok', fetchedAt: '2028-03-30T04:00:00Z' } }, new Date(2028, 2, 30, 12).getTime());
+    assert.equal(leapMar30.detailDate, '2028-03-31');
+    assert.deepEqual(leapMar30.cardBadge, { text: '明日到期', level: 'urgent' });
+
+    const rolledToday = policy.subscriptionInfo({}, { expiresAt: '2026-11-03', monthly: true, anchorDay: 3,
+      status: { plan: 'plus', state: 'ok', fetchedAt: '2026-12-03T13:20:20.517Z' } }, refNow);
+    assert.equal(rolledToday.detailDate, '2026-12-03');
+    assert.equal(rolledToday.defaultExpiresAt, '2026-12-03');
+    assert.deepEqual(rolledToday.cardBadge, { text: '今日到期', level: 'urgent' });
+
+    const nextDayUnrenewed = policy.subscriptionInfo({}, { expiresAt: '2026-11-03', monthly: true, anchorDay: 3,
+      status: { plan: 'plus', state: 'error', fetchedAt: '2026-12-03T13:20:20.517Z' } }, new Date(2026, 11, 4, 12).getTime());
+    assert.equal(nextDayUnrenewed.detailDate, '2026-12-03');
+    assert.deepEqual(nextDayUnrenewed.cardBadge, { text: '已到期', level: 'expired' });
+
+    const nextDayRenewed = policy.subscriptionInfo({}, { expiresAt: '2026-11-03', monthly: true, anchorDay: 3,
+      status: { plan: 'plus', state: 'ok', fetchedAt: '2026-12-04T02:00:00Z' } }, new Date(2026, 11, 4, 12).getTime());
+    assert.equal(nextDayRenewed.detailDate, '2027-01-03');
+    assert.equal(nextDayRenewed.cardBadge, undefined);
+    assert.deepEqual(nextDayRenewed.detailTag, { text: '剩 30 天', level: 'normal' });
+
+    // Same-day until across id_token and access_token preserves whichever token carries subscriptionStart.
+    const dualBilling = (idAuth, accessAuth) => codexAgent.subscriptionBilling(Buffer.from(JSON.stringify({tokens:{
+      refresh_token:'r', id_token:jwt({sub:'u','https://api.openai.com/auth':idAuth}),
+      access_token:jwt({sub:'u','https://api.openai.com/auth':accessAuth}),
+    }})));
+    assert.deepEqual(dualBilling(
+      { chatgpt_subscription_active_until: '2026-11-03' },
+      { chatgpt_subscription_active_start: '2026-10-03', chatgpt_subscription_active_until: '2026-11-03' },
+    ), { expiresAt: '2026-11-03', monthly: true, anchorDay: 3 });
+
+    // Free plan accounts suppress all subscription expiry badges and detail rows (including before first quota refresh).
+    assert.deepEqual(billing('2026-11-21T04:23:24+00:00', '2026-09-21T04:23:24+00:00', 'free'), { plan: 'free' });
+    assert.deepEqual(policy.subscriptionInfo({ subscription: { mode: 'date', expiresAt: '2026-12-05' } },
+      { plan: 'free', status: { available: true, state: 'unverified' } }, new Date(2026, 11, 4, 12).getTime()), { mode: 'free', free: true });
+    assert.deepEqual(policy.subscriptionInfo({},
+      { plan: 'free', status: { plan: 'plus', state: 'ok', planUnconfirmed: true } }, new Date(2026, 11, 4, 12).getTime()), { mode: 'free', free: true });
+    assert.equal(policy.subscriptionInfo({ subscription: { mode: 'date', expiresAt: '2026-12-20' } },
+      { plan: 'free', status: { plan: 'plus', state: 'ok', fetchedAt: '2026-12-04T02:00:00Z' } }, new Date(2026, 11, 4, 12).getTime()).detailDate, '2026-12-20');
+    const downgradedFree = policy.subscriptionInfo({ subscription: { mode: 'date', expiresAt: '2026-12-03' } },
+      { expiresAt: '2026-11-03', monthly: true, anchorDay: 3,
+        status: { plan: 'free', state: 'ok', fetchedAt: '2026-12-04T02:00:00Z', paidAt: '2026-12-03T13:20:20.517Z' } }, new Date(2026, 11, 4, 12).getTime());
+    assert.deepEqual(downgradedFree, { mode: 'free', free: true });
+
+    // Non-free unrecognized plan retains prior paidAt cutoff without advancing further.
+    const unrecognizedPlan = policy.subscriptionInfo({}, { expiresAt: '2026-11-03', monthly: true, anchorDay: 3,
+      status: { plan: 'unlisted_future_tier', state: 'ok', fetchedAt: '2026-12-05T02:00:00Z', paidAt: '2026-12-03T13:20:20.517Z' } }, new Date(2026, 11, 5, 12).getTime());
+    assert.equal(unrecognizedPlan.detailDate, '2026-12-03');
+    assert.equal(policy.subscriptionInfo({}, { expiresAt: '2026-11-03', monthly: true, anchorDay: 3,
+      status: { plan: 'unlisted_future_tier', state: 'ok', fetchedAt: '2026-12-05T02:00:00Z' } }, new Date(2026, 11, 5, 12).getTime()).detailDate, '2026-11-03');
+
+    process.env.TZ = 'America/Los_Angeles';
+    const suggestion = savedAt => policy.subscriptionInfo({savedAt}, undefined, new Date(2026,2,15,12).getTime()).defaultExpiresAt;
+    assert.equal(suggestion('2026-06-01'), '2026-07-01');
+    assert.equal(suggestion('2026-06-01T00:00:00Z'), '2026-06-30');
+    assert.equal(suggestion('2026-02-31'), '2026-04-15');
+  } finally {
+    if (previousZone === undefined) delete process.env.TZ; else process.env.TZ = previousZone;
+  }
+});

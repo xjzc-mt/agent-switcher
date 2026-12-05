@@ -412,15 +412,24 @@ button:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-v
   gap: 7px;
   padding:8px; border-top:0; background:transparent;
 }
-.sidebar-setting { justify-content:flex-start; padding:0 8px; gap:8px; height:32px; background:transparent; border:0; box-shadow:none; font-size:12px; }
+.sidebar-setting { position:relative; justify-content:flex-start; padding:0 8px; gap:8px; height:32px; background:transparent; border:0; box-shadow:none; font-size:12px; }
 .sidebar-setting:hover,.sidebar-setting.active { background:#e7e9f5; box-shadow:none; }
 .sidebar-setting svg { width:18px; height:18px; flex-shrink:0; }
-.sidebar.collapsed .nav-name,.sidebar.collapsed .nav-badge,.sidebar.collapsed .menu-section-label,.sidebar.collapsed #settingsLabel,.sidebar.collapsed .sidebar-resizer { display:none; }
+.settings-icon-update { display:none; }
+.settings-update-badge { display:inline-flex; align-items:center; margin-left:auto; padding:0 6px; height:18px; line-height:18px; border-radius:999px; font-size:10px; font-weight:600; color:var(--brand-text); background:var(--brand-bg); box-shadow:inset 0 0 0 1px rgba(79,70,229,.22); flex-shrink:0; }
+.settings-update-badge[data-state="downloaded"] { color:#fff; background:var(--brand); box-shadow:none; }
+.sidebar.collapsed .nav-name,.sidebar.collapsed .nav-badge,.sidebar.collapsed .menu-section-label,.sidebar.collapsed #settingsLabel,.sidebar.collapsed .settings-update-badge,.sidebar.collapsed .sidebar-resizer { display:none; }
 .sidebar.collapsed .sidebar-menu { padding:16px 10px; gap:6px; align-items:center; }
 .sidebar.collapsed .nav-item { justify-content:center; min-height:36px; width:36px; height:36px; padding:8px; border-radius:8px; }
 .sidebar.collapsed .nav-logo-wrap,.sidebar.collapsed .nav-logo-wrap svg { width:20px; height:20px; }
 .sidebar.collapsed .sidebar-footer { padding:10px; }
 .sidebar.collapsed .sidebar-setting { justify-content:center; width:36px; height:36px; padding:8px; border-radius:8px; }
+.sidebar.collapsed .sidebar-setting[data-update-state] { color:var(--brand-text); background:var(--brand-bg); box-shadow:inset 0 0 0 1px rgba(79,70,229,.26); }
+.sidebar.collapsed .sidebar-setting[data-update-state]:hover { background:#e0e7ff; }
+.sidebar.collapsed .sidebar-setting[data-update-state="downloaded"] { color:#fff; background:var(--brand); box-shadow:none; }
+.sidebar.collapsed .sidebar-setting[data-update-state="downloaded"]:hover { background:var(--brand-hover); }
+.sidebar.collapsed .sidebar-setting[data-update-state] .settings-icon-default { display:none; }
+.sidebar.collapsed .sidebar-setting[data-update-state] .settings-icon-update { display:block; width:20px; height:20px; }
 /* Keep controls inside one drag region, with clearance for native traffic lights. */
 .workspace-topbar {
   grid-column: 1 / -1;
@@ -659,8 +668,16 @@ button:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-v
   word-break: break-all;
   min-width:0; margin:0; height:16px; line-height:16px; font-size:11px; font-family:inherit; color:var(--text-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
 }
-.account-secondary { display:flex; align-items:baseline; gap:5px; min-width:0; height:16px; }
+.account-secondary { display:flex; align-items:center; gap:4px; min-width:0; height:16px; overflow:hidden; }
 .account-secondary .account-email-sub { flex:1; }
+.account-expiry-pill {
+  display:inline-flex; align-items:center; flex-shrink:0; height:15px; line-height:15px; padding:0 4px;
+  border-radius:3.5px; font-size:10px; font-weight:600; white-space:nowrap; font-variant-numeric:tabular-nums;
+}
+.account-expiry-pill[data-expiry="normal"] { color:var(--quota-normal-text); background:var(--quota-normal-bg); font-weight:500; }
+.account-expiry-pill[data-expiry="soon"] { color:var(--quota-low-text); background:var(--quota-low-bg); }
+.account-expiry-pill[data-expiry="urgent"] { color:#9a3412; background:#ffedd5; }
+.account-expiry-pill[data-expiry="expired"] { color:var(--quota-empty-text); background:var(--quota-empty-bg); }
 .card-actions {
   display:flex; align-items:center;
   gap:5px; flex-shrink:0; justify-content:flex-end;
@@ -745,6 +762,13 @@ button:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-v
 .setting-cleanup .setting-copy { flex:1; }
 .setting-cleanup>button { flex-shrink:0; gap:5px; }
 .app-update-card { display:flex; flex-direction:column; gap:12px; padding-bottom:12px; }
+#appUpdatePanel[data-update-state] h3 { color:var(--brand-text); font-weight:600; }
+#appUpdatePanel[data-update-state] h3::after { border-top-color:#c7d2fe; }
+#appUpdatePanel[data-update-state] .app-update-card { border-color:#a5b4fc; background:linear-gradient(180deg,#eef2ff 0%,#ffffff 64%); box-shadow:0 4px 16px rgba(79,70,229,.08); }
+#appUpdatePanel[data-update-state] .app-update-footer,#appUpdatePanel[data-update-state] .app-update-notes { border-top-color:#dbe3f8; }
+#appUpdatePanel[data-update-state] #appUpdateStatus { color:var(--brand-text); font-weight:600; }
+#appUpdatePanel[data-update-state] .app-update-link { color:var(--brand); font-weight:500; }
+.app-update-name .settings-update-badge { margin-left:0; height:17px; line-height:17px; align-self:center; }
 .app-update-heading,.app-update-footer { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
 .app-update-footer { border-top:1px solid var(--border); padding-top:10px; }
 .app-update-identity { display:flex; flex:1 1 196px; align-items:center; gap:8px; min-width:0; }
@@ -783,8 +807,20 @@ button:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-v
 .account-name-error { grid-column:1/-1; color:var(--pool-empty); font-size:11px; line-height:1.4; font-weight:400; }
 .account-dialog-email { color:var(--text-muted); font-size:12px; overflow-wrap:anywhere; margin-bottom:16px; user-select:text; }
 .account-detail-line { display:flex; align-items:baseline; justify-content:space-between; gap:12px; margin:12px 0; font-size:12px; }
-.account-detail-line>span { color:var(--text-muted); }
+.account-detail-line>span { color:var(--text-muted); flex-shrink:0; }
 .account-detail-line b { font-weight:500; overflow-wrap:anywhere; }
+.account-expiry-line { align-items:center; min-height:24px; margin:10px 0; }
+.account-expiry-value,.account-expiry-editor { display:flex; align-items:center; justify-content:flex-end; gap:5px; min-width:0; }
+.account-expiry-value b { font-variant-numeric:tabular-nums; white-space:nowrap; }
+.account-expiry-value b.is-unset { color:var(--text-muted); font-weight:400; }
+.account-expiry-line .btn-icon-ghost { width:24px; height:24px; padding:0; flex-shrink:0; }
+.account-expiry-save { color:var(--brand); }
+.account-expiry-input { height:26px; padding:0 6px; border:1px solid var(--border); border-radius:5px; background:var(--surface); color:var(--text); font:inherit; font-size:11.5px; font-variant-numeric:tabular-nums; }
+.account-expiry-input:focus-visible { border-color:var(--brand); outline:none; }
+.account-expiry-input:disabled { background:var(--bg); color:var(--text-muted); }
+.account-perpetual-btn { height:26px; padding:0 7px; border:1px solid var(--border); border-radius:5px; background:var(--surface); color:var(--text-muted); font:inherit; font-size:11px; white-space:nowrap; cursor:pointer; }
+.account-perpetual-btn:hover { border-color:#c9c7ff; color:var(--brand); }
+.account-perpetual-btn[aria-pressed="true"] { background:var(--brand-bg); border-color:#c9c7ff; color:var(--brand-text); font-weight:600; }
 .detail-quota-list,.reset-credit-detail { border-top:1px solid var(--border); padding-top:8px; margin-top:10px; }
 .reset-credit-detail strong { font-size:12px; }
 .reset-credit-detail p { color:var(--text-muted); font-size:11px; line-height:1.6; margin-top:4px; }
@@ -809,7 +845,6 @@ button:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-v
 .detail-delete-confirm>p { font-size:12px; line-height:18px; overflow-wrap:anywhere; }
 .detail-delete-confirm>span { font-size:11px; line-height:18px; color:var(--text-muted); }
 .detail-delete-confirm .delete-retained { display:block; margin-top:6px; }
-.delete-profile-list { max-height:100px; overflow:auto; padding-left:18px; margin:6px 0; font-size:11px; line-height:18px; overflow-wrap:anywhere; }
 .delete-logout-choice { display:flex; align-items:center; gap:7px; margin:10px 0 4px; font-size:12px; line-height:18px; }
 .delete-logout-choice input { margin:0; accent-color:var(--brand); }
 .detail-delete-error { margin-top:6px; color:var(--pool-empty); }
@@ -936,6 +971,13 @@ button:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-v
 .model-name-full { display:none; }
 [data-layout="cards"] .account-card { container:backup-card / inline-size; }
 [data-layout="cards"] .account-card:not(.credential-card) { grid-template-rows:auto 1fr; }
+[data-layout="cards"] .account-card:has(.account-secondary .account-expiry-pill) {
+  padding-block:4px; grid-template-rows:26px 16px auto;
+  & .account-summary { display:contents; }
+  & .account-title-row { grid-area:1/1; }
+  & .card-actions { grid-area:1/2; }
+  & .account-secondary { grid-column:1/-1; grid-row:2; }
+}
 [data-layout="cards"] .card-resources>.quota-summary { flex-wrap:nowrap; justify-content:space-between; gap:8px; margin-top:6px; padding-top:6px; border-top:1px solid var(--border); }
 [data-layout="cards"] .quota-summary-name,[data-layout="cards"] .quota-summary-windows { white-space:nowrap; flex-wrap:nowrap; }
 @container backup-card (max-width:188.99px) {

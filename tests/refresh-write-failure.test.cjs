@@ -56,55 +56,48 @@ test('a verified access-token-only change keeps its recovery copy and permits re
   assert.equal(rpc.mock.callCount(), 2);
 });
 
-for (const staged of [false, true]) {
-  test(`uncommitted ${staged ? 'candidate' : 'ordinary'} exchange survives a new process without submitting its token again`, async t => {
-    const name = staged ? 'candidate' : 'ordinary', dir = store.profileDir('codex', name);
-    const file = path.join(dir, 'auth.json');
-    utils.atomicWrite(file, auth(name, 'original'));
-    if (staged) utils.atomicWrite(file + '.pending', auth(name, 'candidate'));
-    const incoming = staged ? 'candidate' : 'original';
-    let recovery;
-    const rpc = t.mock.method(agent, 'queryLiveRpc', async directory => {
-      recovery = directory;
-      restore.add(directory);
-      utils.atomicWrite(path.join(directory, 'auth.json'), auth(name, 'successor'));
-      return quota;
-    });
-    const replace = utils.replaceFiles;
-    const fault = t.mock.method(utils, 'replaceFiles', (directory, ...args) => {
-      if (directory === dir) throw new Error('fixture credential write failed');
-      return replace(directory, ...args);
-    });
-    await assert.rejects(accounts.refreshAccount(agent, name, true), error =>
-      error.message.includes('fixture credential write failed') && error.message.includes(recovery));
-    assert.equal(rpc.mock.callCount(), 1);
-    assert.deepEqual(utils.readBuffer(file), auth(name, 'original'));
-    assert.deepEqual(utils.readBuffer(path.join(recovery, 'auth.json')), auth(name, 'successor'));
-    fault.mock.restore();
-
-    const output = execFileSync(process.execPath, ['-e', `
-      require('node:os').homedir = () => process.argv[1];
-      require('./tests/helpers/test-env.cjs').installMockKeychain();
-      const { codexAgent } = require('./dist/agents/codex');
-      codexAgent.queryLiveRpc = () => { throw new Error('unexpected second exchange'); };
-      require('./dist/accounts').refreshAccount(codexAgent, process.argv[2], true).then(
-        status => process.stdout.write(JSON.stringify(status)), error => process.stdout.write(error.message));
-    `, home, name], { encoding: 'utf8' });
-    if (staged) assert.ok(output.includes(recovery));
-    else {
-      const waiting = JSON.parse(output);
-      assert.equal(waiting.state, 'unverified');
-      assert.match(waiting.extra, /仍在处理凭据/);
-    }
-    const marker = fs.readFileSync(path.join(recovery, '.ags-temporary-owner.json'), 'utf8');
-    assert.equal(marker.includes(incoming), false);
-    utils.atomicWrite(staged ? file + '.pending' : file, auth(name, 'official-fresh'));
-    assert.equal((await accounts.refreshAccount(agent, name, true)).state, 'ok');
-    assert.equal(rpc.mock.callCount(), 2);
+test('uncommitted ordinary exchange survives a new process without submitting its token again', async t => {
+  const name = 'ordinary', dir = store.profileDir('codex', name);
+  const file = path.join(dir, 'auth.json');
+  utils.atomicWrite(file, auth(name, 'original'));
+  let recovery;
+  const rpc = t.mock.method(agent, 'queryLiveRpc', async directory => {
+    recovery = directory;
+    restore.add(directory);
+    utils.atomicWrite(path.join(directory, 'auth.json'), auth(name, 'successor'));
+    return quota;
   });
-}
+  const replace = utils.replaceFiles;
+  const fault = t.mock.method(utils, 'replaceFiles', (directory, ...args) => {
+    if (directory === dir) throw new Error('fixture credential write failed');
+    return replace(directory, ...args);
+  });
+  await assert.rejects(accounts.refreshAccount(agent, name, true), error =>
+    error.message.includes('fixture credential write failed') && error.message.includes(recovery));
+  assert.equal(rpc.mock.callCount(), 1);
+  assert.deepEqual(utils.readBuffer(file), auth(name, 'original'));
+  assert.deepEqual(utils.readBuffer(path.join(recovery, 'auth.json')), auth(name, 'successor'));
+  fault.mock.restore();
 
-test('a rejected exchange for another workspace cannot replay through a new Session update', async t => {
+  const output = execFileSync(process.execPath, ['-e', `
+    require('node:os').homedir = () => process.argv[1];
+    require('./tests/helpers/test-env.cjs').installMockKeychain();
+    const { codexAgent } = require('./dist/agents/codex');
+    codexAgent.queryLiveRpc = () => { throw new Error('unexpected second exchange'); };
+    require('./dist/accounts').refreshAccount(codexAgent, process.argv[2], true).then(
+      status => process.stdout.write(JSON.stringify(status)), error => process.stdout.write(error.message));
+  `, home, name], { encoding: 'utf8' });
+  const waiting = JSON.parse(output);
+  assert.equal(waiting.state, 'unverified');
+  assert.match(waiting.extra, /仍在处理凭据/);
+  const marker = fs.readFileSync(path.join(recovery, '.ags-temporary-owner.json'), 'utf8');
+  assert.equal(marker.includes('original'), false);
+  utils.atomicWrite(file, auth(name, 'official-fresh'));
+  assert.equal((await accounts.refreshAccount(agent, name, true)).state, 'ok');
+  assert.equal(rpc.mock.callCount(), 2);
+});
+
+test('a rejected exchange for another workspace cannot replay on refresh or re-import', async t => {
   const backup = require('../dist/backup');
   const name = 'wrong-result', dir = store.profileDir('codex', name);
   const file = path.join(dir, 'auth.json'), original = auth(name, 'original'), candidate = auth(name, 'candidate');
@@ -121,11 +114,14 @@ test('a rejected exchange for another workspace cannot replay through a new Sess
     return quota;
   });
   await submit();
+  assert.deepEqual(utils.readBuffer(file), candidate);
+  const res = await accounts.refreshAccount(agent, name, true);
+  assert.equal(res.state, 'expired');
+  assert.equal(res.refreshConsumed, true);
+  await assert.rejects(submit(), /已被消耗/);
   assert.equal((await accounts.refreshAccount(agent, name, true)).state, 'expired');
-  assert.deepEqual(utils.readBuffer(file), original);
-  await submit();
-  await assert.rejects(accounts.refreshAccount(agent, name, true), error => error.message.includes(recovery));
   assert.equal(rpc.mock.callCount(), 1);
+  assert.ok(fs.existsSync(recovery));
 });
 
 function interruptedQuota(name, output, legacy = false) {

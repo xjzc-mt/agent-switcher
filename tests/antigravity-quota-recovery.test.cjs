@@ -185,7 +185,10 @@ test('switch and backup each recover the same successor on first use, including 
         assert.deepEqual((await installBackup(archive, [key])).imported, [key]);
         assert.deepEqual(agent.credentials(profileDir('agy', profile))[file], next);
         save(profile, other);
-        assert.equal((await installBackup(archive, [key])).skipped.length, 1);
+        const restored = await installBackup(archive, [key]);
+        assert.deepEqual(restored.imported, []);
+        assert.deepEqual(restored.skipped, [{ key, existing: key }]);
+        assert.equal(fs.existsSync(profileDir('agy', profile + '-import-1')), false);
         assert.deepEqual(agent.credentials(profileDir('agy', profile))[file], other);
       } finally {
         fs.rmSync(pool, { recursive:true, force:true });
@@ -258,9 +261,8 @@ test('a running spare query holds off save, trusted re-login and backup replacem
       assert.deepEqual(agent.readCredentials(profileDir('agy',profile))[file],original);
     } finally { release.resolve(); }
     await Promise.all([refresh, update]);
-    const committed = action === 'backup' ? require('../dist/utils').readBuffer(path.join(profileDir('agy',profile),file+'.pending'))
-      : agent.readCredentials(profileDir('agy',profile))[file];
-    assert.deepEqual(committed,fresh);
+    const committed = agent.readCredentials(profileDir('agy', profile))[file];
+    assert.deepEqual(committed, fresh);
     rpc.mock.restore();
   }
 });
@@ -271,7 +273,7 @@ test('trusted re-login and final removal dispose only superseded recovery files 
   const store = require('../dist/store'), lifecycle = require('../dist/temporary-credentials');
   const native = require('../dist/antigravity-native'), file = agent.authFiles[0];
   t.mock.method(native,'readNativeToken',()=>null);
-  for (const action of ['replace','remove','alias','writer']) {
+  for (const action of ['replace','remove','alias','remove-alias','writer']) {
     const profile='retire-'+action, email=profile+'@example.test', old=credential(email,'old','2000-01-01T00:00:00Z');
     agent.writeCredentials(profileDir('agy',profile),{[file]:old});
     store.writeProfileMeta('agy',profile,{snapshot:{available:true,state:'error',authFailure:'quota-recovery-required'}});
@@ -284,10 +286,14 @@ test('trusted re-login and final removal dispose only superseded recovery files 
     const marker = path.join(dir,'.ags-temporary-owner.json');
     if (action==='writer') fs.writeFileSync(marker,JSON.stringify({...JSON.parse(fs.readFileSync(marker)),launching:true}));
     if (action==='alias') agent.writeCredentials(profileDir('agy',profile+'-copy'),{[file]:old});
-    if(action==='remove') await accounts.removeAccount(agent,profile);
+    if (action==='remove-alias') {
+      const cli = JSON.parse(old); delete cli.id_token_email;
+      agent.writeCredentials(profileDir('agy',profile+'-cli'),{[file]:Buffer.from(JSON.stringify(cli))});
+    }
+    if(action.startsWith('remove')) await accounts.removeAccount(agent,profile);
     else await accounts.updateAccountCredentials(accounts.credentialUpdateTarget(agent,profile),
       {[file]:credential(email,'new','2090-01-01T00:00:00Z')},undefined,{trusted:true});
-    const retain=action==='alias'||action==='writer';
+    const retain=action==='alias'||action==='remove-alias'||action==='writer';
     assert.equal(fs.existsSync(dir),retain,action);
     assert.equal(fs.existsSync(path.join(store.STORE_DIR,intent)),retain,action);
   }

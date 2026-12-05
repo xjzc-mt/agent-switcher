@@ -49,25 +49,6 @@ test('an email conflict backs off on both the dashboard and backend until regist
   assert.equal(queries, 1);
 });
 
-test('a damaged candidate stops automatic checks for that profile until the file is repaired', async () => {
-  put(agent.homeDir, 'outside');
-  put(dir('damaged-candidate'), 'staged-file');
-  const candidate = file(dir('damaged-candidate')) + '.pending';
-  fs.mkdirSync(candidate);
-  store.writeProfileMeta('codex', 'damaged-candidate', { snapshot: { state:'ok', available:true, plan:'plus' } });
-  const card = () => accounts.dashboard()[0].profiles.find(p => p.name === 'damaged-candidate');
-  assert.equal(card().refreshAt, Infinity);
-  assert.equal(card().meta.snapshot.plan, 'plus');
-  let queries = 0;
-  agent.queryLiveRpc = async () => { queries++; return success(); };
-  await assert.rejects(async () => accounts.refreshAccount(agent, 'damaged-candidate', true), /普通文件/);
-  assert.equal(queries, 0);
-  fs.rmdirSync(candidate);
-  assert.ok(card().refreshAt <= Date.now());
-  assert.equal((await accounts.refreshAccount(agent, 'damaged-candidate')).state, 'ok');
-  assert.equal(queries, 1);
-});
-
 test('a newer current generation committed by another process supplies the dashboard deadline', async () => {
   const name = 'external-commit', card = () => accounts.dashboard()[0];
   put(agent.homeDir, name);
@@ -340,7 +321,6 @@ test('a busy Codex client owns live renewal while a spare account can still rota
   rpc.mock.mockImplementation(async (temp, allowRefresh) => {
     assert.equal(allowRefresh, false);
     assert.equal(version(temp), 'ags-refresh-disabled');
-    assert.throws(() => fs.writeFileSync(file(temp), '{}'));
     return success();
   });
   assert.equal((await accounts.refreshAccount(agent, 'live-card', true)).state, 'ok');

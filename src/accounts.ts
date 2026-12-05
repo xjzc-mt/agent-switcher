@@ -6,16 +6,17 @@ import { BaseAgent, StatusResult, Identity, type CredentialFiles, type Credentia
 import { codexAgent } from './agents/codex';
 import { codexQuotaRecovery, RecoveredCodexIdentity } from './codex-quota-recovery';
 import { antigravityAgent } from './agents/antigravity';
-import { resolveSavedNativeIdentity, withNativeReadSnapshot } from './antigravity-native';
-import { listProfiles, getActiveProfile, setActiveProfile, clearActiveProfile, profileDir, profileExists, readProfileMeta, writeProfileMeta, withStoreLock, validateName, sameProfileName, PENDING_RENAME_FILE, setInProcessRename, ProfileMeta } from './store';
-import { atomicWrite, replaceFiles, readBuffer, extractRefreshToken, fingerprint, differentEmail, type CredentialWriter } from './utils';
+import { compareNativeSessionCopies, resolveSavedNativeIdentity, withNativeReadSnapshot } from './antigravity-native';
+import { listProfiles, getActiveProfile, setActiveProfile, clearActiveProfile, profileDir, profileExists, readProfileMeta, writeProfileMeta, withStoreLock, validateName, sameProfileName, PENDING_RENAME_FILE, setInProcessRename, ProfileMeta, normalizeSubscription } from './store';
+import { atomicWrite, replaceFiles, readBuffer, extractRefreshToken, fingerprint, differentEmail, parseJsonBytes, type CredentialWriter } from './utils';
+import { readRegularFile, replacePrivateFile } from './private-files';
 import { runningClients } from './clients';
 import { logoutSupport, assertLogoutReady, clearClientCredentials } from './client-logout';
 import { discardSupersededQuota, PendingQuotaConflict, ConsumedCodexRotation, recordCodexQuotaOutput, createTemporaryCredentials, releaseTemporaryCredentials, removeTemporaryCredentials } from './temporary-credentials';
 import { MIN_REFRESH_INTERVAL_MS, refreshPeriodMs, quotaRefreshTimes, spareQuotaActivity } from './quota-refresh';
 import { readRefreshIntervals } from './settings';
 import { credentialState, credentialStateFromFiles, credentialOrder, snapshotForCredentials, CredentialChangedError, QuotaBearerRejected, LiveWriteDeferred } from './credential-state';
-import { assertCredentialWriteReady, STAGED_CREDENTIAL_SUFFIX } from './credential-vault';
+import { assertCredentialWriteReady } from './credential-vault';
 import { resultDiagnostic, stepDiagnostic } from './diagnostics';
 
 export const ALL_AGENTS: BaseAgent[] = [codexAgent, antigravityAgent];
@@ -35,13 +36,8 @@ export function setCriticalCommitTracker(commit: CredentialTracker, startSharedR
   sharedRenewalTracker = startSharedRenewal;
 }
 
-const stagedFileName = (agent: BaseAgent) => `${agent.authFiles[0]}${STAGED_CREDENTIAL_SUFFIX}`;
-const stagedFilePath = (agent: BaseAgent, dir: string) => path.join(dir, stagedFileName(agent));
-const stagedClientBusy = '客户端正在运行，为避免续期冲突暂不验证新凭据；请先关闭客户端后刷新验证';
+const legacyPendingFile = (agent: BaseAgent) => `${agent.authFiles[0]}.pending`;
 const nativeSourcesUnknown = '无法确认 Antigravity 的全部登录来源，已暂停续期。请检查官方登录存储后重试';
-function readStagedBytes(agent: BaseAgent, dir: string): Buffer | null {
-  return readBuffer(stagedFilePath(agent, dir));
-}
 
 function releaseLoginDirectory(agent: BaseAgent): void {
   const dir = loginDirs.get(agent.id);
@@ -99,19 +95,37 @@ function quotaSnapshot(agent: BaseAgent, revision?: string, registered?: string,
   return snapshot && agent.sharedQuotaLogin ? agent.sharedQuotaLogin.normalizeQuotaHistory(snapshot) : snapshot;
 }
 
+const { confirmedPaidAt, latestPaidAt }: {
+  confirmedPaidAt(status?: StatusResult): string | undefined;
+  latestPaidAt(a?: StatusResult, b?: StatusResult): string | undefined;
+} = require('../renderer/account-policy.js');
+
 function reportedQuotaHistory(status?: StatusResult) {
+  const paidAt = confirmedPaidAt(status);
   return {
     ...(status?.plan ? { plan: status.plan } : {}),
+    ...((status?.planUnconfirmed || status?.state === 'unverified') && (status?.plan || status?.quota?.plan) ? { planUnconfirmed: true } : {}),
     ...(status?.quota ? { quota: status.quota, fetchedAt: status.fetchedAt } : {}),
+    ...(paidAt ? { paidAt } : {}),
   };
 }
 
-function currentQuotaSnapshot(revision: string | undefined, saved?: StatusResult, live?: StatusResult) {
+function currentQuotaSnapshot(revision: string | undefined, saved?: StatusResult, live?: StatusResult, mergePaid = false) {
+  let chosen = saved || live;
   if (revision && live?.credentialRevision === revision) {
-    if (saved?.credentialRevision !== revision || live.refreshConsumed) return live;
-    if (!saved.refreshConsumed && Date.parse(live.checkedAt || '') > (Date.parse(saved.checkedAt || '') || 0)) return live;
+    if (saved?.credentialRevision !== revision || live.refreshConsumed) chosen = live;
+    else if (!saved.refreshConsumed && Date.parse(live.checkedAt || '') > (Date.parse(saved.checkedAt || '') || 0)) chosen = live;
   }
-  return saved || live;
+  if (!mergePaid || !chosen) return chosen;
+  const paidAt = latestPaidAt(saved, live);
+  return paidAt && paidAt !== chosen.paidAt ? { ...chosen, paidAt } : chosen;
+}
+
+function liveSnapshotForSave(agent: BaseAgent, identity: Identity, registeredEmail: string | undefined, revision: string | undefined) {
+  const live = liveCache.get(agent.id);
+  if (!live || live.identity !== identity.id) return undefined;
+  if (agent.bindsQuotaEmail && conflictingQuotaEmail(registeredEmail, identity.email, live.status)) return undefined;
+  return snapshotForCredentials(live.status, revision);
 }
 
 export function getProfileIdentity(agent: BaseAgent, name: string): { id?: string; email?: string } | undefined {
@@ -158,25 +172,75 @@ function nextBackupName(agentId: string): string {
   return `backup-${timestamp}`;
 }
 
-export function activeProfile(agent: BaseAgent): string | undefined {
-  const identity = safeIdentity(agent);
-  if (!identity) return undefined;
-  const matches = matchingProfiles(agent, identity).filter(name => {
-    try { return !readProfileMeta(agent.id, name).pendingLiveRevision || credentialState(agent, profileDir(agent.id, name)).revision === credentialState(agent).revision; }
-    catch { return false; }
+function selectActiveProfile(
+  agent: BaseAgent,
+  candidates: Array<{ name: string; pendingLiveRevision?: string; revision?: string; bytes?: Buffer | null }>,
+  liveRevision?: string,
+  liveBytes?: Buffer | null,
+): string | undefined {
+  const livePending = Boolean(liveRevision && candidates.some(c => c.pendingLiveRevision === liveRevision && c.revision !== liveRevision));
+  const anyPending = candidates.some(c => c.pendingLiveRevision && c.revision !== liveRevision);
+  const sameSession = (c: { bytes?: Buffer | null }) =>
+    Boolean(liveBytes && c.bytes && (agent.compareSessionCopies
+      ? agent.compareSessionCopies(liveBytes, c.bytes) !== undefined
+      : isSameLoginSession(agent, c.bytes, liveBytes)));
+  const eligible = candidates.filter(c => {
+    if (c.pendingLiveRevision && c.revision !== liveRevision) return false;
+    if (livePending && c.revision !== liveRevision) return false;
+    if (/^backup-\d+$/.test(c.name) && liveRevision && c.revision !== liveRevision &&
+        !sameSession(c) && (agent.sharedQuotaLogin || anyPending)) {
+      return false;
+    }
+    return true;
   });
-  return preferredMatch(agent, matches);
+  if (!eligible.length) return undefined;
+  const sessionMatches = eligible.filter(sameSession);
+  const narrowed = sessionMatches.length ? sessionMatches : eligible;
+  const revisions = new Map(narrowed.map(c => [c.name, c.revision]));
+  return preferredMatch(agent, narrowed.map(c => c.name), liveRevision, name => revisions.get(name));
 }
 
-function preferredMatch(agent: BaseAgent, matching: string[], liveRevision?: string) {
+function activeProfileCandidates(agent: BaseAgent, identity: Identity) {
+  return matchingProfiles(agent, identity).map(name => {
+    try {
+      const dir = profileDir(agent.id, name);
+      const files = agent.readCredentials(dir);
+      return {
+        name,
+        pendingLiveRevision: readProfileMeta(agent.id, name).pendingLiveRevision,
+        revision: credentialStateFromFiles(agent.id, Object.entries(files)).revision,
+        bytes: files[agent.authFiles[0]],
+      };
+    } catch { return { name }; }
+  });
+}
+
+export function activeProfile(agent: BaseAgent): string | undefined {
+  let liveFiles: CredentialFiles;
+  try { liveFiles = agent.readCredentials(); } catch { return undefined; }
+  const identity = agent.identity(agent.homeDir, liveFiles);
+  if (!identity) return undefined;
+  const liveRevision = credentialStateFromFiles(agent.id, Object.entries(liveFiles)).revision;
+  return selectActiveProfile(agent, activeProfileCandidates(agent, identity), liveRevision, liveFiles[agent.authFiles[0]]);
+}
+
+function preferredMatch(agent: BaseAgent, matching: string[], liveRevision?: string, profileRevision?: (name: string) => string | undefined) {
+  if (matching.length <= 1) return matching[0];
+  const revision = liveRevision ?? credentialState(agent).revision;
+  const revisionOf = (name: string) => {
+    if (profileRevision) return profileRevision(name);
+    try { return credentialState(agent, profileDir(agent.id, name)).revision; }
+    catch { return undefined; }
+  };
+  const exact = revision ? matching.filter(name => revisionOf(name) === revision) : [];
+  const candidates = exact.length ? exact : matching;
   const preferred = getActiveProfile(agent.id);
-  const nonBackup = matching.find(m => !/^backup-\d+$/.test(m));
-  if (preferred && matching.includes(preferred)) {
+  const nonBackup = candidates.find(m => !/^backup-\d+$/.test(m));
+  if (preferred && candidates.includes(preferred)) {
     if (!nonBackup || !/^backup-\d+$/.test(preferred)) return preferred;
-    if (agent.sharedQuotaLogin && credentialState(agent, profileDir(agent.id, preferred)).revision ===
-        (liveRevision ?? credentialState(agent).revision)) return preferred;
+    if (agent.sharedQuotaLogin && revisionOf(preferred) === revision) return preferred;
   }
-  return nonBackup || matching[0];
+  return nonBackup || candidates[0];
 }
 
 export function clientSwitchRevision(agent: BaseAgent): string {
@@ -253,6 +317,13 @@ export function preparedProfileCredentials(agent: BaseAgent, name: string, readC
   }
 }
 
+function clearPendingLiveRevision(agent: BaseAgent, name: string, warnings: string[]) {
+  try {
+    const meta = readProfileMeta(agent.id, name);
+    if (meta.pendingLiveRevision) writeProfileMeta(agent.id, name, { ...meta, pendingLiveRevision: undefined });
+  } catch { warnings.push('新登录已生效，待应用标记暂未清除'); }
+}
+
 function inspectSwitchTarget(agent: BaseAgent, name: string, expectedCurrentRevision?: string, preview = false) {
   return withNativeReadSnapshot(() => {
     const current = agent.readSwitchableCredentials();
@@ -260,8 +331,12 @@ function inspectSwitchTarget(agent: BaseAgent, name: string, expectedCurrentRevi
     const bytes = target[agent.authFiles[0]], live = current.files[agent.authFiles[0]];
     const alreadySelected = !!bytes && !!live?.equals(bytes) && !current.corrupted && !agent.hasPendingSwitchCleanup() &&
       (!expectedCurrentRevision || clientSwitchRevision(agent) === expectedCurrentRevision);
-    if (alreadySelected && !preview) setActiveProfile(agent.id, name);
-    return { target, alreadySelected };
+    const warnings: string[] = [];
+    if (alreadySelected && !preview) {
+      setActiveProfile(agent.id, name);
+      clearPendingLiveRevision(agent, name, warnings);
+    }
+    return { target, alreadySelected, warnings };
   });
 }
 
@@ -277,13 +352,13 @@ export async function previewTraySwitch(agent: BaseAgent, name: string) {
     const currentRevision = clientSwitchRevision(agent);
     const interrupted = agent.hasInterruptedSwitch?.() === true;
     // Partial desktop/CLI files can disagree until the verified switch journal is restored.
-    const unmanaged = !interrupted && needsUnmanagedChoice(agent, name);
+    const unsaved = interrupted ? undefined : switchBackupNotice(agent, name);
     const prepared = interrupted ? undefined : inspectSwitchTarget(agent, name, undefined, true);
     const target = prepared?.target ?? agent.credentials(dir);
     const targetRevision = credentialStateFromFiles(agent.id, Object.entries(target)).revision;
     const alreadySelected = !!agent.sharedQuotaLogin && prepared?.alreadySelected === true;
     const migration = !interrupted && !alreadySelected && agent.needsFileMigration?.(target[agent.authFiles[0]]) === true;
-    return { currentRevision, targetRevision, interrupted, unmanaged, migration, alreadySelected };
+    return { currentRevision, targetRevision, interrupted, unsaved, migration, alreadySelected };
   });
   // A live quota writer can leave a temporarily incomplete recovery file. Wait for its identity lock.
   const state = await withStoreLock(async () => {
@@ -338,17 +413,14 @@ async function syncCurrent(agent: BaseAgent, saveUnmanaged = true, skipPrimary =
     if (!active && saveUnmanaged) {
       const name = nextBackupName(agent.id);
       await agent.save(name, agent.homeDir, primaryFiles);
-      writeProfileMeta(agent.id, name, { email: primaryIdentity.email, savedAt: new Date().toISOString() });
+      const revision = credentialStateFromFiles(agent.id, Object.entries(primaryFiles)).revision;
+      const snapshot = liveSnapshotForSave(agent, primaryIdentity, primaryIdentity.email, revision);
+      writeProfileMeta(agent.id, name, { email: primaryIdentity.email, savedAt: new Date().toISOString(), ...(snapshot ? { snapshot } : {}) });
     }
   }
   const updated = new Map<string, string | undefined>();
   for (const aux of auxiliaries) {
-    let matches = matchingProfiles(agent, aux.identity);
-    if (matches.length && agent.sharedQuotaLogin) {
-      const file = agent.authFiles[0];
-      matches = matches.filter(name => agent.compareSessionCopies?.(aux.files[file], agent.readCredentials(profileDir(agent.id, name))[file]) !== undefined);
-      if (!matches.length) throw new Error('客户端认证回退文件与池内同账号的凭据无法确认新旧，已保留两个登录并取消切换');
-    }
+    const matches = matchingProfiles(agent, aux.identity, aux.files);
     if (matches.length) {
       const auxState = credentialStateFromFiles(agent.id, Object.entries(aux.files));
       for (const name of matches) {
@@ -453,10 +525,10 @@ export async function saveAccount(agent: BaseAgent, name: string, validateLogin?
     };
 
     const existingProfile = findExistingProfile(agent, identity);
-    const update = existingProfile && availableCredentialUpdateTarget(agent, existingProfile.name, { allowStaged: Boolean(isolatedSource) });
+    const update = existingProfile && availableCredentialUpdateTarget(agent, existingProfile.name);
     if (update) {
       const files = Object.keys(captured);
-      const { result } = await replaceAccountCredentialsLocked(update, source, { trusted: Boolean(isolatedSource), sourceFiles: captured });
+      const { result } = await replaceAccountCredentialsLocked(update, source, { sourceFiles: captured });
       finishSave(update.profile);
       return { ok: true, files, warnings: result.warning ? [result.warning] : [], profile: update.profile, updated: true };
     }
@@ -474,9 +546,6 @@ export async function saveAccount(agent: BaseAgent, name: string, validateLogin?
       if (!isSameIdentity(existing, identity)) {
         throw new Error('该名称已属于另一个账号，请使用新名称');
       }
-      if (fs.lstatSync(stagedFilePath(agent, destination), { throwIfNoEntry: false })) {
-        throw new Error('此账号已有待验证凭据，请刷新验证或使用「重新登录」');
-      }
       if (agent.usesCredentialRevisions) {
         const order = poolCopyOrder(agent, captured, agent.readCredentials(destination));
         if (order === 'older' || order === 'unknown') throw new Error('保存的凭据可能早于账号池中的版本，已取消覆盖');
@@ -486,10 +555,15 @@ export async function saveAccount(agent: BaseAgent, name: string, validateLogin?
     const isBackup = /^backup-\d+$/.test(name);
     if (isBackup) await syncCopies(agent, source, { files: captured });
     const result = await agent.save(name, source, captured);
+    try { fs.rmSync(path.join(destination, legacyPendingFile(agent)), { force: true }); } catch {}
     const saved = agent.credentials(destination);
     const meta = readProfileMeta(agent.id, name);
-    writeProfileMeta(agent.id, name, { ...meta, email: identity.email, savedAt: new Date().toISOString(),
-      snapshot: snapshotForCredentials(meta.snapshot, credentialStateFromFiles(agent.id, Object.entries(saved)).revision) });
+    const revision = credentialStateFromFiles(agent.id, Object.entries(saved)).revision;
+    const liveSnapshot = source === agent.homeDir ? liveSnapshotForSave(agent, identity, meta.email || identity.email, revision) : undefined;
+    const mergedSnapshot = currentQuotaSnapshot(revision, snapshotForCredentials(meta.snapshot, revision), liveSnapshot,
+      agent.id === 'codex' && !conflictingQuotaEmail(meta.email, identity.email, meta.snapshot));
+    writeProfileMeta(agent.id, name, { ...meta, pendingLiveRevision: undefined, email: identity.email, savedAt: meta.savedAt || new Date().toISOString(),
+      snapshot: mergedSnapshot });
     liveCache.delete(agent.id);
     finishSave(name);
     if (!isBackup) {
@@ -510,27 +584,42 @@ export async function saveAccount(agent: BaseAgent, name: string, validateLogin?
   });
 }
 
-export function needsUnmanagedChoice(agent: BaseAgent, name: string): boolean {
+/** Summarize only the local grants which would actually be displaced by this switch. */
+export function switchBackupNotice(agent: BaseAgent, name: string) {
   const { files, corrupted } = agent.readSwitchableCredentials();
-  const acceptedPrevious = readProfileMeta(agent.id, name).pendingLiveRevision;
-  const replacingPrevious = !!acceptedPrevious && acceptedPrevious === credentialStateFromFiles(agent.id, Object.entries(files)).revision;
-  const live = corrupted ? undefined : agent.identityFromBytes(files[agent.authFiles[0]]);
-  const targetId = agent.identity(profileDir(agent.id, name))?.id;
-  const native = agent.sharedQuotaLogin;
-  if (!replacingPrevious && live && (native || live.id !== targetId) && !matchingProfiles(agent, live, files).length) return true;
-  return agent.auxiliaryCredentials().some(aux =>
-    aux.identity.id !== live?.id && aux.identity.id !== targetId && !matchingProfiles(agent, aux.identity).length);
+  const file = agent.authFiles[0];
+  const live = corrupted ? undefined : agent.identityFromBytes(files[file]);
+  const accepted = readProfileMeta(agent.id, name).pendingLiveRevision;
+  const replacing = !!accepted && isSameIdentity(live, getProfileIdentity(agent, name)) &&
+    accepted === credentialStateFromFiles(agent.id, Object.entries(files)).revision;
+  const notes: string[] = [];
+  let saveByDefault = false;
+  function inspect(source: string, identity: Identity, copy: CredentialFiles) {
+    if (matchingProfiles(agent, identity, copy).length) return;
+    const saved = findExistingProfile(agent, identity);
+    const login = identity.email ? source + ' ' + identity.email : source + '（未提供邮箱）';
+    notes.push(saved ? `${login} 与「${saved.name}」使用不同授权。` : `${login} 尚未保存。`);
+    if (!saved) saveByDefault = true;
+  }
+  if (live && !replacing) inspect('当前登录', live, files);
+  for (const aux of agent.auxiliaryCredentials()) {
+    // An alternate may be a newer bearer from the very same primary grant.
+    if (live && agent.compareSessionCopies?.(files[file], aux.files[file]) !== undefined) continue;
+    inspect(aux.source, aux.identity, aux.files);
+  }
+  return notes.length ? { detail: notes.join('\n'), saveByDefault } : undefined;
 }
 
-export async function useAccount(agent: BaseAgent, name: string, options: { saveUnmanaged?: boolean; expectedCurrentRevision?: string; allowFileMigration?: boolean; recheckConfirmation?: () => void } = {}) {
+export async function useAccount(agent: BaseAgent, name: string, options: { saveUnmanaged?: boolean; expectedCurrentRevision?: string; allowFileMigration?: boolean; expectedBackupNotice?: ReturnType<typeof switchBackupNotice>; recheckConfirmation?: () => void } = {}) {
   return withProfileCredentialLocks([{ agent, profile: name }, { agent }], async lockedIds => {
     const unsupported = agent.switchSupport();
     if (unsupported) throw new Error(unsupported);
     const target = profileDir(agent.id, name);
     options.recheckConfirmation?.();
     if (agent.hasInterruptedSwitch?.()) await agent.recoverInterruptedSwitch?.();
-    if (agent.sharedQuotaLogin && inspectSwitchTarget(agent, name, options.expectedCurrentRevision).alreadySelected) {
-      return { ok: true, files: [], warnings: [] };
+    const prepared = agent.sharedQuotaLogin ? inspectSwitchTarget(agent, name, options.expectedCurrentRevision) : undefined;
+    if (prepared?.alreadySelected) {
+      return { ok: true, files: [], warnings: prepared.warnings };
     }
     await agent.assertSwitchSessions?.();
     const clients = await runningClients(agent.id, { failClosed: !!agent.compareSessionCopies && options.allowFileMigration === true });
@@ -552,8 +641,10 @@ export async function useAccount(agent: BaseAgent, name: string, options: { save
       const native = agent.sharedQuotaLogin;
       const alreadySelected = !liveCorrupted && isSameIdentity(liveIdentity, targetIdentity) &&
         (!native || agent.compareSessionCopies?.(liveFiles[agent.authFiles[0]], agent.readCredentials(target)[agent.authFiles[0]]) !== undefined);
-      if (needsUnmanagedChoice(agent, name) && typeof options.saveUnmanaged !== 'boolean') {
-        throw new Error('当前账号未保存在 AGS，请明确选择保存后切换或不保存并切换（CLI：--save-current / --discard-current）');
+      const notice = switchBackupNotice(agent, name);
+      if (options.expectedBackupNotice && !isDeepStrictEqual(notice, options.expectedBackupNotice)) throw new CredentialChangedError();
+      if (notice && typeof options.saveUnmanaged !== 'boolean') {
+        throw new Error(notice.detail + '\n请明确选择保存后切换或不保存并切换（CLI：--save-current / --discard-current）');
       }
       const acceptingUpdate = !!liveRevision && readProfileMeta(agent.id, name).pendingLiveRevision === liveRevision && isSameIdentity(liveIdentity, targetIdentity);
       const syncing = syncCurrent(agent, options.saveUnmanaged !== false, liveCorrupted === true || acceptingUpdate, lockedIds);
@@ -571,8 +662,10 @@ export async function useAccount(agent: BaseAgent, name: string, options: { save
       const order = poolCopyOrder(agent, agent.readCredentials(target), agent.readCredentials());
       if (order === 'unknown') throw new Error('当前登录与账号池凭据版本不同，无法确认新旧，已取消覆盖');
       if (order !== 'newer' && !agent.hasPendingSwitchCleanup()) {
+        const warnings: string[] = [];
         setActiveProfile(agent.id, name);
-        return { ok: true, files: [], warnings: [] };
+        clearPendingLiveRevision(agent, name, warnings);
+        return { ok: true, files: [], warnings };
       }
     }
     const appliedRevision = credentialState(agent, target).revision;
@@ -592,10 +685,7 @@ export async function useAccount(agent: BaseAgent, name: string, options: { save
         setActiveProfile(agent.id, name);
       }
       liveCache.delete(agent.id);
-      if (acceptingUpdate) {
-        try { writeProfileMeta(agent.id, name, { ...readProfileMeta(agent.id, name), pendingLiveRevision: undefined }); }
-        catch { result.warnings.push('新登录已生效，待应用标记暂未清除'); }
-      }
+      clearPendingLiveRevision(agent, name, result.warnings);
       try { journal.finish?.(); }
       catch { result.warnings.push('账号已切换，下次切换时将核对并清理恢复记录'); }
       return result;
@@ -628,7 +718,12 @@ export interface RemovalPreview {
 }
 
 function safeProfileRevision(agent: BaseAgent, dir: string): string {
-  try { return agent.identity(dir)?.id || credentialState(agent, dir).revision || 'empty'; }
+  try {
+    const files = agent.readCredentials(dir), identity = agent.identity(dir, files);
+    // Independent Antigravity authorizations can have the same account ID.
+    const grant = agent.sharedQuotaLogin && extractRefreshToken(files[agent.authFiles[0]]);
+    return grant ? fingerprint(JSON.stringify([identity?.id, grant])) : identity?.id || credentialState(agent, dir).revision || 'empty';
+  }
   catch {
     const raw = agent.authFiles.map(f => {
       const p = path.join(dir, f);
@@ -638,31 +733,39 @@ function safeProfileRevision(agent: BaseAgent, dir: string): string {
   }
 }
 
+function hasRetainedCopy(agent: BaseAgent, name: string, id: string, originals: (Buffer | null)[]) {
+  for (const other of listProfiles(agent.id, { includeInvalid: true })) {
+    if (other === name) continue;
+    try {
+      const dir = profileDir(agent.id, other), files = agent.readCredentials(dir);
+      const identity = agent.identity(dir, files);
+      if (!identity || identity.id === id) return true;
+      if (agent.sharedQuotaLogin && originals.some(original => agent.compareSessionCopies?.(original, files[agent.authFiles[0]]) !== undefined)) return true;
+    } catch { return true; } // An unreadable copy may still need this login's recovery data.
+  }
+  return false;
+}
+
 function removalPreview(agent: BaseAgent, name: string): RemovalPreview {
   if (!profileExists(agent.id, name)) throw new Error('账号不存在');
-  const identity = safeIdentity(agent, profileDir(agent.id, name));
-  const profiles = listProfiles(agent.id).filter(profile => profile === name ||
-    !!identity && safeIdentity(agent, profileDir(agent.id, profile))?.id === identity.id);
-  const states = profiles.map(profile => {
-    const dir = profileDir(agent.id, profile), stat = fs.lstatSync(dir);
-    if (!stat.isDirectory()) throw new Error('账号目录无效');
-    const confirmedFiles = [stagedFileName(agent)];
-    const allowed = [...agent.authFiles, ...confirmedFiles, '_meta.json', 'config.toml', 'settings.json', 'settings.local.json'];
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (!allowed.includes(entry.name) || !entry.isFile()) throw new Error(`「${profile}」含非账号管理文件，已保留，请先核对`);
+  const dir = profileDir(agent.id, name), stat = fs.lstatSync(dir);
+  if (!stat.isDirectory()) throw new Error('账号目录无效');
+  const allowed = [...agent.authFiles, legacyPendingFile(agent), '_meta.json', 'config.toml', 'settings.json', 'settings.local.json'];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!allowed.includes(entry.name) || !entry.isFile()) throw new Error(`「${name}」含非账号管理文件，已保留，请先核对`);
+  }
+  const signature = fingerprint(JSON.stringify([name, stat.dev, stat.ino, stat.birthtimeMs, safeProfileRevision(agent, dir)]));
+  const identity = safeIdentity(agent, dir);
+  let current = false, unsupported: string | undefined;
+  try {
+    if (identity && agent.identity()?.id === identity.id) {
+      const bytes = agent.readCredentials(dir)[agent.authFiles[0]];
+      const sameLogin = !agent.sharedQuotaLogin || agent.compareSessionCopies?.(bytes, agent.readCredentials()[agent.authFiles[0]]) !== undefined;
+      current = sameLogin && !hasRetainedCopy(agent, name, identity.id, [bytes]);
+      if (current) unsupported = logoutSupport(agent);
     }
-    const revisions = confirmedFiles.map(name => {
-      const file = path.join(dir, name);
-      return fs.existsSync(file) ? fingerprint(fs.readFileSync(file).toString('base64')) : null;
-    });
-    return [profile, stat.dev, stat.ino, stat.birthtimeMs, safeProfileRevision(agent, dir), ...revisions];
-  });
-  let live: Identity | undefined, unsupported: string | undefined;
-  try { live = agent.identity(); unsupported = logoutSupport(agent); }
-  catch { unsupported = '无法可靠确认客户端登录，请在官方客户端退出'; }
-  const current = !!identity && live?.id === identity.id;
-  return { agent: agent.id, profile: name, profiles, identity: identity?.id,
-    signature: fingerprint(JSON.stringify(states)), current, logoutUnsupported: unsupported,
+  } catch { unsupported = '无法可靠确认客户端登录，请在官方客户端退出'; }
+  return { agent: agent.id, profile: name, profiles: [name], identity: identity?.id, signature, current, logoutUnsupported: unsupported,
     liveRevision: current ? credentialState(agent).revision : undefined };
 }
 
@@ -681,102 +784,124 @@ export async function removeAccount(agent: BaseAgent, name: string, options: { p
       throw new Error(latest.logoutUnsupported || '客户端当前账号已变化，未退出或删除，请重新核对');
     }
     if (options.logout) clearClientCredentials(agent, latest.identity!, expected.liveRevision);
-    const formerTokens = latest.profiles.flatMap(profile => {
-      const dir = profileDir(agent.id, profile);
-      try { return [extractRefreshToken(agent.readCredentials(dir)[agent.authFiles[0]]), extractRefreshToken(readStagedBytes(agent, dir))]; }
-      catch { return []; }
-    });
-    const removed: string[] = [];
+    const dir = profileDir(agent.id, name);
+    let originals: (Buffer | null)[] = [];
+    try { originals = [agent.readCredentials(dir)[agent.authFiles[0]]]; }
+    catch { /* A damaged selected card can still be removed. */ }
+    const selected = getActiveProfile(agent.id) === name;
     try {
-      if (latest.profiles.includes(getActiveProfile(agent.id) || '')) clearActiveProfile(agent.id);
-      for (const profile of latest.profiles) {
-        fs.rmSync(profileDir(agent.id, profile), { recursive: true });
-        removed.push(profile);
-      }
+      if (selected) clearActiveProfile(agent.id);
+      fs.rmSync(dir, { recursive: true });
     } catch {
-      throw new Error(`${options.logout ? '客户端已退出；' : ''}已移除 ${removed.length} 条备份，其余已保留，请重新核对后重试`);
-    } finally { liveCache.delete(agent.id); }
-    if (latest.identity) discardUnusedQuota(agent, latest.identity, formerTokens);
-    return { ok: true, removed, loggedOut: options.logout === true };
+      if (selected && fs.existsSync(dir)) {
+        try { setActiveProfile(agent.id, name); } catch { /* The next dashboard resolves the active login again. */ }
+      }
+      throw new Error(`${options.logout ? '客户端已退出。' : ''}未能完整移除「${name}」，请重新核对后重试`);
+    }
+    const lastCopyRemoved = !!latest.identity && discardUnusedQuota(agent, latest.identity, originals);
+    if (lastCopyRemoved && liveCache.get(agent.id)?.identity === latest.identity) liveCache.delete(agent.id);
+    return { ok: true, removed: [name], loggedOut: options.logout === true, lastCopyRemoved };
+  });
+}
+
+export async function setAccountSubscription(agent: BaseAgent, name: string, subscription: unknown) {
+  return withStoreLock(async () => {
+    if (!profileExists(agent.id, name)) throw new Error('账号不存在');
+    const normalized = subscription === null ? undefined : normalizeSubscription(subscription);
+    if (subscription !== null && !normalized) throw new Error('请选择有效的到期日期');
+    const meta = readProfileMeta(agent.id, name);
+    writeProfileMeta(agent.id, name, { ...meta, subscription: normalized });
+    return { ok: true, subscription: normalized };
   });
 }
 
 export async function renameAccount(agent: BaseAgent, oldName: string, newName: string) {
-  return withStoreLock(async () => {
-    validateName(newName);
-    const existingProfiles = listProfiles(agent.id);
-    if (!existingProfiles.includes(oldName)) throw new Error('账号不存在');
-    if (oldName === newName) return { ok: true, name: newName };
-    if (existingProfiles.some(p => p !== oldName && sameProfileName(p, newName))) throw new Error('该名称已被使用');
-    const source = profileDir(agent.id, oldName);
-    const destination = profileDir(agent.id, newName);
-    const meta = readProfileMeta(agent.id, oldName);
-    const wasPreferred = getActiveProfile(agent.id) === oldName;
-    const isCaseOnly = sameProfileName(oldName, newName);
-    const hop = isCaseOnly ? path.join(path.dirname(source), `.rename-${randomUUID()}`) : undefined;
-    setInProcessRename(isCaseOnly);
-    try {
-      const move = (from: string, to: string, recordPending = false) => {
-        if (!hop) { fs.renameSync(from, to); return; }
-        if (recordPending) {
-          atomicWrite(PENDING_RENAME_FILE, JSON.stringify({
-            agentId: agent.id,
-            oldName,
-            newName,
-            hopName: path.basename(hop),
-            wasPreferred,
-            hadLabel: Boolean(meta.label),
-            oldLabel: meta.label,
-          }));
-        }
-        try {
-          fs.renameSync(from, hop);
-        } catch (error) {
-          if (recordPending) fs.rmSync(PENDING_RENAME_FILE, { force: true });
-          throw error;
-        }
-        try {
-          fs.renameSync(hop, to);
-        } catch (error) {
-          try {
-            fs.renameSync(hop, from);
-            if (recordPending) fs.rmSync(PENDING_RENAME_FILE, { force: true });
-          } catch {
-            throw new Error(`${(error as Error).message}；且原目录名恢复未完成（临时目录：${path.basename(hop)}）`);
-          }
-          throw error;
-        }
-      };
-      move(source, destination, true);
-      try {
-        if (meta.label) writeProfileMeta(agent.id, newName, { ...meta, label: newName });
-        if (wasPreferred) setActiveProfile(agent.id, newName);
-        if (isCaseOnly) fs.rmSync(PENDING_RENAME_FILE, { force: true });
-      } catch (error) {
-        move(destination, source, false);
-        if (meta.label) writeProfileMeta(agent.id, oldName, meta);
-        if (wasPreferred && getActiveProfile(agent.id) !== oldName) setActiveProfile(agent.id, oldName);
-        if (isCaseOnly) fs.rmSync(PENDING_RENAME_FILE, { force: true });
-        throw error;
-      }
-      return { ok: true, name: newName };
-    } finally {
-      if (isCaseOnly) setInProcessRename(false);
-    }
-  });
+  return withStoreLock(async () => renameAccountLocked(agent, oldName, newName));
 }
 
-export interface CredentialUpdateTarget { agent: string; profile: string; identity: Identity; revision?: string }
-export function credentialUpdateTarget(agent: BaseAgent, name: string, options: { allowStaged?: boolean } = {}): CredentialUpdateTarget {
+export function renameAccountLocked(agent: BaseAgent, oldName: string, newName: string) {
+  validateName(newName);
+  const existingProfiles = listProfiles(agent.id);
+  if (!existingProfiles.includes(oldName)) throw new Error('账号不存在');
+  if (oldName === newName) return { ok: true, name: newName };
+  if (existingProfiles.some(p => p !== oldName && sameProfileName(p, newName))) throw new Error('该名称已被使用');
+  const source = profileDir(agent.id, oldName);
+  const destination = profileDir(agent.id, newName);
+  const meta = readProfileMeta(agent.id, oldName);
+  const wasPreferred = getActiveProfile(agent.id) === oldName;
+  const isCaseOnly = sameProfileName(oldName, newName);
+  const hop = isCaseOnly ? path.join(path.dirname(source), `.rename-${randomUUID()}`) : undefined;
+  setInProcessRename(isCaseOnly);
+  try {
+    const move = (from: string, to: string, recordPending = false) => {
+      if (!hop) { fs.renameSync(from, to); return; }
+      if (recordPending) {
+        atomicWrite(PENDING_RENAME_FILE, JSON.stringify({
+          agentId: agent.id,
+          oldName,
+          newName,
+          hopName: path.basename(hop),
+          wasPreferred,
+          hadLabel: Boolean(meta.label),
+          oldLabel: meta.label,
+        }));
+      }
+      try {
+        fs.renameSync(from, hop);
+      } catch (error) {
+        if (recordPending) fs.rmSync(PENDING_RENAME_FILE, { force: true });
+        throw error;
+      }
+      try {
+        fs.renameSync(hop, to);
+      } catch (error) {
+        try {
+          fs.renameSync(hop, from);
+          if (recordPending) fs.rmSync(PENDING_RENAME_FILE, { force: true });
+        } catch {
+          throw new Error(`${(error as Error).message}；且原目录名恢复未完成（临时目录：${path.basename(hop)}）`);
+        }
+        throw error;
+      }
+    };
+    move(source, destination, true);
+    try {
+      if (meta.label) writeProfileMeta(agent.id, newName, { ...meta, label: newName });
+      if (wasPreferred) setActiveProfile(agent.id, newName);
+      if (isCaseOnly) fs.rmSync(PENDING_RENAME_FILE, { force: true });
+    } catch (error) {
+      move(destination, source, false);
+      if (meta.label) writeProfileMeta(agent.id, oldName, meta);
+      if (wasPreferred && getActiveProfile(agent.id) !== oldName) setActiveProfile(agent.id, oldName);
+      if (isCaseOnly) fs.rmSync(PENDING_RENAME_FILE, { force: true });
+      throw error;
+    }
+    return { ok: true, name: newName };
+  } finally {
+    if (isCaseOnly) setInProcessRename(false);
+  }
+}
+
+export function compareCredentialBytes(agent: BaseAgent, incoming: Buffer, existing: Buffer): 'same' | 'newer' | 'older' | 'unknown' {
+  const source = credentialStateFromFiles(agent.id, [[agent.authFiles[0], incoming]]);
+  const target = credentialStateFromFiles(agent.id, [[agent.authFiles[0], existing]]);
+  const order = credentialOrder(source, target);
+  if (order === 'same') return 'same';
+  if (agent.id === 'agy') {
+    const native = compareNativeSessionCopies(incoming, existing);
+    if (native !== undefined && native !== 0) return native > 0 ? 'newer' : 'older';
+  }
+  return order;
+}
+
+export interface CredentialUpdateTarget { agent: string; profile: string; identity: Identity; revision?: string; allowHealthy?: boolean }
+export function credentialUpdateTarget(agent: BaseAgent, name: string, options: { allowHealthy?: boolean } = {}): CredentialUpdateTarget {
   if (!profileExists(agent.id, name)) throw new Error('账号不存在，请重新选择');
   const dir = profileDir(agent.id, name);
   const identity = agent.identity(dir);
   if (!identity) throw new Error('无法确认原账号身份，不能替换凭据');
   const revision = credentialState(agent, dir).revision;
-  if (fs.lstatSync(stagedFilePath(agent, dir), { throwIfNoEntry: false })) {
-    if (!options.allowStaged) throw new Error('此账号已有待验证凭据，请刷新验证或使用「重新登录」');
-    return { agent: agent.id, profile: name, identity, revision };
-  }
+  if (options.allowHealthy) return { agent: agent.id, profile: name, identity, revision, allowHealthy: true };
   const live = liveCache.get(agent.id);
   const status = live?.identity === identity.id && live.status.credentialRevision === revision &&
     isSameIdentity(safeIdentity(agent), identity) && live.status.credentialRevision === credentialState(agent).revision
@@ -787,7 +912,7 @@ export function credentialUpdateTarget(agent: BaseAgent, name: string, options: 
   return { agent: agent.id, profile: name, identity, revision };
 }
 
-export function availableCredentialUpdateTarget(agent: BaseAgent, name: string, options: { allowStaged?: boolean } = {}): CredentialUpdateTarget | undefined {
+export function availableCredentialUpdateTarget(agent: BaseAgent, name: string, options: { allowHealthy?: boolean } = {}): CredentialUpdateTarget | undefined {
   try { return credentialUpdateTarget(agent, name, options); }
   catch { return undefined; }
 }
@@ -796,24 +921,29 @@ export async function updateAccountCredentials(
   target: CredentialUpdateTarget,
   source: string | CredentialFiles,
   validateLogin?: () => void,
-  options: { trusted?: boolean } = {},
 ) {
   const agent = resolveAgent(target.agent);
   return withProfileCredentialLocks([{ agent, profile: target.profile }], async () => {
     validateLogin?.();
-    return (await replaceAccountCredentialsLocked(target, source, options)).result;
+    return (await replaceAccountCredentialsLocked(target, source)).result;
   });
 }
 
 /**
  * Caller holds the identity lock followed by the store lock.
- * Official isolated browser re-login (`trusted: true`) updates directly;
- * external untrusted credentials (`trusted !== true`) are staged in `.pending`
- * without touching the pool or live login until server verification binds user + workspace.
+ * Validates local identity, email, and internal token-claim consistency before replacing the
+ * pool credential atomically. Live client and sibling-copy syncs respect running sessions
+ * and keep independent login replacements isolated to the selected card.
  */
-export async function replaceAccountCredentialsLocked(target: CredentialUpdateTarget, source: string | CredentialFiles, options: { trusted?: boolean; importWriter?: CredentialWriter; sourceFiles?: CredentialFiles } = {}) {
+export async function replaceAccountCredentialsLocked(
+  target: CredentialUpdateTarget,
+  source: string | CredentialFiles,
+  options: { importWriter?: CredentialWriter; sourceFiles?: CredentialFiles; allowHealthy?: boolean } = {},
+) {
   const agent = resolveAgent(target.agent);
-  const current = credentialUpdateTarget(agent, target.profile, { allowStaged: options.trusted === true });
+  const current = credentialUpdateTarget(agent, target.profile, {
+    allowHealthy: options.allowHealthy === true || target.allowHealthy === true,
+  });
   if (!isSameIdentity(current.identity, target.identity)) throw new Error('原账号已变化，请重新选择');
   if (current.revision !== target.revision) throw new Error('原账号凭据已变化，请重新选择');
   const files = typeof source === 'string' ? options.sourceFiles ?? agent.readCredentials(source) : source;
@@ -822,75 +952,92 @@ export async function replaceAccountCredentialsLocked(target: CredentialUpdateTa
   if (!isSameIdentity(current.identity, incoming)) throw new Error('凭据不属于此账号或工作区，未进行更新');
   const dir = profileDir(agent.id, target.profile);
   const originalBytes = agent.readCredentials(dir)[agent.authFiles[0]];
+  const incomingBytes = files[agent.authFiles[0]];
   const meta = readProfileMeta(agent.id, target.profile);
+  if (agent.bindsQuotaEmail && differentEmail(meta.email, incoming.email)) {
+    throw new Error('凭据与原账号登记的邮箱不符，已保留原凭据');
+  }
+  const validationError = agent.validateReplacement?.(files);
+  if (validationError) throw new Error(validationError);
   const originalSnapshot = quotaSnapshot(agent, current.revision, meta.email, current.identity.email, meta.snapshot);
-  const previousStaged = readStagedBytes(agent, dir);
-  const previousStagedRevision = previousStaged && credentialStateFromFiles(agent.id, [[agent.authFiles[0], previousStaged]]).revision;
-  const consumed = consumedLogin(meta.snapshot, originalBytes, current.revision, previousStagedRevision || undefined);
-  if (consumed && extractRefreshToken(files[agent.authFiles[0]]) === extractRefreshToken(originalBytes)) {
+  const consumed = consumedLogin(meta.snapshot, incomingBytes, current.revision) ||
+    (consumedLogin(meta.snapshot, originalBytes, current.revision) && extractRefreshToken(incomingBytes) === extractRefreshToken(originalBytes));
+  if (consumed) {
     throw new Error('此续期凭据已被消耗，请重新授权后使用新的凭据');
   }
 
-  if (!options.trusted) {
-    if (agent.bindsQuotaEmail && differentEmail(meta.email, incoming.email)) {
-      throw new Error('凭据与原账号登记的邮箱不符，已保留原凭据');
-    }
-    if (!agent.canVerifyReplacement(originalBytes)) {
-      throw new Error('无法验证此外部凭据与原账号及工作区的绑定关系，已保留原凭据；请使用「重新登录」完成官方授权');
-    }
-    const candidateBytes = files[agent.authFiles[0]];
-    const stagedRev = credentialStateFromFiles(agent.id, [[agent.authFiles[0], candidateBytes]]).revision;
-    const snapshot: StatusResult = {
-      ...originalSnapshot, available: true, account: incoming.email || meta.email,
-      state: 'unverified', authExpired: false, extra: '待通过官方服务验证凭据归属后生效', checkedAt: undefined,
-      refreshFailures: undefined, creditActivity: undefined, spareActivity: undefined,
-      credentialRevision: stagedRev, stagedReplacement: true, authFailure: undefined,
-    };
-    const stagedName = stagedFileName(agent);
-    const previousMeta = readBuffer(path.join(dir, '_meta.json'));
-    replaceFiles(dir, {
-      [stagedName]: candidateBytes,
-      '_meta.json': Buffer.from(JSON.stringify({ ...meta, stagedCheck: undefined, email: meta.email || incoming.email, snapshot: consumed || snapshot }, null, 2)),
-    }, options.importWriter);
-    return {
-      result: { ok: true, agent: agent.id, profile: target.profile, staged: true, warning: undefined },
-      rollback() {
-        replaceFiles(dir, { [stagedName]: previousStaged, '_meta.json': previousMeta });
-      },
-    };
-  }
-
-  const isLive = agent.management().canSaveCurrent && isSameIdentity(safeIdentity(agent), current.identity) &&
-    credentialState(agent).revision === current.revision;
+  const sameLogin = isSameLoginSession(agent, originalBytes, incomingBytes);
+  const newRevision = credentialStateFromFiles(agent.id, Object.entries(files)).revision;
+  const liveRevision = agent.management().canSaveCurrent && isSameIdentity(safeIdentity(agent), current.identity)
+    ? credentialState(agent).revision : undefined;
+  const expectedLiveRevision = liveRevision && liveRevision !== newRevision &&
+    (meta.pendingLiveRevision === liveRevision || (liveRevision === current.revision && (sameLogin || activeProfile(agent) === target.profile)))
+    ? liveRevision : undefined;
+  const isLive = Boolean(expectedLiveRevision);
+  const hasPlan = Boolean(originalSnapshot?.plan || originalSnapshot?.quota?.plan);
   const snapshot: StatusResult = {
     ...originalSnapshot, available: true, account: incoming.email || meta.email,
     state: 'unverified', authExpired: false, extra: undefined, checkedAt: undefined,
     refreshFailures: undefined, creditActivity: undefined, spareActivity: undefined,
-    credentialRevision: credentialStateFromFiles(agent.id, Object.entries(files)).revision, stagedReplacement: undefined, authFailure: undefined,
+    ...(newRevision !== current.revision && hasPlan ? { planUnconfirmed: true } : {}),
+    credentialRevision: newRevision, authFailure: undefined,
     refreshConsumed: undefined, consumedRefreshFingerprint: undefined,
   };
-  const stagedName = stagedFileName(agent);
-  const originalMetaBytes = isLive && !agent.writeRenewedCredentials ? readBuffer(path.join(dir, '_meta.json')) : undefined;
-  const savedMeta = { ...meta, stagedCheck: undefined, pendingLiveRevision: isLive ? current.revision : undefined, email: incoming.email || meta.email, snapshot };
-  replaceFiles(dir, { ...files, [stagedName]: null, '_meta.json': Buffer.from(JSON.stringify(savedMeta, null, 2)) });
-  let warning: string | undefined;
-  if (isLive) {
-    try { warning = await applyVerifiedLiveCredential(agent, files, current.revision); }
-    catch (error) {
-      // A failed file replacement left the original client login intact. The official login
-      // directory still holds the new grant for retry until the trusted update succeeds.
-      if (originalMetaBytes !== undefined && credentialState(agent).revision === current.revision) {
-        replaceFiles(dir, { [agent.authFiles[0]]: originalBytes, [stagedName]: previousStaged, '_meta.json': originalMetaBytes });
-        throw error;
+  const authPath = path.join(dir, agent.authFiles[0]);
+  const metaPath = path.join(dir, '_meta.json');
+  const rawOriginalAuth = readRegularFile(authPath);
+  const previousMeta = readRegularFile(metaPath);
+  const savedMeta: ProfileMeta = { ...meta, pendingLiveRevision: expectedLiveRevision, email: incoming.email || meta.email, snapshot };
+  delete (savedMeta as Record<string, unknown>).stagedCheck;
+  delete (savedMeta as Record<string, unknown>).stagedOriginalSnapshot;
+  replaceFiles(dir, { ...files, '_meta.json': Buffer.from(JSON.stringify(savedMeta, null, 2)) }, options.importWriter);
+  const rollback = () => {
+    if (rawOriginalAuth === null) fs.rmSync(authPath, { force: true });
+    else replacePrivateFile(authPath, rawOriginalAuth);
+    if (previousMeta === null) fs.rmSync(metaPath, { force: true });
+    else replacePrivateFile(metaPath, previousMeta);
+  };
+  const syncLiveAndCopies = async (throwOnFileFailure: boolean): Promise<string | undefined> => {
+    let warning: string | undefined;
+    if (isLive) {
+      const liveBusy = await hasRunningLiveSession(agent);
+      if (liveBusy) {
+        warning = pendingClientSync;
+      } else {
+        try { warning = await applyVerifiedLiveCredential(agent, files, expectedLiveRevision); }
+        catch (error) {
+          if (throwOnFileFailure && !agent.writeRenewedCredentials && credentialState(agent).revision === expectedLiveRevision) {
+            rollback();
+            throw error;
+          }
+          warning = pendingClientSync;
+        }
       }
-      warning = pendingClientSync;
+      if (!warning) {
+        try { writeProfileMeta(agent.id, target.profile, { ...savedMeta, pendingLiveRevision: undefined }); }
+        catch { warning = '新登录已生效，待应用标记暂未清除'; }
+      }
+      liveCache.delete(agent.id);
     }
+    if (sameLogin) {
+      try {
+        await syncCopies(agent, dir, { previousRevision: current.revision, strict: false, expectedRevision: newRevision,
+          upgradedFrom: { id: current.identity.id, revision: current.revision } });
+      } catch {}
+    }
+    try { fs.rmSync(path.join(dir, legacyPendingFile(agent)), { force: true }); } catch {}
+    discardUnusedQuota(agent, current.identity.id, [originalBytes], target.profile, extractRefreshToken(incomingBytes));
+    return warning;
+  };
+  if (options.importWriter) {
+    return {
+      result: { ok: true, agent: agent.id, profile: target.profile },
+      rollback,
+      syncAfterCommit: () => syncLiveAndCopies(false),
+    };
   }
-  if (isLive && !warning) writeProfileMeta(agent.id, target.profile, { ...savedMeta, pendingLiveRevision: undefined });
-  if (isLive) liveCache.delete(agent.id);
-  const oldTokens = [extractRefreshToken(originalBytes), extractRefreshToken(previousStaged)];
-  discardUnusedQuota(agent, current.identity.id, oldTokens, target.profile, extractRefreshToken(files[agent.authFiles[0]]));
-  return { result: { ok: true, agent: agent.id, profile: target.profile, warning } };
+  const warning = await syncLiveAndCopies(true);
+  return { result: { ok: true, agent: agent.id, profile: target.profile, warning }, rollback };
 }
 
 const pendingClientSync = '账号池凭据已更新，客户端登录尚未同步。请切换到此账号以应用新凭据。';
@@ -900,22 +1047,12 @@ async function applyVerifiedLiveCredential(agent: BaseAgent, files: CredentialFi
   else agent.writeCredentials(agent.homeDir, files);
 }
 
-function discardUnusedQuota(agent: BaseAgent, id: string, oldTokens: (string | undefined)[], replaced?: string, currentToken?: string) {
+function discardUnusedQuota(agent: BaseAgent, id: string, originals: (Buffer | null)[], replaced?: string, currentToken?: string) {
   try {
-    // An unreadable profile may still hold the grant. Preserve any recovery evidence.
-    for (const name of listProfiles(agent.id, { includeInvalid: true })) {
-      if (name === replaced) continue;
-      const copy = agent.identity(profileDir(agent.id, name));
-      if (!copy || copy.id === id) return;
-    }
-    discardSupersededQuota(agent.id, id, oldTokens, replaced !== undefined, currentToken);
-  } catch { stepDiagnostic('storage-unavailable'); }
-}
-
-function stagedQuotaSnapshot(snapshot: StatusResult | undefined, revision: string | undefined, deferred: ProfileMeta['stagedCheck']): StatusResult {
-  const checkedAt = deferred?.revision === revision ? deferred?.checkedAt : undefined;
-  return { ...snapshot, available: true, state: 'unverified', stagedReplacement: true, checkedAt: checkedAt || snapshot?.checkedAt,
-    extra: checkedAt ? (deferred?.sourcesUnavailable ? nativeSourcesUnknown : stagedClientBusy) : snapshot?.extra };
+    if (hasRetainedCopy(agent, replaced || '', id, originals)) return false;
+    discardSupersededQuota(agent.id, id, originals.map(extractRefreshToken), replaced !== undefined, currentToken);
+    return true;
+  } catch { stepDiagnostic('storage-unavailable'); return false; }
 }
 
 export function dashboard() {
@@ -924,22 +1061,28 @@ export function dashboard() {
   return ALL_AGENTS.map(agent => {
     const management = agent.management();
     const versioned = agent.usesCredentialRevisions;
+    const billingFields = (billing?: ReturnType<NonNullable<BaseAgent['subscriptionBilling']>>) => billing ? {
+      ...(billing.expiresAt ? { officialExpiresAt: billing.expiresAt } : {}),
+      ...(billing.monthly ? { officialMonthly: true } : {}),
+      ...(billing.anchorDay ? { officialAnchorDay: billing.anchorDay } : {}),
+      ...(billing.plan ? { officialPlan: billing.plan } : {}),
+    } : {};
     const profiles = listProfiles(agent.id, { includeInvalid: true }).map(name => {
       let meta: ProfileMeta = {};
       try { meta = readProfileMeta(agent.id, name); } catch {}
       const stored = meta.snapshot;
-      let saved: Identity | undefined, snapshot: StatusResult | undefined;
+      let saved: Identity | undefined, savedRevision: string | undefined, savedBytes: Buffer | null | undefined, snapshot: StatusResult | undefined, officialBilling: ReturnType<NonNullable<BaseAgent['subscriptionBilling']>>;
       try {
         const dir = profileDir(agent.id, name);
         if (versioned) {
           const bytes = agent.readCredentials(dir)[agent.authFiles[0]];
           saved = agent.identityFromBytes(bytes);
           if (!saved) throw new Error('账号池凭据缺失或格式异常，请检查文件或从备份恢复');
-          const staged = readStagedBytes(agent, dir);
-          const effectiveBytes = staged ?? bytes;
-          const revision = credentialStateFromFiles(agent.id, [[agent.authFiles[0], effectiveBytes]]).revision;
+          officialBilling = agent.subscriptionBilling?.(bytes);
+          const revision = credentialStateFromFiles(agent.id, [[agent.authFiles[0], bytes]]).revision;
+          savedRevision = revision;
+          savedBytes = bytes;
           snapshot = quotaSnapshot(agent, revision, meta.email, saved.email, stored, !management.quota);
-          if (staged) snapshot = stagedQuotaSnapshot(snapshot, revision, meta.stagedCheck);
         } else {
           saved = agent.identity(dir);
           snapshot = agent.credentialStatus(dir);
@@ -948,26 +1091,32 @@ export function dashboard() {
         const plan = conflictingQuotaEmail(meta.email, saved?.email, stored) ? undefined : stored?.plan || stored?.quota?.plan;
         snapshot = { available: false, account: meta.email, plan, state: 'error', extra: (error as Error).message };
       }
-      return { name, meta: { ...meta, email: meta.email || saved?.email, snapshot }, stored, saved };
+      return { name, meta: { ...meta, email: meta.email || saved?.email, snapshot }, stored, saved, savedRevision, savedBytes, officialBilling };
     });
     const switchUnsupported = agent.switchSupport();
-    let active: string | undefined, liveId: string | undefined, status: StatusResult;
+    let active: string | undefined, liveId: string | undefined, status: StatusResult, officialBilling: ReturnType<NonNullable<BaseAgent['subscriptionBilling']>>;
     try {
       const desktop = agent.sharedQuotaLogin?.desktopLogin();
       const liveFiles = desktop ? { [agent.authFiles[0]]: desktop } : versioned ? agent.readCredentials() : undefined;
       const identity = agent.identity(agent.homeDir, liveFiles);
       liveId = identity?.id;
+      officialBilling = identity && liveFiles ? agent.subscriptionBilling?.(liveFiles[agent.authFiles[0]]) : undefined;
       const revision = identity && liveFiles && credentialStateFromFiles(agent.id, Object.entries(liveFiles)).revision;
-      const matches = profiles.filter(p => isSameIdentity(identity, p.saved) &&
-        (!p.meta.pendingLiveRevision || revision === p.stored?.credentialRevision)).map(p => p.name);
-      if (management.canSaveCurrent && !switchUnsupported && matches.length) active = preferredMatch(agent, matches, revision);
+      const sameIdentity = profiles.filter(p => isSameIdentity(identity, p.saved));
+      if (management.canSaveCurrent && !switchUnsupported && sameIdentity.length) {
+        active = selectActiveProfile(agent, sameIdentity.map(p => ({
+          name: p.name, pendingLiveRevision: p.meta.pendingLiveRevision, revision: p.savedRevision, bytes: p.savedBytes,
+        })), revision, liveFiles?.[agent.authFiles[0]]);
+      }
       if (versioned) {
         const live = liveCache.get(agent.id);
         const activeProfileEntry = profiles.find(p => p.name === active);
-        const activeHasStaged = activeProfileEntry?.meta.snapshot?.stagedReplacement;
-        const cached = currentQuotaSnapshot(revision, activeHasStaged ? undefined : activeProfileEntry?.stored,
-          live && identity?.id === live.identity ? live.status : undefined);
+        const savedStored = activeProfileEntry?.stored;
+        const liveStored = live && identity?.id === live.identity ? live.status : undefined;
         const registered = activeProfileEntry?.meta.email;
+        const canMergePaid = agent.id === 'codex' && !conflictingQuotaEmail(registered, identity?.email, savedStored) &&
+          !conflictingQuotaEmail(registered, identity?.email, liveStored);
+        const cached = currentQuotaSnapshot(revision, savedStored, liveStored, canMergePaid);
         let history = cached;
         if (desktop && cached?.credentialRevision !== revision) {
           const plan = cached?.plan || cached?.quota?.plan;
@@ -983,9 +1132,11 @@ export function dashboard() {
     } catch (error) { status = { available: false, state: 'error', extra: (error as Error).message }; }
     return {
       id: agent.id, label: agent.label, active, status, management, switchUnsupported,
+      ...billingFields(officialBilling),
       refreshPeriods: { live: refreshPeriodMs[intervals.live], spare: refreshPeriodMs[intervals.spare] },
       ...quotaRefreshTimes(status, intervals.live, liveId || agent.id, false, now),
-      profiles: profiles.map(({ name, meta, saved }) => ({ name, meta, isActive: name === active,
+      profiles: profiles.map(({ name, meta, saved, officialBilling: profileBilling }) => ({ name, meta, isActive: name === active,
+        ...billingFields(profileBilling),
         ...quotaRefreshTimes(meta.snapshot, name === active ? intervals.live : intervals.spare, saved?.id || name, name !== active, now) })),
     };
   });
@@ -1029,18 +1180,15 @@ function rememberRefreshWriteFailure(key: string, error: unknown): void {
   if (error instanceof Error) refreshWriteFailures.set(key, { at: Date.now(), message: error.message });
 }
 
-function consumedLogin(status: StatusResult | undefined, bytes: Buffer | null, revision?: string, stagedRevision?: string): StatusResult | undefined {
+function consumedLogin(status: StatusResult | undefined, bytes: Buffer | null, revision?: string): StatusResult | undefined {
   if (!status?.refreshConsumed || !revision) return;
   const token = extractRefreshToken(bytes);
   if (!token) return;
   const digest = fingerprint(token);
-  // Older pending snapshots copied the original consumed flag to the staged file's revision.
-  const legacyPending = stagedRevision && status.stagedReplacement && status.credentialRevision === stagedRevision;
   const matches = status.consumedRefreshFingerprint ? status.consumedRefreshFingerprint === digest :
-    (status.state === 'expired' && status.credentialRevision === revision) || legacyPending;
+    status.state === 'expired' && status.credentialRevision === revision;
   if (!matches) return;
-  return { ...status, state: 'expired', authExpired: true, credentialRevision: revision, stagedReplacement: undefined,
-    consumedRefreshFingerprint: digest };
+  return { ...status, state: 'expired', authExpired: true, credentialRevision: revision, consumedRefreshFingerprint: digest };
 }
 
 function clientCredentialMatch(agent: BaseAgent, credentials: Array<Buffer | null>, quotaCopies?: Buffer[]): 'shared' | 'other-login' | 'unknown' | undefined {
@@ -1070,142 +1218,22 @@ function clientCredentialMatch(agent: BaseAgent, credentials: Array<Buffer | nul
   }
 }
 
-async function verifyStagedProfileCredential(agent: BaseAgent, name: string, lockedIdentity: string | undefined, sourcesUnavailable = false): Promise<StatusResult | undefined> {
-  const targetDir = profileDir(agent.id, name);
-  const snapshot = await withStoreLock(async () => {
-    if (!profileExists(agent.id, name)) throw new Error('账号不存在');
-    const staged = readStagedBytes(agent, targetDir);
-    if (!staged) return undefined;
-    const original = agent.readCredentials(targetDir)[agent.authFiles[0]];
-    const preIdentity = agent.identityFromBytes(original);
-    if (!preIdentity || preIdentity.id !== lockedIdentity) throw new CredentialChangedError();
-    const originalRevision = credentialStateFromFiles(agent.id, [[agent.authFiles[0], original]]).revision;
-    const stagedRevision = credentialStateFromFiles(agent.id, [[agent.authFiles[0], staged]]).revision;
-    const meta = readProfileMeta(agent.id, name);
-    const consumed = consumedLogin(meta.snapshot, original, originalRevision, stagedRevision);
-    return { staged, original, preIdentity, originalRevision, stagedRevision, meta, consumed };
-  });
-  if (!snapshot) return undefined;
+export function codexLoginOwner(bytes: Buffer | null): string | undefined {
+  const owner = parseJsonBytes<{ tokens?: { login_owner_id?: unknown } }>(bytes)?.tokens?.login_owner_id;
+  return typeof owner === 'string' && owner.trim() ? owner.trim() : undefined;
+}
 
-  const backendIssue = agent.switchSupport();
-  const shared = sourcesUnavailable ? 'unknown' : !backendIssue && clientCredentialMatch(agent, [snapshot.original, snapshot.staged]);
-  if (backendIssue || shared === 'unknown' || shared && await hasRunningLiveSession(agent)) {
-    return withStoreLock(async () => {
-      if (!profileExists(agent.id, name) ||
-          credentialState(agent, targetDir).revision !== snapshot.originalRevision ||
-          !readStagedBytes(agent, targetDir)?.equals(snapshot.staged)) throw new CredentialChangedError();
-      const meta = readProfileMeta(agent.id, name);
-      const checkedAt = new Date().toISOString();
-      const deferredStatus: StatusResult = {
-        ...meta.snapshot,
-        available: true,
-        account: snapshot.preIdentity?.email || meta.email,
-        state: 'unverified',
-        authExpired: false,
-        refreshConsumed: undefined, consumedRefreshFingerprint: undefined,
-        stagedReplacement: true,
-        credentialRevision: snapshot.stagedRevision,
-        extra: backendIssue || (shared === 'unknown' ? nativeSourcesUnknown : stagedClientBusy),
-        checkedAt,
-      };
-      writeProfileMeta(agent.id, name, { ...meta, snapshot: snapshot.consumed || deferredStatus,
-        stagedCheck: snapshot.stagedRevision ? { revision: snapshot.stagedRevision, checkedAt, sourcesUnavailable: shared === 'unknown' || undefined } : undefined });
-      resultDiagnostic(backendIssue ? 'unsupported' : 'waiting', meta.snapshot?.fetchedAt);
-      return deferredStatus;
-    });
+function isSameLoginSession(agent: BaseAgent, original: Buffer | null, incoming: Buffer | null): boolean {
+  if (!original || !incoming) return false;
+  if (agent.sharedQuotaLogin) {
+    return Boolean(extractRefreshToken(original) && extractRefreshToken(original) === extractRefreshToken(incoming) &&
+      compareNativeSessionCopies(incoming, original) !== undefined);
   }
-
-  const repeatsConsumed = snapshot.consumed && extractRefreshToken(snapshot.staged) === extractRefreshToken(snapshot.original);
-  if (!repeatsConsumed) assertRefreshWriteReady(path.join(targetDir, agent.authFiles[0]));
-  const failureKey = checkRefreshWriteFailure(agent, snapshot.preIdentity, snapshot.stagedRevision, snapshot.meta.email, snapshot.originalRevision);
-  const query: CredentialQuery = repeatsConsumed ? { status: { available: true, extra: '待验证的续期凭据已被消耗，请重新授权' } }
-    : await agent.queryCredential!(snapshot.staged, { allowRefresh: true, verifyTarget: snapshot.original, expectedEmail: snapshot.meta.email });
-  const replacementRefresh = extractRefreshToken(query.rotated ?? null);
-  if (replacementRefresh && replacementRefresh !== extractRefreshToken(snapshot.staged)) stepDiagnostic('rotation');
-  if (query.temporaryDirectory) stepDiagnostic('pending-commit');
-  try {
-    return await criticalCommitTracker(() => withStoreLock(async () => {
-      if (!profileExists(agent.id, name)) {
-        if (!query.rotated && query.temporaryDirectory) releaseTemporaryCredentials(query.temporaryDirectory);
-        throw new Error('账号不存在');
-      }
-      const currentOriginal = agent.readCredentials(targetDir)[agent.authFiles[0]];
-      const currentStaged = readStagedBytes(agent, targetDir);
-      if ((agent.bindsQuotaEmail && readProfileMeta(agent.id, name).email !== snapshot.meta.email) ||
-          credentialStateFromFiles(agent.id, [[agent.authFiles[0], currentOriginal]]).revision !== snapshot.originalRevision ||
-          credentialStateFromFiles(agent.id, [[agent.authFiles[0], currentStaged]]).revision !== snapshot.stagedRevision) {
-        throw new CredentialChangedError();
-      }
-      const stagedName = stagedFileName(agent);
-      if (query.verifiedReplacement && query.status.state === 'ok' && query.rotated) {
-        const liveBusy = await hasRunningLiveSession(agent);
-        const isLiveSame = agent.management().canSaveCurrent &&
-          isSameIdentity(safeIdentity(agent), snapshot.preIdentity) &&
-          credentialState(agent).revision === snapshot.originalRevision;
-        const newRev = credentialStateFromFiles(agent.id, [[agent.authFiles[0], query.rotated]]).revision;
-        const committedStatus: StatusResult = {
-          ...query.status, credentialRevision: newRev, stagedReplacement: undefined, checkedAt: new Date().toISOString(),
-        };
-        const meta = readProfileMeta(agent.id, name);
-        const postIdentity = agent.identityFromBytes(query.rotated) || snapshot.preIdentity;
-        stepDiagnostic('credential-write');
-        replaceFiles(targetDir, {
-          [agent.authFiles[0]]: query.rotated,
-          [stagedName]: null,
-          '_meta.json': Buffer.from(JSON.stringify({ ...meta, stagedCheck: undefined, pendingLiveRevision: isLiveSame ? snapshot.originalRevision : undefined, email: postIdentity?.email || meta.email, snapshot: committedStatus }, null, 2)),
-        });
-        try {
-          if (isLiveSame) {
-            const warning = liveBusy ? pendingClientSync : await applyVerifiedLiveCredential(agent, { [agent.authFiles[0]]: query.rotated }, snapshot.originalRevision).catch(() => pendingClientSync);
-            if (warning) committedStatus.extra = warning;
-            else {
-              writeProfileMeta(agent.id, name, { ...readProfileMeta(agent.id, name), pendingLiveRevision: undefined });
-              if (postIdentity) liveCache.set(agent.id, { identity: postIdentity.id, status: committedStatus });
-            }
-          }
-          await syncCopies(agent, targetDir, { previousRevision: snapshot.originalRevision, strict: false, expectedRevision: newRev,
-            upgradedFrom: snapshot.preIdentity ? { id: snapshot.preIdentity.id, revision: snapshot.originalRevision } : undefined });
-        } catch {
-          committedStatus.extra ??= '账号池凭据已更新，账号副本尚未全部同步。';
-        } finally {
-          if (query.temporaryDirectory) releaseTemporaryCredentials(query.temporaryDirectory);
-        }
-        return committedStatus;
-      }
-      if (!query.rotated && query.temporaryDirectory) releaseTemporaryCredentials(query.temporaryDirectory);
-      const baseExtra = query.status.extra || '未能验证新凭据属于原账号与工作区，已保留原凭据；请使用「重新登录」完成官方授权';
-      const extra = query.rotated && query.temporaryDirectory
-        ? appendRecoveryNotice(baseExtra, [query.temporaryDirectory])
-        : baseExtra;
-      const meta = readProfileMeta(agent.id, name);
-      const previous = snapshot.meta.snapshot;
-      const originalHistory = previous && (previous.credentialRevision === snapshot.originalRevision || previous.credentialRevision === snapshot.stagedRevision)
-        && !conflictingQuotaEmail(meta.email, snapshot.preIdentity?.email, previous) ? previous : undefined;
-      const failedStatus: StatusResult = {
-        ...snapshot.consumed,
-        ...reportedQuotaHistory(originalHistory),
-        available: true,
-        account: snapshot.preIdentity?.email || meta.email,
-        state: 'expired',
-        authExpired: true,
-        stagedReplacement: undefined,
-        extra: [extra, snapshot.consumed?.extra].filter(Boolean).join('；'),
-        checkedAt: new Date().toISOString(),
-        credentialRevision: snapshot.originalRevision,
-      };
-      replaceFiles(targetDir, {
-        [stagedName]: null,
-        '_meta.json': Buffer.from(JSON.stringify({ ...meta, stagedCheck: undefined, snapshot: failedStatus }, null, 2)),
-      });
-      return failedStatus;
-    }));
-  } catch (error) {
-    if (query.rotated && query.temporaryDirectory && fs.existsSync(query.temporaryDirectory) && error instanceof Error) {
-      error.message = appendRecoveryNotice(error.message, [query.temporaryDirectory]);
-    }
-    rememberRefreshWriteFailure(failureKey, error);
-    throw error;
-  }
+  const origToken = extractRefreshToken(original), incomingToken = extractRefreshToken(incoming);
+  const origOwner = agent.id === 'codex' ? codexLoginOwner(original) : undefined;
+  const candOwner = agent.id === 'codex' ? codexLoginOwner(incoming) : undefined;
+  if (origOwner && candOwner) return origOwner === candOwner;
+  return Boolean(origToken && incomingToken && origToken === incomingToken);
 }
 
 function assertRefreshWriteReady(file: string): void {
@@ -1219,7 +1247,6 @@ export function refreshAccount(agent: BaseAgent, name?: string, force = false, a
     return Promise.resolve().then(() => agent.credentialStatus(name ? profileDir(agent.id, name) : agent.homeDir));
   }
   const requested = name ? profileDir(agent.id, name) : agent.homeDir;
-  const staged = name ? readStagedBytes(agent, requested) : null;
   const shared = agent.sharedQuotaLogin;
   const desktop = shared?.desktopLogin();
   const file = agent.authFiles[0];
@@ -1238,20 +1265,20 @@ export function refreshAccount(agent: BaseAgent, name?: string, force = false, a
   const identity = agent.identity(requested, desktop && !name ? { [file]: desktop } : undefined);
   const usesLiveLogin = () => {
     if (!name) return true;
-    if (staged || !identity) return false;
+    if (!identity) return false;
     let liveFiles: CredentialFiles;
     try { liveFiles = readView(agent.homeDir) ?? agent.readCredentials(); } catch { return false; }
     if (agent.identity(agent.homeDir, liveFiles)?.id !== identity.id) return false;
-    if (credentialStateFromFiles(agent.id, Object.entries(liveFiles)).revision === credentialState(agent, requested).revision) return true;
-    return !readProfileMeta(agent.id, name).pendingLiveRevision && name === preferredMatch(agent, matchingProfiles(agent, identity));
+    const liveRev = credentialStateFromFiles(agent.id, Object.entries(liveFiles)).revision;
+    if (liveRev === credentialState(agent, requested).revision) return true;
+    return !readProfileMeta(agent.id, name).pendingLiveRevision &&
+      name === selectActiveProfile(agent, activeProfileCandidates(agent, identity), liveRev, liveFiles[agent.authFiles[0]]);
   };
   const isLive = usesLiveLogin();
   const dir = isLive ? agent.homeDir : requested;
-  const dedupRev = staged
-    ? credentialStateFromFiles(agent.id, [[agent.authFiles[0], staged]]).revision
-    : revisionAt(dir);
+  const dedupRev = revisionAt(dir);
   const fileOnly = Boolean(desktop && isLive);
-  const key = JSON.stringify([agent.id, name, dir, dedupRev, Boolean(staged), fileOnly, automatic, force]);
+  const key = JSON.stringify([agent.id, name, dir, dedupRev, fileOnly, automatic, force]);
   const pending = pendingQueries.get(key);
   if (pending) return pending;
   const supersededEntries: Array<{ dir: string; rotatedRevision?: string; rotatedToken?: string }> = [];
@@ -1287,27 +1314,20 @@ export function refreshAccount(agent: BaseAgent, name?: string, force = false, a
       const times = quotaRefreshTimes(cached, interval, identity?.id || name || agent.id, !isLive);
       return onOpen ? times.hotRefreshAt : times.refreshAt;
     };
-    const stagedNow = name && readStagedBytes(agent, requested);
-    if ((onOpen && stagedNow) || (interval === 'manual' && (!force || automatic))) {
+    if (interval === 'manual' && (!force || automatic)) {
       const live = isLive && liveCache.get(agent.id);
       const meta = name ? readProfileMeta(agent.id, name) : undefined;
       const cached = currentQuotaSnapshot(dedupRev, meta?.snapshot, live && live.identity === identity?.id ? live.status : undefined);
       const status: StatusResult = { available: !!identity, account: identity?.email, state: identity ? 'unverified' : 'signed-out' };
-      const snapshot = quotaSnapshot(agent, dedupRev, meta?.email, identity?.email, cached) ?? status;
-      return stagedNow ? stagedQuotaSnapshot(snapshot, dedupRev, meta?.stagedCheck) : snapshot;
+      return quotaSnapshot(agent, dedupRev, meta?.email, identity?.email, cached) ?? status;
     }
-    if (name && stagedNow) {
-      const stagedResult = await verifyStagedProfileCredential(agent, name, identity?.id, Boolean(desktop));
-      if (stagedResult) return stagedResult;
-    }
-    if (staged) throw new CredentialChangedError();
     try {
       for (let attempt = 0; ; attempt++) {
         const snapshot = await withStoreLock(async () => {
           if (name && !profileExists(agent.id, name)) throw new Error('账号不存在');
           if (identityAt(requested)?.id !== identity?.id || usesLiveLogin() !== isLive) throw new CredentialChangedError();
           const profile = name || (fileOnly && identity
-            ? preferredMatch(agent, matchingProfiles(agent, identity)) : activeProfile(agent));
+            ? selectActiveProfile(agent, activeProfileCandidates(agent, identity), revisionAt(agent.homeDir), desktop) : activeProfile(agent));
           if (isLive && identity && !fileOnly && shared) {
             await syncCopies(agent, agent.homeDir, { strict: false, liveProfile: profile });
           }
@@ -1318,7 +1338,6 @@ export function refreshAccount(agent: BaseAgent, name?: string, force = false, a
           let recoveryReadOnly = false;
           let codexRecovered = false;
           if (original && identity && (agent.canRecoverQuotaRotation || (shared && !isLive && name))) {
-            if (!isLive && name && readStagedBytes(agent, dir)) throw new CredentialChangedError();
             try {
               if (shared) {
                 const recovered = shared.recoverProfileCredential(dir, identity.id, original);
@@ -1368,7 +1387,9 @@ export function refreshAccount(agent: BaseAgent, name?: string, force = false, a
           const live = liveCache.get(agent.id);
           const meta = profile ? readProfileMeta(agent.id, profile) : undefined;
           const liveStatus = isLive && live?.identity === identity?.id ? live?.status : undefined;
-          const stored = currentQuotaSnapshot(revision, meta?.snapshot, liveStatus);
+          const canMergePaid = agent.id === 'codex' && !conflictingQuotaEmail(meta?.email, identity?.email, meta?.snapshot) &&
+            !conflictingQuotaEmail(meta?.email, identity?.email, liveStatus);
+          const stored = currentQuotaSnapshot(revision, meta?.snapshot, liveStatus, canMergePaid);
           const consumed = consumedLogin(stored, original, revision) ||
             (isLive && live?.identity === identity?.id ? consumedLogin(live?.status, original, revision) : undefined);
           const history = fileOnly && stored?.credentialRevision !== revision ? undefined : stored;
@@ -1429,8 +1450,7 @@ export function refreshAccount(agent: BaseAgent, name?: string, force = false, a
           } else {
             if (revisionAt(dir) !== revision || usesLiveLogin() !== isLive || (profile && isLive &&
                 credentialState(agent, profileDir(agent.id, profile)).revision !== snapshot.profileRevision) ||
-                (profile && (readStagedBytes(agent, profileDir(agent.id, profile)) ||
-                  (agent.bindsQuotaEmail && readProfileMeta(agent.id, profile).email !== snapshot.expectedEmail)))) throw new CredentialChangedError();
+                (profile && agent.bindsQuotaEmail && readProfileMeta(agent.id, profile).email !== snapshot.expectedEmail)) throw new CredentialChangedError();
             if (poolFile) assertRefreshWriteReady(poolFile);
             readOnly = false;
             query = await agent.queryCredential!(original, { ...options, allowRefresh: true, renewRejectedBearer: true });
@@ -1547,6 +1567,8 @@ async function recordRefresh(
   if (status.state === 'error' || status.state === 'expired' || status.state === 'unverified') {
     status = { ...status, ...reportedQuotaHistory(cached) };
   }
+  const paidAt = agent.id === 'codex' ? latestPaidAt(cached, status) : undefined;
+  if (paidAt && paidAt !== status.paidAt) status = { ...status, paidAt };
   if (status.state === 'ok') {
     if (!isLive) status.spareActivity = spareQuotaActivity(cached, status);
     const previous = cached?.quota?.credits?.balance;
@@ -1583,11 +1605,14 @@ async function recordRefresh(
     const meta = readProfileMeta(agent.id, name);
     if (name !== profile && agent.bindsQuotaEmail && differentEmail(meta.email, identity?.email)) {
       if (status.refreshConsumed) writeProfileMeta(agent.id, name, { ...meta,
-        snapshot: { ...status, account: meta.email, quota: undefined, plan: undefined, fetchedAt: undefined } });
+        snapshot: { ...status, account: meta.email, quota: undefined, plan: undefined, fetchedAt: undefined, paidAt: undefined } });
       continue;
     }
     const email = agent.bindsQuotaEmail && status.state !== 'ok' ? meta.email : identity?.email || meta.email;
-    writeProfileMeta(agent.id, name, { ...meta, email, snapshot: status });
+    const profilePaidAt = agent.id === 'codex' && !conflictingQuotaEmail(meta.email, identity?.email, meta.snapshot)
+      ? latestPaidAt(meta.snapshot, status) : undefined;
+    const nextSnapshot = profilePaidAt && profilePaidAt !== status.paidAt ? { ...status, paidAt: profilePaidAt } : status;
+    writeProfileMeta(agent.id, name, { ...meta, email, snapshot: nextSnapshot });
   }
   return status;
 }
@@ -1619,7 +1644,7 @@ export function loginStatus(agent: BaseAgent) {
     ready: !!identity && canSave,
     isolated: dir !== agent.homeDir,
     existingProfile: duplicate?.name,
-    existingProfileUpdatable: !!duplicate && !!availableCredentialUpdateTarget(agent, duplicate.name, { allowStaged: dir !== agent.homeDir }),
+    existingProfileUpdatable: !!duplicate && !!availableCredentialUpdateTarget(agent, duplicate.name),
   };
 }
 

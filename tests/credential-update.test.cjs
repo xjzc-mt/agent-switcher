@@ -21,7 +21,6 @@ const auth=(workspace,token='old',member='person',email='same@example.test')=>Bu
   },
 }));
 const file=name=>path.join(store.profileDir('codex',name),'auth.json');
-const stagedFile=name=>path.join(store.profileDir('codex',name),'auth.json.pending');
 function expired(name,id,token='old'){
   utils.atomicWrite(file(name),auth(id,token));
   store.writeProfileMeta('codex',name,{label:name,email:'same@example.test',savedAt:'2026-01-01',quotaNote:'keep',snapshot:{state:'expired',authExpired:true,available:true,plan:'plus',checkedAt:'2026-01-02',fetchedAt:'2026-01-01',extra:'凭据失效',refreshFailures:3,quota:{primaryWindow:{usedPercent:40}}}});
@@ -29,67 +28,44 @@ function expired(name,id,token='old'){
 const preview=(name,id,token='new',member)=>backup.previewCredentialUpdate(auth(id,token,member),'codex',name);
 const install=p=>backup.installCredentialUpdate(p.parsed,p.target);
 
-function mockServerVerify(workspace, member='person', rotatedToken='server-rotated', email='same@example.test') {
+function mockNormalRpc(workspace, member='person', rotatedToken, email='same@example.test') {
   return async dir => {
-    const incoming = JSON.parse(readCredentialFile(path.join(dir, 'auth.json')));
-    // The existing account supplies the routing selector. User claims come from the exchange.
-    assert.equal(typeof incoming.tokens.id_token, 'string');
-    const idClaims = utils.jwtInfo(incoming.tokens.id_token);
-    assert.equal(idClaims.sub, 'ags-unverified-sentinel');
-    assert.equal(idClaims.email, 'unverified@ags.invalid');
-    assert.equal(incoming.tokens.email, undefined);
-    assert.ok(incoming.tokens.account_id);
-    utils.atomicWrite(path.join(dir, 'auth.json'), auth(workspace, rotatedToken, member, email));
+    if (rotatedToken) utils.atomicWrite(path.join(dir, 'auth.json'), auth(workspace, rotatedToken, member, email));
     return { account: { email, planType: 'plus' }, rates: { rateLimits: { primary: { usedPercent: 10, windowDurationMins: 300 } } } };
   };
 }
 
 beforeEach(()=>{
   for(const dir of [store.STORE_DIR,agent.homeDir])fs.rmSync(dir,{recursive:true,force:true});
-  agent.queryLiveRpc=mockServerVerify('A');
+  agent.queryLiveRpc=mockNormalRpc('A');
 });
 
-test('mere account/read email echo, same-email wrong workspace, forged id_token, and insufficient identity preserve original credentials and guide to re-login',async()=>{
-  // 1. Mere account/read email echo WITHOUT server-refreshed token claims MUST NOT authorize replacement!
-  expired('echo-only','WS1');
-  const origEcho=readCredentialFile(file('echo-only'));
-  await install(await preview('echo-only','WS1','forged-rt'));
-  agent.queryLiveRpc=async()=>({account:{email:'same@example.test',planType:'plus'},rates:{rateLimits:{primary:{usedPercent:5}}}});
-  const echoRes=await accounts.refreshAccount(agent,'echo-only',true);
-  assert.equal(echoRes.state,'expired');
-  assert.match(echoRes.extra||'',/重新登录/);
-  assert.deepEqual(readCredentialFile(file('echo-only')),origEcho);
-  assert.equal(fs.existsSync(stagedFile('echo-only')),false);
+test('local replacement validation rejects conflicting JWT claims, wrong email, consumed tokens, and mismatched identity shapes',async()=>{
+  // 1. Conflicting id_token vs access_token claims inside the candidate JSON are rejected at preview and install.
+  expired('conflict-card','WS1');
+  const orig=readCredentialFile(file('conflict-card'));
+  const conflicting=JSON.parse(auth('WS1','new-rt'));
+  conflicting.tokens.access_token=jwt({sub:'other-member',email:'other@example.test','https://api.openai.com/auth':{chatgpt_account_id:'WS-OTHER'}});
+  await assert.rejects(backup.previewCredentialUpdate(Buffer.from(JSON.stringify(conflicting)),'codex','conflict-card'),/冲突/);
+  assert.deepEqual(readCredentialFile(file('conflict-card')),orig);
 
-  // 2. Forged local id_token claiming victim sub+workspace, but actual refresh_token resolves on server to same email in ANOTHER workspace!
-  expired('same-email-ws','WS-VICTIM');
-  utils.atomicWrite(path.join(agent.homeDir,'auth.json'),auth('WS-VICTIM'));
-  const origWs=readCredentialFile(file('same-email-ws'));
-  await install(await preview('same-email-ws','WS-VICTIM','other-ws-rt'));
-  agent.queryLiveRpc=mockServerVerify('WS-OTHER','person','rotated-other','same@example.test');
-  const wsRes=await accounts.refreshAccount(agent,'same-email-ws',true);
-  assert.equal(wsRes.state,'expired');
-  assert.match(wsRes.extra||'',/重新登录/);
-  assert.deepEqual(readCredentialFile(file('same-email-ws')),origWs);
-  assert.deepEqual(readCredentialFile(path.join(agent.homeDir,'auth.json')),origWs);
+  // 2. Wrong email compared to registered card metadata is rejected on install.
+  expired('email-card','WS2');
+  const wrongEmail=auth('WS2','new-rt','person','other@example.test');
+  const pEmail=await backup.previewCredentialUpdate(wrongEmail,'codex','email-card');
+  await assert.rejects(install(pEmail),/邮箱不符/);
+  assert.deepEqual(readCredentialFile(file('email-card')),auth('WS2','old'));
 
-  // 3. Forged local id_token claiming victim sub+workspace, but actual refresh_token resolves to DIFFERENT user!
-  await install(await preview('same-email-ws','WS-VICTIM','attacker-rt'));
-  agent.queryLiveRpc=mockServerVerify('WS-VICTIM','attacker-sub','rotated-attacker','same@example.test');
-  const userRes=await accounts.refreshAccount(agent,'same-email-ws',true);
-  assert.equal(userRes.state,'expired');
-  assert.match(userRes.extra||'',/重新登录/);
-  assert.deepEqual(readCredentialFile(file('same-email-ws')),origWs);
+  // 3. Re-submitting an explicitly consumed refresh token is rejected.
+  expired('consumed-card','WS3','spent-rt');
+  const meta=store.readProfileMeta('codex','consumed-card');
+  meta.snapshot.refreshConsumed=true;
+  meta.snapshot.consumedRefreshFingerprint=utils.fingerprint('spent-rt');
+  store.writeProfileMeta('codex','consumed-card',meta);
+  const pSpent=await preview('consumed-card','WS3','spent-rt');
+  await assert.rejects(install(pSpent),/已被消耗/);
 
-  // 4. Insufficient identity on target (opaque refresh_token only, no sub or email) rejects external replacement upfront!
-  const opaque=Buffer.from(JSON.stringify({auth_mode:'chatgpt',tokens:{account_id:'WS-OPAQUE',access_token:'opaque-a',refresh_token:'opaque-r'}}));
-  utils.atomicWrite(file('opaque-target'),opaque);
-  store.writeProfileMeta('codex','opaque-target',{snapshot:{state:'expired',authExpired:true,available:true}});
-  const pOpaque=await backup.previewCredentialUpdate(opaque,'codex','opaque-target');
-  await assert.rejects(install(pOpaque),/重新登录/);
-  assert.deepEqual(readCredentialFile(file('opaque-target')),opaque);
-
-  // 5. sameRefreshedIdentity rejects when one side only has email and the other only has sub.
+  // 4. sameRefreshedIdentity rejects when one side only has email and the other only has sub.
   assert.equal(agent.sameRefreshedIdentity(
     {tokens:{access_token:'a1',refresh_token:'r1',email:'only@example.test'}},
     {tokens:{access_token:'a2',refresh_token:'r2',id_token:jwt({sub:'sub-without-email'})}},
@@ -135,7 +111,7 @@ test('a plan-only server response survives rejection and failed replacement for 
   assert.equal(card().plan,'pro');
   await install(await preview(name,workspace));
   t.mock.method(agent,'queryCredential',async()=>({status:{state:'error',available:true,plan:'enterprise'}}));
-  assert.equal((await accounts.refreshAccount(agent,name,true)).state,'expired');
+  assert.equal((await accounts.refreshAccount(agent,name,true)).state,'error');
   assert.equal(card().plan,'pro');assert.equal(card().quota,undefined);
   utils.atomicWrite(file(name),auth('other-workspace'));
   assert.equal(card().plan,undefined,'A different workspace under the same email cannot inherit the previous plan');
@@ -158,7 +134,7 @@ test('updating a standby account never switches the live account or touches proj
   utils.atomicWrite(path.join(agent.homeDir,'.codex-global-state.json'),projects);
   store.setActiveProfile('codex','current');
   await install(await preview('standby','E'));
-  agent.queryLiveRpc=mockServerVerify('E','person','verified-E');
+  agent.queryLiveRpc=mockNormalRpc('E','person','verified-E');
   await accounts.refreshAccount(agent,'standby',true);
   assert.deepEqual(readCredentialFile(path.join(agent.homeDir,'auth.json')),auth('LIVE'));
   assert.equal(store.getActiveProfile('codex'),'current');
@@ -166,20 +142,21 @@ test('updating a standby account never switches the live account or touches proj
   assert.deepEqual(readCredentialFile(path.join(agent.homeDir,'.codex-global-state.json')),projects);
 });
 
-test('updating the current expired account preserves live auth while staged, then updates live auth once verified',async()=>{
+test('updating the current expired account writes pool and idle live auth directly, cleaning up legacy .pending',async()=>{
   expired('current','F');utils.atomicWrite(path.join(agent.homeDir,'auth.json'),auth('F'));
+  const legacyPending = file('current') + '.pending';
+  utils.atomicWrite(legacyPending, auth('F', 'stale-pending'));
   store.setActiveProfile('codex','current');
   agent.queryLiveRpc=async()=>{throw new Error('凭据失效');};
   await accounts.refreshAccount(agent,'current',true);
   await install(await preview('current','F'));
-  assert.deepEqual(readCredentialFile(file('current')),auth('F'));
-  assert.equal(fs.existsSync(stagedFile('current')),true);
-  assert.deepEqual(readCredentialFile(path.join(agent.homeDir,'auth.json')),auth('F'));
-  agent.queryLiveRpc=mockServerVerify('F','person','verified-F');
+  assert.deepEqual(readCredentialFile(file('current')),auth('F','new'));
+  assert.deepEqual(readCredentialFile(path.join(agent.homeDir,'auth.json')),auth('F','new'));
+  assert.equal(fs.existsSync(legacyPending),false);
+  agent.queryLiveRpc=mockNormalRpc('F','person','verified-F');
   assert.equal((await accounts.refreshAccount(agent,'current',true)).state,'ok');
   assert.deepEqual(readCredentialFile(path.join(agent.homeDir,'auth.json')),auth('F','verified-F'));
   assert.deepEqual(readCredentialFile(file('current')),auth('F','verified-F'));
-  assert.equal(fs.existsSync(stagedFile('current')),false);
   assert.equal(accounts.dashboard()[0].status.state,'ok');
   assert.equal(store.getActiveProfile('codex'),'current');
 });
@@ -198,7 +175,7 @@ test('a failed live write during trusted replacement rolls profile credentials a
   assert.deepEqual(readCredentialFile(path.join(agent.homeDir,'auth.json')),auth('G'));
 });
 
-test('credential update rejects duplicate JSON keys and strips extra root fields in staged payload', async () => {
+test('credential update rejects duplicate JSON keys and strips extra root fields', async () => {
   expired('strict-target', 'S');
   const valid = JSON.parse(auth('S', 'clean-token'));
   const duplicateKey = `{"tokens":${JSON.stringify(valid.tokens)},"tokens":${JSON.stringify(valid.tokens)}}`;
@@ -206,218 +183,231 @@ test('credential update rejects duplicate JSON keys and strips extra root fields
   const fencedExtra = '```jsonc\n// update\n' + JSON.stringify({ ...valid, extraField: 'strip-me' }) + '\n```';
   const p = await backup.previewCredentialUpdate(Buffer.from(fencedExtra), 'codex', 'strict-target');
   await install(p);
-  const staged = JSON.parse(readCredentialFile(stagedFile('strict-target')));
-  assert.equal(staged.extraField, undefined);
-  assert.equal(staged.tokens.refresh_token, 'clean-token');
+  const saved = JSON.parse(readCredentialFile(file('strict-target')));
+  assert.equal(saved.extraField, undefined);
+  assert.equal(saved.tokens.refresh_token, 'clean-token');
+  assert.equal(fs.existsSync(file('strict-target') + '.pending'), false);
 });
 
-test('busy client defers verification, post-rotation quota failure keeps its directory, and official re-login works with .pending', async () => {
+test('running live client defers live sync on active replacement while updating pool, and official re-login cleans legacy .pending', async () => {
   const { createLoginManager } = require('../dist/isolated-login');
-  const { releaseTemporaryCredentials } = require('../dist/temporary-credentials');
+  const sessions = require('../dist/credential-import');
+  const timed = (workspace, token, lastRefresh) => Buffer.from(JSON.stringify({
+    auth_mode: 'chatgpt', last_refresh: lastRefresh,
+    tokens: {
+      account_id: workspace, access_token: 'access-' + token, refresh_token: token,
+      id_token: jwt({ sub: 'person', email: 'same@example.test', 'https://api.openai.com/auth': { chatgpt_account_id: workspace, user_id: 'person' } }),
+    },
+  }));
+  const liveOld = timed('WS-BUSY', 'rt-old', '2026-11-01T00:00:00Z');
+  const liveNew = timed('WS-BUSY', 'rt-new', '2026-11-05T00:00:00Z');
+  utils.atomicWrite(file('active-live'), liveOld);
+  utils.atomicWrite(path.join(agent.homeDir, 'auth.json'), liveOld);
+  store.setActiveProfile('codex', 'active-live');
+  store.writeProfileMeta('codex', 'active-live', {
+    label: 'active-live', email: 'same@example.test',
+    snapshot: { state: 'expired', authExpired: true, available: true },
+  });
+  expired('spare-card', 'WS-SPARE', 'rt-spare-old');
 
-  // 2. B1: Busy live client (or probe failure) defers staged verification BEFORE starting rotating RPC; spare still verifies!
-  expired('live-staged', 'WS-BUSY');
-  utils.atomicWrite(path.join(agent.homeDir, 'auth.json'), auth('WS-BUSY', 'old'));
-  const originalMeta = store.readProfileMeta('codex', 'live-staged');
-  originalMeta.snapshot.refreshConsumed = true;
-  originalMeta.snapshot.consumedRefreshFingerprint = utils.fingerprint('old');
-  store.writeProfileMeta('codex', 'live-staged', originalMeta);
-  expired('spare-staged', 'WS-SPARE', 'old-spare');
-  await install(await preview('live-staged', 'WS-BUSY', 'new-live-rt'));
-  await install(await preview('spare-staged', 'WS-SPARE', 'new-spare-rt'));
-  let rpcCalls = 0;
-  agent.queryLiveRpc = async dir => {
-    rpcCalls++;
-    utils.atomicWrite(path.join(dir, 'auth.json'), auth('WS-SPARE', 'verified-spare'));
-    return { account: { email: 'same@example.test' }, rates: { rateLimits: { primary: { usedPercent: 15 } } } };
-  };
   const prevClients = clients.runningClients;
   try {
     clients.runningClients = async () => ['Codex'];
-    const deferredLive = await accounts.refreshAccount(agent, 'live-staged', true);
-    assert.equal(rpcCalls, 0, 'must not start rotating verification while live client is running');
-    assert.equal(deferredLive.state, 'unverified');
-    assert.match(deferredLive.extra || '', /客户端正在运行/);
-    assert.equal(fs.existsSync(stagedFile('live-staged')), true, '.pending must remain staged for later verification');
-    const busyCard = accounts.dashboard()[0].profiles.find(p => p.name === 'live-staged');
-    assert.equal(busyCard.meta.snapshot.checkedAt, deferredLive.checkedAt);
-    assert.ok(busyCard.refreshAt > Date.now());
-    assert.equal(store.readProfileMeta('codex', 'live-staged').snapshot.consumedRefreshFingerprint,
-      utils.fingerprint('old'), 'deferring the candidate must preserve protection for the original token');
+    // Active card update while Codex is running: updates pool, warns to switch, never touches live auth.json.
+    const upd = await backup.previewCredentialUpdate(liveNew, 'codex', 'active-live');
+    const res = await backup.installCredentialUpdate(upd.parsed, upd.target);
+    assert.match(res.warning || '', /账号池凭据已更新.*切换/);
+    assert.deepEqual(readCredentialFile(file('active-live')), liveNew);
+    assert.deepEqual(readCredentialFile(path.join(agent.homeDir, 'auth.json')), liveOld);
+    assert.equal(accounts.dashboard()[0].active, undefined);
 
-    const spareOk = await accounts.refreshAccount(agent, 'spare-staged', true);
-    assert.equal(spareOk.state, 'ok');
-    assert.equal(rpcCalls, 1, 'spare account must verify independently while client is running');
+    // Older backup is rejected after the newer replacement was written directly.
+    const olderBatch = await sessions.parseCredentialBatch(timed('WS-BUSY', 'rt-older', '2026-10-01T00:00:00Z'), 'codex', 'older.json');
+    assert.equal(olderBatch.items[0].state, 'duplicate');
+    assert.equal(olderBatch.items[0].duplicate.reason, 'older');
+
+    // Spare card update while client is running succeeds with no warning.
+    const spareRes = await install(await preview('spare-card', 'WS-SPARE', 'rt-spare-new'));
+    assert.equal(spareRes.warning, undefined);
+    assert.equal(JSON.parse(readCredentialFile(file('spare-card'))).tokens.refresh_token, 'rt-spare-new');
   } finally { clients.runningClients = prevClients; }
 
-  // 3. B3: With .pending still staged on 'live-staged', official isolated re-login is allowed and clears .pending!
-  const dashCard = accounts.dashboard().find(a => a.id === 'codex').profiles.find(p => p.name === 'live-staged');
-  assert.equal(dashCard.meta.snapshot.stagedReplacement, true);
-  let fakePhase = 'waiting';
-  let capturedLoginDir = '';
+  // Official isolated re-login cleans up any leftover legacy .pending and syncs idle live client.
+  utils.atomicWrite(path.join(agent.homeDir, 'auth.json'), liveNew);
+  store.setActiveProfile('codex', 'active-live');
+  store.writeProfileMeta('codex', 'active-live', { label: 'active-live', email: 'same@example.test', snapshot: { state: 'expired', authExpired: true, available: true } });
+  const legacyPending = file('active-live') + '.pending';
+  utils.atomicWrite(legacyPending, liveOld);
+  let fakePhase = 'waiting', capturedLoginDir = '';
   const loginMgr = createLoginManager(agent, (directory, target) => {
     capturedLoginDir = directory;
     return {
-      attempt: 2,
-      directory,
-      target,
+      attempt: 2, directory, target,
       link: Promise.resolve('https://auth.openai.com/authorize?test=2'),
       get phase() { return fakePhase; },
       async stop() {},
     };
   });
-  await loginMgr.useLink(() => {}, undefined, 'live-staged');
+  await loginMgr.useLink(() => {}, undefined, 'active-live');
   utils.atomicWrite(path.join(capturedLoginDir, 'auth.json'), auth('WS-BUSY', 'official-relogin-rt'));
   fakePhase = 'complete';
-  const updRes = await loginMgr.update('live-staged', 2);
+  const updRes = await loginMgr.update('active-live', 2);
   assert.equal(updRes.ok, true);
-  assert.equal(store.readProfileMeta('codex', 'live-staged').stagedCheck, undefined);
-  assert.equal(fs.existsSync(stagedFile('live-staged')), false, '.pending must be cleaned up on official re-login');
-  assert.deepEqual(readCredentialFile(file('live-staged')), auth('WS-BUSY', 'official-relogin-rt'));
+  assert.equal(fs.existsSync(legacyPending), false);
+  assert.deepEqual(readCredentialFile(file('active-live')), auth('WS-BUSY', 'official-relogin-rt'));
   assert.deepEqual(readCredentialFile(path.join(agent.homeDir, 'auth.json')), auth('WS-BUSY', 'official-relogin-rt'));
+});
 
-  // 4. B2: Server rotates candidate token during verification, then quota request fails -> rotated temp dir is RETAINED and surfaced!
-  expired('rot-fail-card', 'WS-ROT');
-  await install(await preview('rot-fail-card', 'WS-ROT', 'single-use-rt'));
-  let rotatedTempDir = '';
-  agent.queryLiveRpc = async dir => {
-    rotatedTempDir = dir;
-    utils.atomicWrite(path.join(dir, 'auth.json'), auth('WS-ROT', 'rotated-only-copy'));
-    throw new Error('额度接口 503');
+test('independent login replacement on a spare card leaves sibling active card and live client untouched, while same-login renewal still syncs', async () => {
+  const sessions = require('../dist/credential-import');
+  const yazl = require('yazl');
+  const { buffer } = require('node:stream/consumers');
+  const owned = (token, lastRefresh, owner) => Buffer.from(JSON.stringify({
+    auth_mode: 'chatgpt', last_refresh: lastRefresh,
+    tokens: {
+      account_id: 'WS-SIB', access_token: 'access-' + token, refresh_token: token, login_owner_id: owner,
+      id_token: jwt({ sub: 'person', email: 'same@example.test', 'https://api.openai.com/auth': { chatgpt_account_id: 'WS-SIB', user_id: 'person' } }),
+    },
+  }));
+  const oldLogin = owned('rt-old', '2026-11-01T00:00:00Z', 'owner-old');
+  const newSpareLogin = owned('rt-B-new', '2026-11-10T00:00:00Z', 'owner-B');
+  const newActiveLogin = owned('rt-A-new', '2026-11-12T00:00:00Z', 'owner-A2');
+  const sameOwnerRotated = owned('rt-old-rot', '2026-11-15T00:00:00Z', 'owner-old');
+  const liveFile = path.join(agent.homeDir, 'auth.json');
+
+  const seedPair = (expiredCards = []) => {
+    for (const dir of [store.STORE_DIR, agent.homeDir]) fs.rmSync(dir, { recursive: true, force: true });
+    for (const name of ['A', 'B']) {
+      utils.atomicWrite(file(name), oldLogin);
+      const isExp = expiredCards.includes(name);
+      store.writeProfileMeta('codex', name, {
+        label: name, email: 'same@example.test',
+        snapshot: isExp ? { state: 'expired', authExpired: true, available: true } : { state: 'ok', available: true },
+      });
+    }
+    utils.atomicWrite(liveFile, oldLogin);
+    store.setActiveProfile('codex', 'A');
   };
-  try {
-    const rotFailRes = await accounts.refreshAccount(agent, 'rot-fail-card', true);
-    assert.equal(rotFailRes.state, 'expired');
-    assert.ok(rotatedTempDir && fs.existsSync(rotatedTempDir), 'rotated temporary directory must be retained on quota failure');
-    assert.ok((rotFailRes.extra || '').includes(rotatedTempDir), 'extra must surface recovery directory location');
-    assert.deepEqual(readCredentialFile(path.join(rotatedTempDir, 'auth.json')), auth('WS-ROT', 'rotated-only-copy'));
-  } finally {
-    if (rotatedTempDir) releaseTemporaryCredentials(rotatedTempDir);
+  const mockVerifyOwner = (verifiedToken, verifiedOwner) => {
+    agent.queryLiveRpc = async dir => {
+      utils.atomicWrite(path.join(dir, 'auth.json'), owned(verifiedToken, '2026-11-20T00:00:00Z', verifiedOwner));
+      return { account: { email: 'same@example.test', planType: 'plus' }, rates: { rateLimits: { primary: { usedPercent: 5 } } } };
+    };
+  };
+
+  // 1a. Single-card update on expired spare B with an independent login must not rewrite active A or live auth.json.
+  seedPair(['B']);
+  mockVerifyOwner('rt-B-verified', 'owner-B');
+  const direct = await backup.previewCredentialUpdate(newSpareLogin, 'codex', 'B');
+  await backup.installCredentialUpdate(direct.parsed, direct.target);
+  const resDirect = await accounts.refreshAccount(agent, 'B', true);
+  assert.equal(resDirect.state, 'ok');
+  assert.equal(JSON.parse(readCredentialFile(file('B'))).tokens.refresh_token, 'rt-B-verified');
+  assert.deepEqual(readCredentialFile(file('A')), oldLogin);
+  assert.deepEqual(readCredentialFile(liveFile), oldLogin);
+  assert.equal(store.getActiveProfile('codex'), 'A');
+
+  // 1b. Batch JSON import updating healthy spare B (matched by exact name) with an independent login keeps A and live auth.json intact.
+  seedPair();
+  mockVerifyOwner('rt-B-verified', 'owner-B');
+  const jsonDoc = Buffer.from(JSON.stringify({ name: 'B', ...JSON.parse(newSpareLogin.toString()) }));
+  const batch = await sessions.parseCredentialBatch(jsonDoc, 'codex', 'spare.json');
+  assert.equal(batch.items[0].state, 'update');
+  assert.equal(batch.items[0].profile, 'B');
+  await sessions.installCredentialBatch(batch, [batch.items[0].key], { [batch.items[0].key]: 'B' });
+  const resBatch = await accounts.refreshAccount(agent, 'B', true);
+  assert.equal(resBatch.state, 'ok');
+  assert.equal(JSON.parse(readCredentialFile(file('B'))).tokens.refresh_token, 'rt-B-verified');
+  assert.deepEqual(readCredentialFile(file('A')), oldLogin);
+  assert.deepEqual(readCredentialFile(liveFile), oldLogin);
+  assert.equal(store.getActiveProfile('codex'), 'A');
+
+  // 2. Archive import (both full-select and only-B select) updating spare B with an independent login keeps A and live auth.json intact.
+  const zip = new yazl.ZipFile();
+  zip.addBuffer(oldLogin, 'codex/A/auth.json');
+  zip.addBuffer(Buffer.from(JSON.stringify({ email: 'same@example.test' })), 'codex/A/_meta.json');
+  zip.addBuffer(newSpareLogin, 'codex/B/auth.json');
+  zip.addBuffer(Buffer.from(JSON.stringify({ email: 'same@example.test' })), 'codex/B/_meta.json');
+  zip.end();
+  const archive = await backup.encryptBackup(await buffer(zip.outputStream), 'test-password');
+  for (const mode of ['all', 'onlyB']) {
+    seedPair();
+    mockVerifyOwner('rt-B-verified', 'owner-B');
+    const parsed = await backup.parseBackup(archive, 'test-password');
+    const classified = sessions.classifyBackup(parsed);
+    const keys = mode === 'all'
+      ? classified.items.filter(i => i.state === 'ready' || i.state === 'update').map(i => i.key)
+      : ['codex/B'];
+    const installed = await backup.installBackup(parsed, keys, undefined, classified.updates, classified.plan);
+    assert.deepEqual(installed.updated, ['codex/B']);
+    const verified = await accounts.refreshAccount(agent, 'B', true);
+    assert.equal(verified.state, 'ok');
+    assert.equal(JSON.parse(readCredentialFile(file('B'))).tokens.refresh_token, 'rt-B-verified');
+    assert.deepEqual(readCredentialFile(file('A')), oldLogin);
+    assert.deepEqual(readCredentialFile(liveFile), oldLogin);
+    assert.equal(store.getActiveProfile('codex'), 'A');
   }
+
+  // 3. Updating active card A with an independent login updates A and live client, without overwriting spare B.
+  seedPair(['A']);
+  mockVerifyOwner('rt-A-verified', 'owner-A2');
+  const activeUpd = await backup.previewCredentialUpdate(newActiveLogin, 'codex', 'A');
+  await backup.installCredentialUpdate(activeUpd.parsed, activeUpd.target);
+  const resActive = await accounts.refreshAccount(agent, 'A', true);
+  assert.equal(resActive.state, 'ok');
+  assert.equal(JSON.parse(readCredentialFile(file('A'))).tokens.refresh_token, 'rt-A-verified');
+  assert.equal(JSON.parse(readCredentialFile(liveFile)).tokens.refresh_token, 'rt-A-verified');
+  assert.deepEqual(readCredentialFile(file('B')), oldLogin);
+
+  // 4. Control: natural same-login renewal on spare B (same login_owner_id) still syncs sibling A and closed live client.
+  seedPair(['B']);
+  mockVerifyOwner('rt-old-rot-verified', 'owner-old');
+  const sameUpd = await backup.previewCredentialUpdate(sameOwnerRotated, 'codex', 'B');
+  await backup.installCredentialUpdate(sameUpd.parsed, sameUpd.target);
+  const resSame = await accounts.refreshAccount(agent, 'B', true);
+  assert.equal(resSame.state, 'ok');
+  assert.equal(JSON.parse(readCredentialFile(file('B'))).tokens.refresh_token, 'rt-old-rot-verified');
+  assert.equal(JSON.parse(readCredentialFile(file('A'))).tokens.refresh_token, 'rt-old-rot-verified');
+  assert.equal(JSON.parse(readCredentialFile(liveFile)).tokens.refresh_token, 'rt-old-rot-verified');
 });
 
-test('installed Codex verifies a replacement through a loopback token exchange and usage response', async t => {
-  const { CodexAgent } = require('../dist/agents/codex');
-  const { releaseTemporaryCredentials } = require('../dist/temporary-credentials');
-  const rpc = new CodexAgent();
-  const binary = rpc.findCodexBinary();
-  if (!binary || process.platform === 'win32') return t.skip('requires an installed POSIX Codex CLI');
-  const workspace = 'fixture-workspace', email = 'fixture@example.test', sub = 'fixture-user';
-  const freshJwt = jwt({ sub, email, exp: Math.floor(Date.now() / 1000) + 3600,
-    'https://api.openai.com/auth': { chatgpt_account_id: workspace, chatgpt_plan_type: 'plus' } });
-  const exchanged = [];
-  const server = require('node:http').createServer(async (req, res) => {
-    res.setHeader('content-type', 'application/json');
-    if (req.url === '/token') {
-      const body = [];
-      for await (const part of req) body.push(part);
-      exchanged.push(JSON.parse(Buffer.concat(body)).refresh_token);
-      return res.end(JSON.stringify({ access_token: freshJwt, id_token: freshJwt, refresh_token: 'fixture-new' }));
-    }
-    if (req.url.endsWith('/accounts/check')) {
-      return res.end(JSON.stringify({ accounts: [{ id: workspace, account_id: workspace, plan_type: 'plus',
-        workspace_backend_origin: 'https://chatgpt.com', account_routing_override: 'NO_CONSTRAINT' }],
-        default_account_id: workspace, account_ordering: [workspace] }));
-    }
-    if (req.url.endsWith('/usage')) {
-      if (req.headers.authorization !== 'Bearer ' + freshJwt) { res.writeHead(401); return res.end('{}'); }
-      return res.end(JSON.stringify({ plan_type: 'plus', rate_limit: { allowed: true, limit_reached: false,
-        primary_window: { used_percent: 5, limit_window_seconds: 18000, reset_after_seconds: 300, reset_at: 1956000000 } } }));
-    }
-    res.end('{}');
-  });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => server.close());
-  const base = 'http://127.0.0.1:' + server.address().port;
-  const wrapper = path.join(root, 'test-codex');
-  t.mock.method(rpc, 'findCodexBinary', () => wrapper);
-  // Set overrides inside the fixture executable. Production strips caller-provided endpoints.
-  const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
-  fs.writeFileSync(wrapper, [
-    '#!/bin/sh', 'export HOME="$CODEX_HOME"',
-    'export HTTP_PROXY=http://127.0.0.1:1 HTTPS_PROXY=http://127.0.0.1:1 ALL_PROXY=http://127.0.0.1:1 NO_PROXY=127.0.0.1',
-    'export CODEX_REFRESH_TOKEN_URL_OVERRIDE=' + quote(base + '/token'),
-    'exec ' + quote(binary) + ' "$@" -c ' + quote('chatgpt_base_url="' + base + '/backend-api"'),
-  ].join('\n'), { mode: 0o700 });
-  const result = await rpc.queryCredential(auth(workspace, 'fixture-candidate', sub, email), {
-    verifyTarget: auth(workspace, 'fixture-expired', sub, email),
-  });
-  if (result.temporaryDirectory) t.after(() => releaseTemporaryCredentials(result.temporaryDirectory));
-  assert.deepEqual(exchanged, ['fixture-candidate']);
-  assert.equal(result.verifiedReplacement, true, result.status.extra);
-  assert.equal(result.status.quota.primaryWindow.usedPercent, 5);
-  assert.equal(JSON.parse(result.rotated).tokens.refresh_token, 'fixture-new');
+test('updating the true live card syncs the idle client when activeProfiles is missing or points to another card', async () => {
+  const owned = (token, lastRefresh, owner) => Buffer.from(JSON.stringify({
+    auth_mode: 'chatgpt', last_refresh: lastRefresh,
+    tokens: {
+      account_id: 'WS-LIVE-DISAMBIG', access_token: 'access-' + token, refresh_token: token, login_owner_id: owner,
+      id_token: jwt({ sub: 'person', email: 'same@example.test', 'https://api.openai.com/auth': { chatgpt_account_id: 'WS-LIVE-DISAMBIG', user_id: 'person' } }),
+    },
+  }));
+  const loginA = owned('rt-A', '2026-11-01T00:00:00Z', 'owner-A');
+  const loginB = owned('rt-B', '2026-11-02T00:00:00Z', 'owner-B');
+  const loginBNew = owned('rt-B-new', '2026-11-10T00:00:00Z', 'owner-B2');
+  const liveFile = path.join(agent.homeDir, 'auth.json');
 
-  // The official app-server guards refresh behind a local selector. A bare imported pair
-  // must discover its workspace from this exchange, then query under the discovered value.
-  const bare = Buffer.from(JSON.stringify({tokens:{access_token:'opaque',refresh_token:'fixture-bare'}}));
-  const filePath = file('unbound');
-  utils.atomicWrite(filePath, bare);
-  Object.defineProperty(rpc, 'homeDir', {value:path.join(root, 'simulated-current-login')});
-  const status = await accounts.refreshAccount(rpc, 'unbound', true);
-  assert.equal(status.state, 'ok', status.extra);
-  assert.equal(status.account, email);
-  assert.equal(status.quota.primaryWindow.usedPercent, 5);
-  assert.deepEqual(exchanged, ['fixture-candidate', 'fixture-bare']);
-  const saved = JSON.parse(readCredentialFile(filePath));
-  assert.equal(saved.tokens.account_id, workspace);
-  assert.equal(saved.tokens.refresh_token, 'fixture-new');
-  assert.equal(rpc.identity(store.profileDir('codex','unbound')).id, workspace + ':' + sub);
-  assert.doesNotMatch(JSON.stringify(saved), /ags-unverified|ags-refresh-disabled/);
-});
+  for (const mode of ['missing', 'stale-A']) {
+    for (const dir of [store.STORE_DIR, agent.homeDir]) fs.rmSync(dir, { recursive: true, force: true });
+    utils.atomicWrite(file('A'), loginA);
+    utils.atomicWrite(file('B'), loginB);
+    store.writeProfileMeta('codex', 'A', { label: 'A', email: 'same@example.test', snapshot: { state: 'ok', available: true } });
+    store.writeProfileMeta('codex', 'B', { label: 'B', email: 'same@example.test', snapshot: { state: 'expired', authExpired: true, available: true } });
+    utils.atomicWrite(liveFile, loginB);
+    if (mode === 'missing') store.clearActiveProfile('codex');
+    else store.setActiveProfile('codex', 'A');
 
-test('a workspace selector alone cannot establish the workspace of the refreshed login', async t => {
-  const workspace = 'expected-workspace';
-  const target = auth(workspace, 'original');
-  const issued = JSON.parse(auth(workspace, 'issued'));
-  issued.tokens.id_token = jwt({ sub:'person', email:'same@example.test' });
-  agent.queryLiveRpc = async directory => {
-    utils.atomicWrite(path.join(directory, 'auth.json'), JSON.stringify(issued));
-    return { rates: { rateLimits: { primary: { usedPercent: 5 } } } };
-  };
-  const result = await agent.queryCredential(auth(workspace, 'candidate'), { verifyTarget: target });
-  if (result.temporaryDirectory) t.after(() => require('../dist/temporary-credentials').releaseTemporaryCredentials(result.temporaryDirectory));
-  assert.equal(result.verifiedReplacement, false);
-});
+    assert.equal(accounts.activeProfile(agent), 'B', `mode=${mode}`);
+    assert.equal(accounts.dashboard().find(a => a.id === 'codex').active, 'B', `mode=${mode}`);
 
-test('an official verification commits its successor and releases its home when only the live write fails', async t => {
-  expired('active','STAGED');
-  const before = auth('STAGED'), after = auth('STAGED','verified');
-  utils.atomicWrite(path.join(agent.homeDir,'auth.json'),before);
-  await install(await preview('active','STAGED','candidate'));
-  const verify = mockServerVerify('STAGED','person','verified');
-  let temporary;
-  agent.queryLiveRpc = dir => { temporary=dir; return verify(dir); };
-  const write = agent.writeCredentials.bind(agent);
-  t.mock.method(agent,'writeCredentials',(dir,files)=>{
-    if (dir === agent.homeDir) throw new Error('simulated live write failure');
-    write(dir,files);
-  });
-  const status = await accounts.refreshAccount(agent,'active',true);
-  assert.equal(status.state,'ok');
-  assert.match(status.extra,/账号池凭据已更新.*切换/);
-  assert.equal(accounts.dashboard()[0].active,undefined);
-  assert.deepEqual(readCredentialFile(file('active')),after);
-  assert.deepEqual(readCredentialFile(path.join(agent.homeDir,'auth.json')),before);
-  assert.equal(fs.existsSync(stagedFile('active')),false);
-  assert.equal(fs.existsSync(temporary),false);
-});
-
-test('a queued verification cannot consume another identity’s staged login under a reused name', async t => {
-  expired('queued','A');
-  expired('next','B');
-  await install(await preview('next','B','candidate-B'));
-  const verify = t.mock.method(agent, 'queryLiveRpc', mockServerVerify('B'));
-  const originalDir = store.profileDir('codex','queued');
-  let refresh;
-  await store.withStoreLock(async () => {
-    refresh = accounts.refreshAccount(agent,'queued',true);
-    await store.withStoreLock(async () => {
-      fs.rmSync(originalDir, {recursive:true});
-      fs.renameSync(store.profileDir('codex','next'), originalDir);
-    });
-  }, agent.identity(originalDir).id);
-  await assert.rejects(refresh, require('../dist/credential-state').CredentialChangedError);
-  assert.equal(verify.mock.callCount(),0);
-  assert.deepEqual(readCredentialFile(stagedFile('queued')),auth('B','candidate-B'));
+    agent.queryLiveRpc = async dir => {
+      utils.atomicWrite(path.join(dir, 'auth.json'), owned('rt-B-verified', '2026-11-15T00:00:00Z', 'owner-B2'));
+      return { account: { email: 'same@example.test', planType: 'plus' }, rates: { rateLimits: { primary: { usedPercent: 8 } } } };
+    };
+    const upd = await backup.previewCredentialUpdate(loginBNew, 'codex', 'B');
+    await backup.installCredentialUpdate(upd.parsed, upd.target);
+    const verified = await accounts.refreshAccount(agent, 'B', true);
+    assert.equal(verified.state, 'ok');
+    assert.equal(verified.extra, undefined);
+    assert.equal(JSON.parse(readCredentialFile(file('B'))).tokens.refresh_token, 'rt-B-verified');
+    assert.equal(JSON.parse(readCredentialFile(liveFile)).tokens.refresh_token, 'rt-B-verified');
+    assert.deepEqual(readCredentialFile(file('A')), loginA);
+  }
 });

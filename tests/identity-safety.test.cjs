@@ -34,7 +34,10 @@ test('stable identity takes precedence over matching or changed email', () => {
 test('saving and switching same-email workspaces preserves both sessions and rejects a duplicate name', async () => {
   putLive('personal');
   await accounts.saveAccount(agent, 'personal');
+  const originalSavedAt = '2026-01-31T12:00:00.000Z';
+  store.writeProfileMeta('codex', 'personal', { ...store.readProfileMeta('codex', 'personal'), savedAt: originalSavedAt });
   await accounts.saveAccount(agent, 'personal');
+  assert.equal(store.readProfileMeta('codex', 'personal').savedAt, originalSavedAt);
   await assert.rejects(accounts.saveAccount(agent, 'personal-alias'), /已存在/);
   putLive('organization');
   assert.equal(accounts.activeProfile(agent), undefined);
@@ -115,6 +118,8 @@ test('staging, rejecting a candidate and completing official re-login keep the s
   await manager.useLink(() => {}, undefined, name);
   atomicWrite(path.join(login.directory, 'auth.json'), auth(workspace, 'new-official'));
   login.phase = 'complete';
+  await manager.cancelRemovedProfile(alias, before.identity.id, false);
+  assert.equal(manager.hasLogin(), true, 'Removing an alias preserves the named card’s ongoing re-login');
   await manager.update(name, 1);
   assert.equal((await accounts.refreshAccount(agent, name, true)).state, 'ok');
   assert.equal((await accounts.refreshAccount(agent, alias, true)).refreshConsumed, true);

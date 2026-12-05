@@ -14,9 +14,8 @@ import { execFileSync } from 'child_process';
 import { BaseAgent, Identity, AuxiliaryCredential, StatusResult, AccountManagement, type AntigravityCliStatus, CredentialQuery, QueryOptions, LiveMutationJournal, UseOptions, UseResult, type CredentialFiles, type SharedQuotaLogin } from './base';
 import { readJsonFile, jwtInfo, fingerprint } from '../utils';
 import { listProfiles, profileDir } from '../store';
-import { releaseTemporaryCredentials } from '../temporary-credentials';
 import {
-  readUnavailableDesktopQuotaFile, readActiveDesktopQuotaFile, retryNativeKeychainAccess, assertNativeSwitchReady, nativeLogoutSupport, ConflictingNativeFileLogins, readNativeToken, writeNativeToken, readAuxiliaryNativeTokens, parseNativeToken, findQuotaBearer, readSharedQuotaLogin, compareNativeSessionCopies,
+  readUnavailableDesktopQuotaFile, readActiveDesktopQuotaFile, retryNativeKeychainAccess, assertNativeSwitchReady, nativeLogoutSupport, ConflictingNativeFileLogins, readNativeToken, writeNativeToken, readAuxiliaryNativeLogins, parseNativeToken, findQuotaBearer, readSharedQuotaLogin, compareNativeSessionCopies,
   isRecoverableNativeError, hasPendingNativeCleanup, hasUnifiedFileLogin, nativeSwitchFingerprint, nativeTokenIdentity, tokenEmail,
   createNativeMutationJournal, recoverInterruptedNativeSwitch, needsNativeRenewalMigration, sharedAntigravitySessions, quotaFromUsage,
 } from '../antigravity-native';
@@ -100,9 +99,6 @@ export class AntigravityAgent extends BaseAgent {
   switchFingerprint(): string | undefined {
     return this.nativeEnabled ? nativeSwitchFingerprint() : undefined;
   }
-  canVerifyReplacement(targetBytes: Buffer | null): boolean {
-    return Boolean(this.nativeEnabled && targetBytes && this.identityFromBytes(targetBytes)?.email);
-  }
   createMutationJournal(): LiveMutationJournal {
     if (!this.nativeEnabled) return super.createMutationJournal();
     return createNativeMutationJournal() ?? super.createMutationJournal();
@@ -115,9 +111,9 @@ export class AntigravityAgent extends BaseAgent {
     let primaryBytes: Buffer | null = null;
     try { primaryBytes = this.readCredentials()[this.authFiles[0]]; }
     catch (error) { if (requireAllReadable || !isRecoverableNativeError(error)) throw error; }
-    return readAuxiliaryNativeTokens(primaryBytes, requireAllReadable).flatMap(bytes => {
+    return readAuxiliaryNativeLogins(primaryBytes, requireAllReadable).flatMap(({ bytes, source }) => {
       const identity = this.identityFromBytes(bytes);
-      return identity ? [{ identity, files: { [this.authFiles[0]]: bytes } }] : [];
+      return identity ? [{ source, identity, files: { [this.authFiles[0]]: bytes } }] : [];
     });
   }
   writeCredentials(dir: string, files: Record<string, Buffer | null>): void {
@@ -226,7 +222,7 @@ export class AntigravityAgent extends BaseAgent {
     });
   }
   normalizeQuotaHistory(snapshot: StatusResult): StatusResult {
-    if (snapshot?.state === 'unverified' && !snapshot.stagedReplacement && snapshot.extra) {
+    if (snapshot?.state === 'unverified' && snapshot.extra) {
       const extra = snapshot.extra;
       const oldHint = [
         '本次额度未更新。可以继续使用 Antigravity。客户端更新登录信息后，AGS 会在下次刷新时重新查询额度。',
@@ -253,7 +249,7 @@ export class AntigravityAgent extends BaseAgent {
     try { return super.readClientCopies(); }
     catch (error) {
       if (!(error instanceof ConflictingNativeFileLogins)) throw error;
-      return readAuxiliaryNativeTokens(null, true);
+      return readAuxiliaryNativeLogins(null, true).map(login => login.bytes);
     }
   }
   switchSupport(): string | undefined {
@@ -307,7 +303,6 @@ export class AntigravityAgent extends BaseAgent {
         if (!current.expiry) stepDiagnostic('access-valid');
         return { status: { ...quotaFromUsage(data, identity.email), credentialRevision } };
       };
-      if (options.verifyTarget !== undefined) return status();
       let rejected: AntigravityAccessRejected | undefined;
       if (bearer) {
         try { return await queryBearer(bearer); }
@@ -335,43 +330,6 @@ export class AntigravityAgent extends BaseAgent {
       }
       try { return { status: { ...quotaFromUsage(data ?? {}, identity.email), credentialRevision } }; }
       catch (error) { return status(error as Error); }
-    }
-    if (options.verifyTarget !== undefined) {
-      const expected = options.verifyTarget ? this.identityFromBytes(options.verifyTarget) : undefined;
-      if (!expected) {
-        return {
-          status: { available: true, account: identity.email, state: 'error', extra: '原账号缺少可验证身份，已保留原凭据；请使用「重新登录」完成官方授权' },
-          verifiedReplacement: false,
-        };
-      }
-      const stripped = Buffer.from(JSON.stringify({ auth_method: 'consumer', token: { refresh_token: parsedOriginal.token.refresh_token } }));
-      const result = await queryIsolatedUsage(stripped, expected.id, parsedOriginal.token.refresh_token);
-      const didRotate = !stripped.equals(result.rotated);
-      let verifiedIdentity: Identity | undefined;
-      try { verifiedIdentity = this.identityFromAuth(parseNativeToken(result.rotated)); } catch {}
-      let quotaStatus: StatusResult | undefined;
-      let usageError = result.error;
-      if (!usageError && verifiedIdentity?.email && verifiedIdentity.id === expected.id) {
-        try { quotaStatus = { ...quotaFromUsage(result.data || {}, verifiedIdentity.email), plan: result.plan }; }
-        catch (error) { usageError = error as Error; }
-      }
-      if (!verifiedIdentity || verifiedIdentity.id !== expected.id || usageError || !quotaStatus) {
-        if (!didRotate && result.temporaryDirectory) releaseTemporaryCredentials(result.temporaryDirectory);
-        const expired = usageError instanceof AntigravityLoginRequired;
-        const baseExtra = !verifiedIdentity ? '未能通过官方刷新核实凭据归属，已保留原凭据；请使用「重新登录」更新'
-          : verifiedIdentity.id !== expected.id ? '新凭据经官方验证不属于此账号，已保留原凭据；请使用「重新登录」更新'
-          : `${usageError!.message}（已保留原凭据；可使用「重新登录」更新）`;
-        const extra = didRotate && result.temporaryDirectory
-          ? `${baseExtra}；未写回的凭据已保留在 ${result.temporaryDirectory}，恢复前请勿清理该目录`
-          : baseExtra;
-        return {
-          status: { available: true, account: expected.email, state: expired ? 'expired' : 'error', authExpired: expired, extra },
-          rotated: didRotate ? result.rotated : undefined,
-          temporaryDirectory: didRotate ? result.temporaryDirectory : undefined,
-          verifiedReplacement: false,
-        };
-      }
-      return { status: quotaStatus, rotated: result.rotated, temporaryDirectory: result.temporaryDirectory, verifiedReplacement: true };
     }
     const result = await queryIsolatedUsage(original, identity.id, parsedOriginal.token.refresh_token);
     let email: string | undefined;

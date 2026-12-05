@@ -23,7 +23,7 @@ beforeEach(t => {
   agent.queryLiveRpc = async () => success();
 });
 
-test('an unreadable native login source prevents spare and staged renewal even with the official clients closed', { skip: process.platform !== 'darwin' }, async t => {
+test('an unreadable native login source prevents spare renewal even with the official clients closed', { skip: process.platform !== 'darwin' }, async t => {
   const native = require('../dist/antigravity-native');
   const { AntigravityAgent } = require('../dist/agents/antigravity');
   const agy = new AntigravityAgent(() => 'unified', true, () => ({ state: 'ready' })), file = agy.authFiles[0];
@@ -36,7 +36,7 @@ test('an unreadable native login source prevents spare and staged renewal even w
   t.mock.method(native, 'sharedAntigravitySessions', async () => []);
   const requests = [];
   t.mock.method(agy, 'queryCredential', async (_original, options) => {
-    requests.push({ rotates: options.allowRefresh, staged: !!options.verifyTarget });
+    requests.push({ rotates: options.allowRefresh });
     return { status: { available: true, state: 'unverified' } };
   });
   const cliFile = path.join(agy.homeDir, 'antigravity-cli', 'antigravity-oauth-token');
@@ -45,18 +45,9 @@ test('an unreadable native login source prevents spare and staged renewal even w
     const dir = store.profileDir('agy', scenario);
     atomicWrite(path.join(dir, file), spare);
     await accounts.refreshAccount(agy, scenario, true);
-    const staged = path.join(dir, file + '.pending');
-    atomicWrite(staged, spare);
-    const callsBeforeOpen = requests.length;
-    assert.equal((await accounts.refreshAccount(agy, scenario, true, 'on-open')).stagedReplacement, true);
-    assert.equal(requests.length, callsBeforeOpen);
-    const status = await accounts.refreshAccount(agy, scenario, true);
-    assert.equal(status.stagedReplacement, true);
-    assert.match(status.extra, /读取|确认.*登录来源/);
     assert.deepEqual(agy.readCredentials(dir)[file], spare);
-    assert.equal(fs.existsSync(staged), true);
   }
-  assert.deepEqual(requests, [{ rotates: false, staged: false }, { rotates: false, staged: false }]);
+  assert.deepEqual(requests, [{ rotates: false }, { rotates: false }]);
   fs.rmSync(cliFile);
 });
 
@@ -244,7 +235,7 @@ test('a switch backup and a newer same-email login refresh their own credentials
   t.mock.method(require('../dist/clients'), 'runningClients', async () => busy ? ['Antigravity'] : []);
   await accounts.saveAccount(agy, 'Other');
   live = previous;
-  assert.equal(accounts.needsUnmanagedChoice(agy, 'Other'), true);
+  assert.equal(!!accounts.switchBackupNotice(agy, 'Other'), true);
   await accounts.useAccount(agy, 'Other', { saveUnmanaged: true });
   const backup = store.listProfiles('agy').find(name => /^backup-\d+$/.test(name));
   assert.ok(backup);

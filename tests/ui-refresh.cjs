@@ -193,33 +193,9 @@ module.exports = suite(
 
     const activeCalls={method:'refresh',id:'codex',name:'个人主力',force:false};
     const beforeCandidate=(await calls()).length;
-    await run(`window.refreshTestApi.stageCurrent(0,600000);loadStatus()`);
-    await run(`refreshAll(false)`);
-    assert.equal((await calls()).length,beforeCandidate,'An overdue live login must not requery a recently checked candidate');
     await run(`window.refreshTestApi.unreadableCurrent();loadStatus()`);
     await run(`refreshAll(false)`);
     assert.equal((await calls()).length,beforeCandidate,'An unreadable saved credential must not inherit a due live deadline');
-    await run(`window.refreshTestApi.stageCurrent(600000,0);loadStatus()`);
-    await run(`selectTab('codex')`);await context('.active-session-card');
-    const liveRows=await quotaRows(),liveUpdated=await updatedLabel();
-    assert.ok(liveRows.length);
-    const candidateNote=()=>run(`document.querySelector('dialog .detail-quota-list').textContent`);
-    assert.match(await candidateNote(),/等待验证新凭据/);
-    await run(`window.refreshTestApi.deferNext();window.refreshTestApi.failStatusReads(true);refreshAll(false)`);
-    assert.deepEqual((await calls()).slice(beforeCandidate),[activeCalls],'A fresh live login must not delay a due candidate');
-    assert.match(await candidateNote(),/暂不验证新凭据/,'The batch presents the updated verification reason');
-    assert.deepEqual(await quotaRows(),liveRows,'A pending candidate result cannot replace live quota in a batch');
-    assert.equal(await updatedLabel(),liveUpdated);
-    await run(`window.refreshTestApi.failStatusReads(false);loadStatus()`);
-    assert.match(await candidateNote(),/暂不验证新凭据/,'Candidate feedback must survive the next successful dashboard read');
-    assert.deepEqual(await quotaRows(),liveRows);
-    assert.equal(await updatedLabel(),liveUpdated);
-    await close();
-    assert.ok(await run(`!!document.querySelector('.active-session-card [data-action="openCredentialUpdate"]')`),
-      'A saved candidate can be replaced through official login while the live quota is healthy');
-    await run(`document.querySelector('.active-session-card [data-action="openCredentialUpdate"]').click()`);
-    assert.equal(await run(`$('saveModalOverlay').open && activeDialog.updateTarget?.profile`),'个人主力');
-    await run(`closeSaveModal()`);
 
     for(const manual of [false,true]){
       await run(`window.refreshTestApi.stageCurrent(600000,600000);loadStatus()`);
@@ -234,11 +210,11 @@ module.exports = suite(
       await run(`refreshSelected('codex','个人主力',true)`);
       assert.deepEqual((await calls()).slice(beforeOutage+1),[{...activeCalls,force:true}],
         'A manual request remains available while local status is unavailable');
-      await run(`window.refreshTestApi.stageCurrent(600000,0);window.refreshTestApi.failStatusReads(false);resumeQuotaRefresh()`);
+      await run(`window.refreshTestApi.stageCurrent(600000,600000);window.refreshTestApi.failStatusReads(false);resumeQuotaRefresh()`);
       for(let i=0;i<100&&(await calls()).length===beforeOutage+2;i++)await pause(20);
       await idle();
       assert.deepEqual((await calls()).slice(beforeOutage+2),[activeCalls],
-        'A fresh dashboard after recovery must immediately schedule a newly due candidate');
+        'A fresh dashboard after recovery must immediately schedule a newly due account');
     }
     await setIntervals('manual','30m');
     await run(`for(const name of ['候选甲','候选乙','凭据失效']) window.accountTestApi.alias('工作账号',name);

@@ -27,6 +27,10 @@ header { height:36px; padding:0 10px; display:flex; align-items:center; gap:3px;
 .nickname, .plan, .alt-name, .unusual, .period-label, .period-reset { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .nickname { font-size:12px; font-weight:550; }
 .plan { flex:none; max-width:40%; padding:0 4px; border:1px solid var(--border); border-radius:4px; font-size:9px; color:var(--text-muted); }
+.expiry { flex:none; padding:0 4px; height:15px; line-height:15px; border-radius:3.5px; font-size:9.5px; font-weight:600; white-space:nowrap; }
+.expiry[data-expiry=soon] { color:var(--quota-low-text); background:var(--quota-low-bg); }
+.expiry[data-expiry=urgent] { color:#9a3412; background:#ffedd5; }
+.expiry[data-expiry=expired] { color:var(--quota-empty-text); background:var(--quota-empty-bg); }
 .note, .cached, .period-reset, .period-label { color:var(--text-muted); }
 .cached { margin-left:auto; flex:none; font-size:10px; }
 .quotas { display:grid; grid-auto-flow:column; grid-auto-columns:minmax(0,1fr); gap:8px; }

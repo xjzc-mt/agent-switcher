@@ -8,7 +8,7 @@
     放进同一个桌面窗口：谁还有余量一眼看清，点一下顺手切换，既不打断心流，也不误覆盖原有主号。
   </p>
   <p>
-    <a href="docs/release-0.1.2.md"><img src="https://img.shields.io/badge/release-0.1.2-4F46E5?style=flat-square" alt="0.1.2 release" /></a>
+    <a href="docs/release-0.1.3.md"><img src="https://img.shields.io/badge/release-0.1.3-4F46E5?style=flat-square" alt="0.1.3 release" /></a>
     <img src="https://img.shields.io/badge/desktop-macOS_%C2%B7_Windows_x64-172033?style=flat-square" alt="macOS Apple Silicon, macOS Intel, Windows x64" />
     <img src="https://img.shields.io/badge/agents-Codex_%C2%B7_Antigravity-6366F1?style=flat-square" alt="Codex and Antigravity" />
     <img src="https://img.shields.io/badge/privacy-%E9%9B%B6%E8%87%AA%E5%BB%BA%E5%90%8E%E7%AB%AF_%C2%B7_AES--256--GCM-0D9488?style=flat-square" alt="零自建后端 · AES-256-GCM" />
@@ -19,7 +19,7 @@
     <a href="#界面速览">界面速览</a> ·
     <a href="#安全与支持范围">安全与支持范围</a> ·
     <a href="#快速安装">快速安装</a> ·
-    <a href="docs/release-0.1.2.md">0.1.2 版本说明</a> ·
+    <a href="docs/release-0.1.3.md">0.1.3 版本说明</a> ·
     <a href="#门后的彩蛋">✦ 门后彩蛋</a>
   </p>
 </div>
@@ -44,7 +44,7 @@
 
 ### 2. 添账号，不掉线
 
-在浏览器中完成官方授权，可连续添加账号，**当前客户端保持登录**。在 Windows 选择无痕登录时，AGS 会复制链接，供你粘贴到无痕窗口。多账号 JSON 可先预览、改名、按身份去重再导入；过期账号可原位更新并保留昵称；从文件导入的替换凭据须先验证归属（详见 [导入格式](docs/session-import.md)）。
+在浏览器中完成官方授权，可连续添加账号，**当前客户端保持登录**。在 Windows 选择无痕登录时，AGS 会复制链接，供你粘贴到无痕窗口。多账号 JSON 或 `.ags` 备份可先预览、改名、按身份去重再导入；同一账号的较新或过期凭据经本地身份核对后可直接原位更新，保留本机昵称与订阅到期日（详见 [导入格式](docs/session-import.md)）。
 
 | 独立浏览器授权 · 支持无痕与连续添加 | 批量导入预览 · 改名、去重与过期替换 |
 | --- | --- |
@@ -72,13 +72,13 @@
 | **Codex** (`codex`) | ✅ 已支持 | 独立登录、`auth.json` 切换、`5h / 7d` 额度与 Credits（需桌面端内置或独立安装的 Codex CLI；Keychain-only 未适配，API Key 无订阅额度） |
 | **Antigravity** (`agy`) | ✅ 已支持 | 仅装 Antigravity 2.x 桌面即可保存、导入和手动切换个人 Google 账号；查看模型组额度与独立浏览器登录需安装官方 `agy` 1.5.9+ CLI（企业认证暂未验证） |
 
-**0.1.2 跨平台状态**：macOS（Apple Silicon / Intel）与 Windows x64 均已通过安装、启动与自动化回归验证，且已在 Windows 11 真机完成独立安装/商店版 Codex 与 Antigravity 2.x（含官方 `agy` 1.5.9+ CLI 续期查额及自动退出重开）全流程验收；Mac 独立干净用户下的双真号往返待后续补验。
+**0.1.3 跨平台状态**：macOS（Apple Silicon / Intel）与 Windows x64 均已通过安装、启动与自动化回归验证，且已在 Windows 11 真机完成独立安装/商店版 Codex 与 Antigravity 2.x（含官方 `agy` 1.5.9+ CLI 续期查额及自动退出重开）全流程验收；Mac 独立干净用户下的双真号往返待后续补验。
 
 ---
 
 ## 快速安装
 
-已安装 `0.1.0` / `0.1.1` 的用户可直接在应用内 **「设置 → 应用与更新 → 立即安装并重启」** 一键升级。首次安装（或从早期 `1.0.x` 测试包无损切换至 `0.1.2`）推荐使用一行命令自动识别架构、核对签名清单并完成安装：
+已安装 `0.1.0` / `0.1.1` / `0.1.2` 的用户可直接在应用内 **「设置 → 应用与更新 → 立即安装并重启」** 一键升级。首次安装（或从早期 `1.0.x` 测试包无损切换至 `0.1.3`）推荐使用一行命令自动识别架构、核对签名清单并完成安装：
 
 ```bash
 # macOS（需 macOS 13+，自动识别 Apple Silicon / Intel 并安装至 /Applications）
@@ -90,15 +90,15 @@ curl -fsSL https://xjzc-mt.github.io/agent-switcher/install.sh | bash
 irm https://xjzc-mt.github.io/agent-switcher/install.ps1 | iex
 ```
 
-也可直接下载 `0.1.2` 安装包：
-[macOS · Apple Silicon（DMG）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.2/AgentSwitcher-0.1.2-arm64.dmg) · [macOS · Intel（DMG）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.2/AgentSwitcher-0.1.2-x64.dmg) · [Windows · x64（EXE）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.2/AgentSwitcher-Setup-0.1.2-x64.exe)
+也可直接下载 `0.1.3` 安装包：
+[macOS · Apple Silicon（DMG）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.3/AgentSwitcher-0.1.3-arm64.dmg) · [macOS · Intel（DMG）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.3/AgentSwitcher-0.1.3-x64.dmg) · [Windows · x64（EXE）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.3/AgentSwitcher-Setup-0.1.3-x64.exe)
 
 - **macOS** 打开 DMG，将 AGS 拖入「应用程序」。切换前先结束官方客户端中的任务，确认后 AGS 会退出并重开原先运行的桌面客户端。使用 Antigravity 时，请先关闭共用登录的 `agy` 或 IDE 会话。
 - **Windows** 运行 EXE 安装。切换前请先结束共用登录的 CLI 或 IDE 会话；若 Codex 或 Antigravity 桌面正在运行，确认后 AGS 会关闭并在切换完成后按原方式重开。
 
 ```bash
 shasum -a 256 AgentSwitcher-*.dmg   # macOS。将结果与同版 SHA256SUMS 对照。
-# Windows PowerShell: Get-FileHash .\AgentSwitcher-Setup-0.1.2-x64.exe
+# Windows PowerShell: Get-FileHash .\AgentSwitcher-Setup-0.1.3-x64.exe
 ```
 
 > [!IMPORTANT]

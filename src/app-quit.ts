@@ -8,6 +8,7 @@ interface QuitOptions {
   quit(): void;
   onError(error: Error): void;
   onWaiting?(waiting: boolean): void;
+  quitResetMs?: number;
 }
 
 /** Drain existing account writes and active token-commit critical sections before quitting. */
@@ -16,9 +17,21 @@ export function createQuitGuard(options: QuitOptions) {
   let closing = false;
   let ready = false;
   let sealed = false;
+  let quitting = false;
+  let resetTimer: NodeJS.Timeout | undefined;
   let pending: Promise<void> | undefined;
   let preparingUpdate = false;
   let pendingUpdateHandoff: UpdateHandoff | undefined;
+  let updateHandedOff = false;
+
+  function clearResetTimer() {
+    if (resetTimer) { clearTimeout(resetTimer); resetTimer = undefined; }
+  }
+
+  function markWillQuit() {
+    quitting = true;
+    clearResetTimer();
+  }
 
   function track<T>(work: () => T | Promise<T>): Promise<T> {
     const operation = Promise.resolve().then(work);
@@ -58,6 +71,7 @@ export function createQuitGuard(options: QuitOptions) {
   function finishQuit(): Promise<void> {
     if (pending) return pending;
     if (ready) return Promise.resolve();
+    clearResetTimer();
     closing = true;
     pending = (async () => {
       if (!(await request()).ready) return;
@@ -67,11 +81,20 @@ export function createQuitGuard(options: QuitOptions) {
       sealed = true;
       if (pendingUpdateHandoff) {
         await pendingUpdateHandoff.launch();
+        updateHandedOff = true;
         pendingUpdateHandoff = undefined; // The helper now owns the stage.
       }
       ready = true;
+      if (!quitting && (options.quitResetMs ?? 0) > 0) {
+        resetTimer = setTimeout(() => {
+          resetTimer = undefined;
+          if (!quitting) { ready = false; sealed = false; closing = false; }
+        }, options.quitResetMs);
+        resetTimer.unref?.();
+      }
       options.quit();
     })().catch(error => {
+      clearResetTimer();
       ready = false;
       options.onError(error instanceof Error ? error : new Error(String(error)));
     }).finally(async () => {
@@ -79,7 +102,7 @@ export function createQuitGuard(options: QuitOptions) {
       catch (error) { options.onError(error instanceof Error ? error : new Error(String(error))); }
       finally {
         pendingUpdateHandoff = undefined;
-        if (!ready) { sealed = false; closing = false; }
+        if (!ready) { clearResetTimer(); sealed = false; closing = false; }
         pending = undefined;
       }
     });
@@ -91,11 +114,12 @@ export function createQuitGuard(options: QuitOptions) {
     preparingUpdate = true;
     try {
       // An ordinary Cmd+Q during staging must wait for ownership of the stage.
-      await run(async () => { pendingUpdateHandoff = await prepare(); });
+      // After a canceled OS exit the original helper still waits for this PID.
+      if (!updateHandedOff) await run(async () => { pendingUpdateHandoff = await prepare(); });
       if (!closing) options.quit(); // Enters before-quit just like a menu or keyboard quit.
       await pending;
     } finally { preparingUpdate = false; }
   }
 
-  return { run, trackCritical, finishQuit, installUpdate, isClosing: () => closing, canQuit: () => ready };
+  return { run, trackCritical, finishQuit, installUpdate, markWillQuit, isClosing: () => closing, canQuit: () => ready };
 }

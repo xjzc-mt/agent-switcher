@@ -80,7 +80,6 @@ export function codexQuotaRecovery(agent: BaseAgent, dir: string, profile: strin
         agent.writeCredentials(dir, { [file]: selected });
       }
       if (!agent.readCredentials(dir)[file]?.equals(selected)) throw new Error('未能确认账号凭据已写回，已保留恢复记录');
-      agent.adoptRecoveredQuota?.(selected);
     }
     if (!retain) {
       for (const entry of pending) entry.finish();

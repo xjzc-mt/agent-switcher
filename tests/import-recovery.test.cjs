@@ -11,11 +11,11 @@ const {credentialState}=require('../dist/credential-state');
 const {atomicWrite}=require('../dist/utils');
 const vault = require('../dist/credential-vault');
 Object.defineProperty(agent,'homeDir',{value:path.join(root,'live')});
-const auth=(id,token='new',member='person')=>Buffer.from(JSON.stringify({tokens:{account_id:id,access_token:accessToken(id,member,'same@example.test',token),refresh_token:token,id_token:jwt({sub:member,email:'same@example.test','https://api.openai.com/auth':{chatgpt_account_id:id,user_id:member}})}}));
+const auth=(id,token='new',member='person',lastRefresh)=>Buffer.from(JSON.stringify({...(lastRefresh?{last_refresh:lastRefresh}:{}),tokens:{account_id:id,access_token:accessToken(id,member,'same@example.test',token),refresh_token:token,id_token:jwt({sub:member,email:'same@example.test','https://api.openai.com/auth':{chatgpt_account_id:id,user_id:member}})}}));
 const file=name=>path.join(store.profileDir('codex',name),'auth.json');
 const staged=name=>path.join(store.profileDir('codex',name),'auth.json.pending');
-function put(name,id,state='expired',token='old') {
-  atomicWrite(file(name),auth(id,token));
+function put(name,id,state='expired',token='old',lastRefresh) {
+  atomicWrite(file(name),auth(id,token,'person',lastRefresh));
   store.writeProfileMeta('codex',name,{label:'原昵称',quotaNote:'保留备注',savedAt:'2026-01-01',snapshot:{
     state,available:true,authExpired:state==='expired',credentialRevision:credentialState(agent,store.profileDir('codex',name)).revision,
     checkedAt:'2026-11-01',fetchedAt:'2026-10-31',quota:{primaryWindow:{usedPercent:90}},
@@ -55,10 +55,11 @@ test('a mixed 64-account import reads the vault key only at batch boundaries', a
     assert.equal(reads, 3);
     assert.equal(result.imported.length, 32);
     assert.equal(result.updated.length, 32);
-    for (const [index, [id, bytes]] of entries.entries()) {
-      const installed = index % 2 ? staged(id) : file(id);
+    for (const [id, bytes] of entries) {
+      const installed = file(id);
       assert.ok(fs.readFileSync(installed).toString('ascii', 0, 17).startsWith('AGS-CREDENTIALS-1'));
       assert.deepEqual(JSON.parse(readCredentialFile(installed)), JSON.parse(bytes));
+      assert.equal(fs.existsSync(staged(id)), false);
     }
   } finally { restore(); }
 });
@@ -75,7 +76,7 @@ test('losing or replacing the batch key before or during installation restores a
     let reads = 0;
     const restore = vault.setCredentialKeyProvider({ read: () => {
       if (++reads !== failAt) return Buffer.alloc(32, 7);
-      assert.equal(fs.existsSync(staged('existing')), failAt === 3);
+      assert.equal(!fs.readFileSync(file('existing')).equals(original), failAt === 3);
       assert.equal(fs.existsSync(file('added')), failAt === 3);
       return replacement;
     } });
@@ -102,7 +103,7 @@ test('an open import cannot authorize unrelated writes and its writer expires af
     assert.throws(() => atomicWrite(file('other'), auth('other')), /密钥/);
     assert.throws(() => atomicWrite(file('other'), auth('other'), writer), /范围/);
     const scoped = writer.forReplacement(store.profileDir('codex', 'selected'));
-    assert.throws(() => atomicWrite(staged('other'), auth('other'), scoped), /范围/);
+    assert.throws(() => atomicWrite(file('other'), auth('other'), scoped), /范围/);
     await assert.rejects(writer.verifySystemKey(), /密钥/);
     writer.close();
     assert.throws(() => atomicWrite(candidate, auth('candidate', 'again'), writer), /范围/);
@@ -128,23 +129,23 @@ test('a corrupted encrypted staging file prevents the batch from publishing any 
   assert.ok(!fs.readdirSync(store.STORE_DIR).some(name => name.startsWith('.import-')));
 });
 
-test('mixed Session import updates expired identity in place, skips healthy and batch duplicates, and adds new identities',async()=>{
-  put('失效账号','expired');put('正常账号','healthy','ok');
+test('mixed Session import updates expired identity in place, skips identical/older healthy and batch duplicates, and adds new identities',async()=>{
+  put('失效账号','expired');put('正常账号','healthy','ok','old','2026-11-02T00:00:00Z');
   const live=readCredentialFile(path.join(agent.homeDir,'auth.json'));
   const healthy=readCredentialFile(file('正常账号'));
-  const batch=await parse([auth('expired'),auth('healthy'),auth('expired','second-copy'),auth('new')]);
+  const batch=await parse([auth('expired'),auth('healthy','older-copy','person','2026-11-01T00:00:00Z'),auth('expired','second-copy'),auth('new')]);
   assert.deepEqual(batch.items.map(x=>x.state),['update','duplicate','duplicate','ready']);
   assert.equal(batch.items[0].profile,'失效账号');
   assert.equal(batch.items[1].duplicate.source,'pool');
+  assert.equal(batch.items[1].duplicate.reason,'older');
   assert.equal(batch.items[2].duplicate.source,'batch');
   assert.equal(batch.items[2].duplicate.key,batch.items[0].key);
   assert.doesNotMatch(JSON.stringify(batch.items),/access-new|refresh_token|credentialRevision/);
   await assert.rejects(batchImport.installCredentialBatch(batch,[batch.items[0].key],{[batch.items[0].key]:'改名'}),/保留原账号名称/);
   const result=await commit(batch);
   assert.deepEqual(result.updated,['codex/失效账号']);assert.equal(result.imported.length,1);assert.equal(result.skipped.length,2);
-  // External import stages into .pending while preserving original auth.json until verified!
-  assert.deepEqual(JSON.parse(readCredentialFile(file('失效账号'))),JSON.parse(auth('expired','old')));
-  assert.deepEqual(JSON.parse(readCredentialFile(staged('失效账号'))),JSON.parse(auth('expired')));
+  assert.deepEqual(JSON.parse(readCredentialFile(file('失效账号'))),JSON.parse(auth('expired')));
+  assert.equal(fs.existsSync(staged('失效账号')),false);
   assert.deepEqual(readCredentialFile(file('正常账号')),healthy);
   const meta=store.readProfileMeta('codex','失效账号');
   assert.equal(meta.label,'原昵称');assert.equal(meta.quotaNote,'保留备注');assert.equal(meta.savedAt,'2026-01-01');
@@ -157,25 +158,70 @@ test('mixed Session import updates expired identity in place, skips healthy and 
   assert.equal(repeated.updated,undefined);assert.equal(repeated.skipped.length,1);
 });
 
-test('backup import also stages expired identities, without importing source metadata or overwriting twice',async()=>{
+test('backup import updates expired identities directly, without importing source metadata or overwriting twice',async()=>{
   put('原账号','backup');
   const parsed=await combine([['来自别人的名称',auth('backup')],['另一份',auth('backup','later-copy')]]);
   parsed.groups.get(parsed.items[0].key).set('_meta.json',Buffer.from(JSON.stringify({label:'不应该覆盖',snapshot:{state:'ok'}})));
   const result=await backup.installBackup(parsed,parsed.items.map(x=>x.key));
   assert.deepEqual(result.updated,['codex/原账号']);assert.equal(result.imported.length,0);assert.equal(result.skipped.length,1);
-  assert.deepEqual(readCredentialFile(file('原账号')),auth('backup','old'));
-  assert.deepEqual(readCredentialFile(staged('原账号')),auth('backup'));
+  assert.deepEqual(readCredentialFile(file('原账号')),auth('backup'));
+  assert.equal(fs.existsSync(staged('原账号')),false);
   assert.equal(store.readProfileMeta('codex','原账号').label,'原昵称');
   assert.equal(store.readProfileMeta('codex','原账号').snapshot.state,'unverified');
 });
 
-test('only authentication failures qualify; low quota, transient errors and stale failure snapshots stay untouched',async()=>{
-  put('普通错误','network','error');put('额度耗尽','empty','ok');put('历史失效','changed');
-  atomicWrite(file('历史失效'),auth('changed','already-new'));
-  const batch=await parse([auth('network'),auth('empty'),auth('changed')]);
-  assert.deepEqual(batch.items.map(x=>x.state),['duplicate','duplicate','duplicate']);
-  assert.equal((await commit(batch)).skipped.length,3);
-  assert.deepEqual(readCredentialFile(file('历史失效')),auth('changed','already-new'));
+test('healthy and unverified cards accept newer or unknown-order imports in preview, skip older or identical copies, and update directly',async()=>{
+  put('普通错误','network','error','old','2026-11-02T00:00:00Z');
+  put('额度耗尽','empty','ok','old','2026-11-02T00:00:00Z');
+  put('未验证卡','unverified','unverified','old','2026-11-02T00:00:00Z');
+  const skipBatch=await parse([
+    auth('network','older-rt','person','2026-11-01T00:00:00Z'),
+    auth('empty','old','person','2026-11-02T00:00:00Z'),
+    auth('unverified','older-rt','person','2026-11-01T00:00:00Z'),
+  ]);
+  assert.deepEqual(skipBatch.items.map(x=>x.state),['duplicate','duplicate','duplicate']);
+  assert.equal(skipBatch.items[0].duplicate.reason,'older');
+  assert.equal(skipBatch.items[1].duplicate.reason,undefined);
+  assert.equal((await commit(skipBatch)).skipped.length,3);
+
+  const upgradeBatch=await parse([
+    auth('empty','newer-rt','person','2026-11-03T00:00:00Z'),
+    auth('unverified','no-ts-rt'),
+  ]);
+  assert.deepEqual(upgradeBatch.items.map(x=>[x.profile,x.state]),[['额度耗尽','update'],['未验证卡','update']]);
+  assert.deepEqual((await commit(upgradeBatch)).updated,['codex/额度耗尽','codex/未验证卡']);
+  assert.equal(JSON.parse(readCredentialFile(file('额度耗尽'))).tokens.refresh_token,'newer-rt');
+  assert.equal(fs.existsSync(staged('额度耗尽')),false);
+
+  // Re-importing skips older copies and overwrites with a newer copy.
+  const olderAgain=await parse([auth('empty','mid-rt','person','2026-11-02T12:00:00Z')]);
+  assert.equal(olderAgain.items[0].state,'duplicate');
+  assert.equal(olderAgain.items[0].duplicate.reason,'older');
+  const newerAgain=await parse([auth('empty','newest-rt','person','2026-11-04T00:00:00Z')]);
+  assert.equal(newerAgain.items[0].state,'update');
+  assert.deepEqual((await commit(newerAgain)).updated,['codex/额度耗尽']);
+  assert.equal(JSON.parse(readCredentialFile(file('额度耗尽'))).tokens.refresh_token,'newest-rt');
+
+  // Antigravity email-less CLI JSON proving the same grant updates a registered-email card while keeping its email.
+  const agy = require('../dist/agents/antigravity').antigravityAgent;
+  const agyFile = name => path.join(store.profileDir('agy', name), agy.authFiles[0]);
+  const agyCard = (email, access, expiry) => Buffer.from(JSON.stringify({
+    auth_method: 'consumer', ...(email ? { id_token_email: email } : {}),
+    token: { access_token: access, refresh_token: 'agy-same-rt', expiry },
+  }));
+  atomicWrite(agyFile('AGY主力'), agyCard('agy@example.test', 'old-access', '2026-11-01T00:00:00Z'));
+  const agyOlder = await batchImport.parseCredentialBatch(agyCard(undefined, 'stale-access', '2026-10-01T00:00:00Z'), 'agy', 'cli.json');
+  assert.equal(agyOlder.items[0].state, 'duplicate');
+  assert.equal(agyOlder.items[0].duplicate.reason, 'older');
+  const agyNewer = await batchImport.parseCredentialBatch(agyCard(undefined, 'fresh-access', '2026-11-02T00:00:00Z'), 'agy', 'cli.json');
+  assert.equal(agyNewer.items[0].state, 'update');
+  assert.equal(agyNewer.items[0].profile, 'AGY主力');
+  const agyRes = await commit(agyNewer);
+  assert.deepEqual(agyRes.updated, ['agy/AGY主力']);
+  const agySaved = JSON.parse(readCredentialFile(agyFile('AGY主力')));
+  assert.equal(agySaved.id_token_email, 'agy@example.test');
+  assert.equal(agySaved.token.access_token, 'fresh-access');
+  assert.equal(fs.existsSync(agyFile('AGY主力') + '.pending'), false);
 });
 
 test('matching email alone never updates a different workspace or member',async()=>{
@@ -242,12 +288,108 @@ test('healthy live cache for another credential version does not block recovery 
     const batch=await parse([auth('cache-version','incoming')]);
     assert.equal(batch.items[0].state,'update');
     assert.deepEqual((await commit(batch)).updated,['codex/过期副本']);
-    assert.deepEqual(readCredentialFile(file('过期副本')),auth('cache-version','old'));
-    assert.equal(JSON.parse(readCredentialFile(staged('过期副本'))).tokens.refresh_token,'incoming');
+    assert.equal(JSON.parse(readCredentialFile(file('过期副本'))).tokens.refresh_token,'incoming');
+    assert.equal(fs.existsSync(staged('过期副本')),false);
     assert.deepEqual(readCredentialFile(path.join(agent.homeDir,'auth.json')),auth('cache-version','already-live'));
     agent.queryLiveRpc=async dir=>{atomicWrite(path.join(dir,'auth.json'),auth('cache-version','incoming-verified'));return {account:{planType:'plus'},rates:{rateLimits:{primary:{usedPercent:12}}}};};
     assert.equal((await accounts.refreshAccount(agent,'过期副本',true)).state,'ok');
-    assert.equal(JSON.parse(readCredentialFile(file('过期副本'))).tokens.refresh_token,'incoming-verified');
+    assert.equal(JSON.parse(readCredentialFile(file('过期副本'))).tokens.refresh_token,'incoming');
     assert.deepEqual(readCredentialFile(path.join(agent.homeDir,'auth.json')),auth('cache-version','already-live'));
   } finally {agent.queryLiveRpc=query;}
+});
+
+test('AGS-0027: batch rollback preserves legacy .pending before commit, and post-commit cleanup or meta failures never tear pool vs live client', async t => {
+  const { fingerprint } = require('../dist/utils');
+  const live = path.join(agent.homeDir, 'auth.json');
+
+  // 1. Validation rejection on B rolls back A and preserves A's legacy .pending untouched.
+  put('A', 'ws-a', 'expired', 'old-a', '2026-11-01T00:00:00Z');
+  put('B', 'ws-b', 'expired', 'spent-b', '2026-11-01T00:00:00Z');
+  const metaB = store.readProfileMeta('codex', 'B');
+  metaB.snapshot.refreshConsumed = true;
+  metaB.snapshot.consumedRefreshFingerprint = fingerprint('spent-b');
+  store.writeProfileMeta('codex', 'B', metaB);
+  const legacyA = auth('ws-a', 'legacy-cand-a', 'person', '2026-11-02T00:00:00Z');
+  atomicWrite(staged('A'), legacyA);
+  const origA = fs.readFileSync(file('A')), origMetaA = fs.readFileSync(path.join(store.profileDir('codex', 'A'), '_meta.json'));
+  const origPendingA = fs.readFileSync(staged('A'));
+  const spentIncoming = JSON.parse(auth('ws-b', 'spent-b', 'person', '2026-11-05T00:00:00Z').toString());
+  spentIncoming.tokens.access_token = accessToken('ws-b', 'person', 'same@example.test', 'spent-b-copy');
+  const batchReject = await combine([
+    ['A', auth('ws-a', 'new-a', 'person', '2026-11-05T00:00:00Z')],
+    ['B', Buffer.from(JSON.stringify(spentIncoming))],
+  ]);
+  await assert.rejects(backup.installBackup(batchReject, batchReject.items.map(i => i.key)), /已被消耗/);
+  assert.deepEqual(fs.readFileSync(file('A')), origA);
+  assert.deepEqual(fs.readFileSync(path.join(store.profileDir('codex', 'A'), '_meta.json')), origMetaA);
+  assert.deepEqual(fs.readFileSync(staged('A')), origPendingA);
+
+  // 2. Final verifySystemKey() failure rolls back both cards and preserves legacy .pending and live client.
+  put('B', 'ws-b', 'expired', 'old-b', '2026-11-01T00:00:00Z');
+  const origB = fs.readFileSync(file('B'));
+  const batchKey = await combine([
+    ['A', auth('ws-a', 'new-a2', 'person', '2026-11-06T00:00:00Z')],
+    ['B', auth('ws-b', 'new-b2', 'person', '2026-11-06T00:00:00Z')],
+  ]);
+  let reads = 0;
+  const restoreKey = vault.setCredentialKeyProvider({ read: () => (++reads === 3 ? Buffer.alloc(32, 9) : Buffer.alloc(32, 7)) });
+  try {
+    await assert.rejects(backup.installBackup(batchKey, batchKey.items.map(i => i.key)), /密钥/);
+    assert.deepEqual(fs.readFileSync(file('A')), origA);
+    assert.deepEqual(fs.readFileSync(file('B')), origB);
+    assert.deepEqual(fs.readFileSync(staged('A')), origPendingA);
+  } finally { restoreKey(); }
+
+  // 3. Permission error removing B's obsolete .pending post-commit does not fail commit or half-rollback B.
+  const legacyB = auth('ws-b', 'legacy-cand-b', 'person', '2026-11-02T00:00:00Z');
+  atomicWrite(staged('B'), legacyB);
+  const origRmSync = fs.rmSync;
+  const rmMock = t.mock.method(fs, 'rmSync', (target, opts) => {
+    if (target === staged('B')) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+    return origRmSync(target, opts);
+  });
+  const okWithPermErr = await backup.installBackup(batchKey, batchKey.items.map(i => i.key));
+  rmMock.mock.restore();
+  assert.deepEqual(okWithPermErr.updated.sort(), ['codex/A', 'codex/B']);
+  assert.equal(JSON.parse(readCredentialFile(file('A'))).tokens.refresh_token, 'new-a2');
+  assert.equal(JSON.parse(readCredentialFile(file('B'))).tokens.refresh_token, 'new-b2');
+  assert.equal(fs.existsSync(staged('A')), false);
+
+  // 4. After idle live client sync succeeds, a failure clearing pendingLiveRevision in _meta.json warns without rolling back the pool!
+  for (const mode of ['batch', 'single']) {
+    fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+    fs.rmSync(agent.homeDir, { recursive: true, force: true });
+    const v1 = auth('ws-sync-meta', 'rt-v1', 'person', '2026-11-01T00:00:00Z');
+    const v2 = auth('ws-sync-meta', 'rt-v2', 'person', '2026-11-05T00:00:00Z');
+    atomicWrite(file('LiveA'), v1);
+    atomicWrite(live, v1);
+    store.setActiveProfile('codex', 'LiveA');
+    store.writeProfileMeta('codex', 'LiveA', { email: 'same@example.test', snapshot: { state: 'expired', authExpired: true, available: true } });
+
+    const origWrite = fs.writeFileSync;
+    let liveUpdated = false;
+    const writeMock = t.mock.method(fs, 'writeFileSync', (dest, data, ...rest) => {
+      if (typeof dest === 'string' && dest.startsWith(live + '.')) liveUpdated = true;
+      if (liveUpdated && typeof dest === 'string' && dest.includes(path.join('LiveA', '_meta.json.'))) {
+        throw new Error('simulated ENOSPC clearing pendingLiveRevision');
+      }
+      return origWrite(dest, data, ...rest);
+    });
+    try {
+      if (mode === 'batch') {
+        const parsed = await combine([['LiveA', v2]]);
+        const res = await backup.installBackup(parsed, parsed.items.map(i => i.key));
+        assert.deepEqual(res.updated, ['codex/LiveA']);
+        assert.match(res.warnings?.[0] || '', /待应用标记/);
+      } else {
+        const p = await backup.previewCredentialUpdate(v2, 'codex', 'LiveA');
+        const res = await backup.installCredentialUpdate(p.parsed, p.target);
+        assert.equal(res.ok, true);
+        assert.match(res.warning || '', /待应用标记/);
+      }
+      assert.equal(JSON.parse(readCredentialFile(file('LiveA'))).tokens.refresh_token, 'rt-v2');
+      assert.equal(JSON.parse(readCredentialFile(live)).tokens.refresh_token, 'rt-v2');
+      assert.equal(accounts.dashboard().find(a => a.id === 'codex').active, 'LiveA');
+    } finally { writeMock.mock.restore(); }
+  }
 });

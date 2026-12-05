@@ -15,7 +15,7 @@ let failNextSettings = false;
 contextBridge.exposeInMainWorld('settingsTestApi', { failNext: () => { failNextSettings = true; } });
 const calls = [];
 let trayConfirmation;
-let appUpdateState = { currentVersion: '1.0.0', status: 'idle', autoCheck: true };
+let appUpdateState = (() => { try { return JSON.parse(sessionStorage.getItem('fixtureAppUpdateState')); } catch { return null; } })() || { currentVersion: '1.0.0', status: 'idle', autoCheck: true };
 let appUpdateFailure;
 const appUpdateListeners = new Set();
 function setAppUpdateState(value) {
@@ -82,6 +82,7 @@ contextBridge.exposeInMainWorld('providerTestApi', {
 contextBridge.exposeInMainWorld('accountTestApi',{
   trayConfirmation: value => { trayConfirmation=value; },
   proTiers:()=>{['promax','prolite','pro','promax'].forEach((plan,i)=>profiles[i].meta.snapshot.plan=plan);},
+  officialExpiry:(name,date,monthly,anchorDay)=>{const t=name?profiles.find(p=>p.name===name):data[0];t.officialExpiresAt=date;if(monthly===undefined)delete t.officialMonthly;else t.officialMonthly=monthly;if(anchorDay===undefined)delete t.officialAnchorDay;else t.officialAnchorDay=anchorDay;},
   failDelete:()=>{failNextDelete=true;},
   blockDelete:()=>{blockNextDelete=true;},
   releaseDelete:()=>releaseDelete?.(),
@@ -106,7 +107,7 @@ contextBridge.exposeInMainWorld('refreshTestApi', {
   stageCurrent:(candidateAge,liveAge)=>{
     const agent=data[0], profile=agent.profiles.find(p=>p.isActive);
     agent.status={...agent.status,checkedAt:new Date(Date.now()-liveAge).toISOString()};
-    profile.meta.snapshot={available:true,state:'unverified',stagedReplacement:true,extra:'等待验证新凭据',
+    profile.meta.snapshot={...profile.meta.snapshot,available:true,state:'unverified',
       checkedAt:new Date(Date.now()-candidateAge).toISOString()};
   },
   unreadableCurrent:()=>{
@@ -133,6 +134,7 @@ async function fixtureDashboard() {
 contextBridge.exposeInMainWorld('api', {
  getQuotaPaused: async () => false,
  onQuotaPower: cb => { ipcRenderer.on('quota-power', (_event, paused) => cb(paused)); },
+ onAppQuitState: cb => { ipcRenderer.on('app-quit-state', (_event, state) => cb(state)); },
  onQuotaOpen: cb => { ipcRenderer.on('quota-open', (_event, platform) => cb(platform)); },
  ...(process.argv.includes('--test-tray-menu') && {
    updateTray: state => ipcRenderer.send('fixture-tray-state', state),
@@ -163,8 +165,8 @@ contextBridge.exposeInMainWorld('api', {
    if(importMode==='canceled')return {canceled:true};
    if(kind==='credentials'){
      const initial=importItems.map((item,i)=>({...item,profile:['个人备用','工作备用'][i],state:'ready',fileName:'账号合集.json',sourceIndex:i+1}));
-     if(importMode==='batch'||importMode==='batch-update')initial.push({key:'duplicate',agent:'codex',profile:'duplicate',email:'saved@example.test',fileName:'账号合集.json',sourceIndex:3,state:'duplicate',duplicate:{key:'codex/个人主力',profile:'个人主力',source:'pool'}},{key:'broken',profile:'',fileName:'账号合集.json',sourceIndex:4,state:'error',error:'格式无法识别'});
-     if(importMode==='batch-update')Object.assign(initial[0],{profile:data[0].profiles[1].name,email:data[0].profiles[1].meta.email,state:'update'});
+     if(importMode==='batch'||importMode==='batch-update'||importMode==='batch-update-busy')initial.push({key:'duplicate',agent:'codex',profile:'duplicate',email:'saved@example.test',fileName:'账号合集.json',sourceIndex:3,state:'duplicate',duplicate:{key:'codex/个人主力',profile:'个人主力',source:'pool'}},{key:'broken',profile:'',fileName:'账号合集.json',sourceIndex:4,state:'error',error:'格式无法识别'});
+     if(importMode==='batch-update'||importMode==='batch-update-busy')Object.assign(initial[0],{profile:data[0].profiles[1].name,email:data[0].profiles[1].meta.email,state:'update'});
      credentialBatch=initial;
      return {id:'credentials-'+(++credentialPreviewId),kind:'credentials',items:credentialBatch};
    }
@@ -177,7 +179,8 @@ contextBridge.exposeInMainWorld('api', {
    if(id.startsWith('credentials-')){
      const updated=keys.filter(key=>credentialBatch.find(x=>x.key===key)?.state==='update').map(key=>'codex/'+names[key]);
      for(const key of updated){const p=data[0].profiles.find(p=>p.name===key.slice(6));p.meta.snapshot={...p.meta.snapshot,state:'unverified',authExpired:false};}
-     return {imported:keys.filter(key=>credentialBatch.find(x=>x.key===key)?.state!=='update').map(key=>'codex/'+names[key]),updated,skipped:credentialBatch.filter(x=>x.state==='duplicate').map(x=>({key:x.key,existing:x.duplicate.key})),failed:credentialBatch.filter(x=>x.state==='error')};
+     const warnings=importMode==='batch-update-busy'?['账号池凭据已更新，客户端登录尚未同步。请切换到此账号以应用新凭据。']:undefined;
+     return {imported:keys.filter(key=>credentialBatch.find(x=>x.key===key)?.state!=='update').map(key=>'codex/'+names[key]),updated,skipped:credentialBatch.filter(x=>x.state==='duplicate').map(x=>({key:x.key,existing:x.duplicate.key})),failed:credentialBatch.filter(x=>x.state==='error'),...(warnings?{warnings}:{})};
    }
    const duplicateKeys=importMode==='duplicates'?keys:[];return {imported:keys.filter(key=>!duplicateKeys.includes(key)),skipped:duplicateKeys.map(key=>({key,existing:'codex/already-saved'}))};
  },
@@ -242,6 +245,7 @@ contextBridge.exposeInMainWorld('api', {
    browserLogin=undefined;return {ok:true,agent:id,profile:name};
  },
  renameProfile:async(id,oldName,newName)=>{calls.push({method:'rename',id,oldName,newName});if(blockNextRename){blockNextRename=false;await new Promise(resolve=>{releaseRename=resolve;});releaseRename=undefined;}const agent=data.find(a=>a.id===id),profile=agent.profiles.find(p=>p.name===oldName);if(agent.profiles.some(p=>p!==profile&&p.name===newName))return {ok:false,error:'该名称已被使用'};profile.name=newName;if(profile.meta.label)profile.meta.label=newName;if(agent.active===oldName)agent.active=newName;return {ok:true,name:newName};},
+ setProfileSubscription:async(id,name,subscription)=>{calls.push({method:'subscription',id,name,subscription});const agent=data.find(a=>a.id===id),profile=agent.profiles.find(p=>p.name===name);if(subscription===null)delete profile.meta.subscription;else profile.meta.subscription=subscription;return {ok:true,subscription:profile.meta.subscription};},
  useProfile:async(id,name,source,decision)=>{
    if(source==='tray' && trayConfirmation && decision?.token!==trayConfirmation.token) return {confirmation:trayConfirmation};
    calls.push({method:'switch',id,name,...(decision?{decision}:{})});
@@ -255,8 +259,8 @@ contextBridge.exposeInMainWorld('api', {
    if(failNextDeletePreview){failNextDeletePreview=false;return {ok:false,error:'模拟范围核对失败'};}
    const a=data.find(a=>a.id===agent),identity=fixtureAliases.get(name)||name;
    const profiles=a.profiles.filter(p=>(fixtureAliases.get(p.name)||p.name)===identity).map(p=>p.name);
-   if(!profiles.length)return {ok:false,error:'账号不存在'};
-   const preview={id:String(++deletePreviewId),profiles,current:profiles.includes(a.active),logoutUnsupported};
+   if(!profiles.includes(name))return {ok:false,error:'账号不存在'};
+   const preview={id:String(++deletePreviewId),profiles:[name],current:profiles.length===1 && a.active===name,logoutUnsupported};
    deletionPreviews.set(preview.id,{...preview,agent,name});return preview;
  },
  deleteProfile:async(id,name,options)=>{

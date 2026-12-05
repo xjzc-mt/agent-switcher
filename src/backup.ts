@@ -1,4 +1,4 @@
-import { importPool } from './import-pool';
+import { compareImportedCredentials, importPool, isAutoBackup, normalizeSameGrantBytes, planImport, type ImportPlan, type PlanItemInput } from './import-pool';
 import fs from 'fs';
 import path from 'path';
 import { randomBytes, scrypt, createCipheriv, createDecipheriv } from 'crypto';
@@ -6,14 +6,15 @@ import { buffer } from 'stream/consumers';
 import { promisify, isDeepStrictEqual } from 'util';
 import { ZipFile } from 'yazl';
 import unzipper from 'unzipper';
-import { isSameIdentity, resolveAgent, credentialUpdateTarget, availableCredentialUpdateTarget, replaceAccountCredentialsLocked, updateAccountCredentials, CredentialUpdateTarget, withProfileCredentialLocks, preparedProfileCredentials } from './accounts';
+import { isSameIdentity, resolveAgent, renameAccountLocked, credentialUpdateTarget, availableCredentialUpdateTarget, replaceAccountCredentialsLocked, updateAccountCredentials, CredentialUpdateTarget, withProfileCredentialLocks, preparedProfileCredentials } from './accounts';
 import type { BaseAgent, Identity } from './agents/base';
-import { STORE_DIR, profileDir, profileExists, profileNameKey, readProfileMeta, validateName, validatePoolName } from './store';
-import { atomicWrite, ensureDir } from './utils';
-import { createTemporaryCredentials, removeTemporaryCredentials } from './temporary-credentials';
+import { STORE_DIR, type ProfileMeta, listProfiles, normalizeSubscription, profileDir, profileExists, profileNameKey, readProfileMeta, writeProfileMeta, validateName, validatePoolName } from './store';
+import { atomicWrite, differentEmail, ensureDir, jwtInfo, readJsonFile } from './utils';
+import { createTemporaryCredentials, pendingAntigravityQuota, removeTemporaryCredentials } from './temporary-credentials';
 import { parseCredentialDocument, type CredentialEntry } from './credential-document';
 import { parseCredentialJson } from './credential-json';
 import { createImportCredentialWriter } from './credential-vault';
+import { bindNativeTokenIdentity, type NativeToken, parseNativeToken, tokenEmail } from './antigravity-native';
 const derive = promisify(scrypt);
 const MAGIC_V1 = Buffer.from('AGS1');
 const MAGIC_V2 = Buffer.from('AGS2');
@@ -21,11 +22,16 @@ const KDF_PROFILE = Buffer.from([1, 16, 8, 1]);
 const MAX_BACKUP = 32 * 1024 * 1024;
 const MAX_FILE = 1024 * 1024;
 const MAX_ENTRIES = 10000;
+const { savedAtTime }: { savedAtTime(value: unknown): number } = require('../renderer/account-policy.js');
+function firstSavedAt(...dates: (string | undefined)[]): string {
+  return dates.find(value => Number.isFinite(savedAtTime(value))) ?? new Date().toISOString();
+}
 export type BackupItem = { agent: string; profile: string };
 export interface ImportResult {
   imported: string[];
   updated?: string[];
   skipped: Array<{ key: string; existing: string }>;
+  warnings?: string[];
 }
 
 function unsealAgs(aad: Buffer, iv: Buffer, tag: Buffer, body: Buffer, key: Buffer): Buffer {
@@ -117,7 +123,8 @@ export async function exportBackup(items: BackupItem[], password: string): Promi
       }
       const meta = readProfileMeta(agent.id, profile);
       const email = meta.email || agent.identity(dir, credentials)?.email;
-      const metaBytes = Buffer.from(JSON.stringify({ label: meta.label, email, savedAt: meta.savedAt }));
+      const subscription = normalizeSubscription(meta.subscription);
+      const metaBytes = Buffer.from(JSON.stringify({ label: meta.label, email, savedAt: meta.savedAt, ...(subscription ? { subscription } : {}) }));
       collect(`${agent.id}/${profile}/_meta.json`, metaBytes);
     }
     return files;
@@ -134,6 +141,7 @@ export interface ParsedBackup {
   groups: Map<string, Map<string, Buffer>>;
   items: Array<BackupItem & { key: string; email?: string }>;
   identities: Map<string, Identity>;
+  archive?: true;
   skippedProfiles?: number;
 }
 export const isEncryptedBackup = (data: Buffer) => data.subarray(0, 4).equals(MAGIC_V1) || data.subarray(0, 4).equals(MAGIC_V2);
@@ -177,83 +185,10 @@ export function appendCredentialEntry(parsed: ParsedBackup, entry: CredentialEnt
   return item;
 }
 
-const EOCD_SIGNATURE = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
-
-/** Bound central-directory entry count and declared sizes before unzipper allocates entry objects. */
-function validateZipBuffer(zip: Buffer): number {
-  if (zip.length < 22) throw new Error('备份文件已损坏');
-  if (zip.readUInt32LE(0) === 0x34327243) throw new Error('备份文件格式无效或已损坏');
-  let eocd = -1;
-  const minOffset = Math.max(0, zip.length - 65557);
-  for (let i = zip.length - 22; i >= minOffset; i--) {
-    if (zip.readUInt32LE(i) === 0x06054b50 && i + 22 + zip.readUInt16LE(i + 20) === zip.length) {
-      eocd = i;
-      break;
-    }
-  }
-  if (eocd < 0 || zip.subarray(eocd + 22).includes(EOCD_SIGNATURE)) {
-    throw new Error('备份文件格式无效或已损坏');
-  }
-  const diskNumber = zip.readUInt16LE(eocd + 4);
-  const diskStart = zip.readUInt16LE(eocd + 6);
-  const diskEntries = zip.readUInt16LE(eocd + 8);
-  const totalEntries = zip.readUInt16LE(eocd + 10);
-  const cdSize = zip.readUInt32LE(eocd + 12);
-  const cdOffset = zip.readUInt32LE(eocd + 16);
-  if (diskNumber !== 0 || diskStart !== 0 || diskEntries !== totalEntries ||
-      diskEntries === 0xffff || totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff ||
-      (eocd >= 20 && zip.readUInt32LE(eocd - 20) === 0x07064b50)) {
-    throw new Error('备份文件不支持分卷或 ZIP64 归档');
-  }
-  if (totalEntries > MAX_ENTRIES) throw new Error('备份文件包含过多条目');
-  if (cdOffset > eocd || cdSize > eocd - cdOffset) throw new Error('备份文件目录表已损坏');
-  let cursor = cdOffset, count = 0, declaredTotal = 0;
-  while (cursor < cdOffset + cdSize) {
-    if (++count > MAX_ENTRIES) throw new Error('备份文件包含过多条目');
-    if (cursor + 46 > cdOffset + cdSize || zip.readUInt32LE(cursor) !== 0x02014b50) {
-      throw new Error('备份文件目录表已损坏');
-    }
-    const compressedSize = zip.readUInt32LE(cursor + 20);
-    const uncompressedSize = zip.readUInt32LE(cursor + 24);
-    const nameLen = zip.readUInt16LE(cursor + 28);
-    const extraLen = zip.readUInt16LE(cursor + 30);
-    const commentLen = zip.readUInt16LE(cursor + 32);
-    const entryDisk = zip.readUInt16LE(cursor + 34);
-    const localOffset = zip.readUInt32LE(cursor + 42);
-    const nextCursor = cursor + 46 + nameLen + extraLen + commentLen;
-    if (nextCursor > cdOffset + cdSize) throw new Error('备份文件目录表已损坏');
-    if (entryDisk !== 0 || compressedSize === 0xffffffff || uncompressedSize === 0xffffffff || localOffset === 0xffffffff) {
-      throw new Error('备份文件不支持分卷或 ZIP64 归档');
-    }
-    let extraCursor = cursor + 46 + nameLen;
-    const extraEnd = extraCursor + extraLen;
-    while (extraCursor < extraEnd) {
-      if (extraCursor + 4 > extraEnd) throw new Error('备份文件目录表已损坏');
-      const headerId = zip.readUInt16LE(extraCursor);
-      const partSize = zip.readUInt16LE(extraCursor + 2);
-      if (headerId === 0x0001) throw new Error('备份文件不支持分卷或 ZIP64 归档');
-      if (extraCursor + 4 + partSize > extraEnd) throw new Error('备份文件目录表已损坏');
-      extraCursor += 4 + partSize;
-    }
-    if (localOffset + 30 > cdOffset || zip.readUInt32LE(localOffset) !== 0x04034b50) {
-      throw new Error('备份文件目录表已损坏');
-    }
-    if (uncompressedSize > MAX_FILE) throw new Error('备份中的文件过大');
-    if (compressedSize > MAX_BACKUP) throw new Error('备份文件过大');
-    declaredTotal += uncompressedSize;
-    if (declaredTotal > MAX_BACKUP) throw new Error('备份解压后过大');
-    cursor = nextCursor;
-  }
-  if (cursor !== cdOffset + cdSize || count !== totalEntries) throw new Error('备份文件目录表已损坏');
-  return zip.length - eocd;
-}
-
 export async function parseBackup(data: Buffer, password?: string): Promise<ParsedBackup> {
   if (data.length > MAX_BACKUP) throw new Error('备份文件过大');
   const plainZip = await decryptBackup(data, password);
-  const tailSize = validateZipBuffer(plainZip);
-  const openZip = unzipper.Open as unknown as { buffer(b: Buffer, opts?: { tailSize?: number }): ReturnType<typeof unzipper.Open.buffer> };
-  const zip = await openZip.buffer(plainZip, { tailSize });
+  const zip = await unzipper.Open.buffer(plainZip);
   if (zip.files.length > MAX_ENTRIES) throw new Error('备份文件包含过多条目');
   const groups = new Map<string, Map<string, Buffer>>();
   const skippedProfiles = new Set<string>();
@@ -294,13 +229,19 @@ export async function parseBackup(data: Buffer, password?: string): Promise<Pars
   if (!groups.size) throw new Error(skippedProfiles.size ? '备份中没有受支持的平台账号' : '备份中没有账号');
   const items: ParsedBackup['items'] = [];
   const identities = new Map<string, Identity>();
-  for (const [key, files] of groups) {
+  const orderedGroups = [...groups.entries()].sort(([a], [b]) =>
+    Number(isAutoBackup(a.split('/')[1])) - Number(isAutoBackup(b.split('/')[1])));
+  for (const [key, files] of orderedGroups) {
     const [id, name] = key.split('/');
     const metadata = files.get('_meta.json');
+    let savedEmail: string | undefined;
     if (metadata) {
       const old = JSON.parse(metadata.toString());
-      const meta: Record<string, string> = {};
+      const meta: Record<string, unknown> = {};
       for (const field of ['label', 'email', 'savedAt']) if (typeof old?.[field] === 'string') meta[field] = old[field].slice(0, 200);
+      if (typeof meta.email === 'string') savedEmail = meta.email;
+      const subscription = normalizeSubscription(old?.subscription);
+      if (subscription) meta.subscription = subscription;
       files.set('_meta.json', Buffer.from(JSON.stringify(meta)));
     }
     const agent = resolveAgent(id);
@@ -308,25 +249,88 @@ export async function parseBackup(data: Buffer, password?: string): Promise<Pars
     if (authBytes) parseCredentialJson(authBytes.toString());
     const identity = agent.identityFromBytes(authBytes);
     if (!identity) throw new Error(`${agent.label} 没有可用的认证凭据`);
-    identities.set(key, identity);
-    items.push({ key, agent: id, profile: name, email: identity.email });
+    const email = identity.email || savedEmail;
+    identities.set(key, { ...identity, email });
+    items.push({ key, agent: id, profile: name, email });
   }
-  return { groups, items, identities, skippedProfiles: skippedProfiles.size };
+  return { groups, items, identities, skippedProfiles: skippedProfiles.size, archive: true };
 }
 
-export async function installBackup(parsed: ParsedBackup, keys: string[], names?: ReadonlyMap<string, string>, updates?: ReadonlyMap<string, CredentialUpdateTarget>): Promise<ImportResult> {
+/** Reject selected Antigravity copies that share one refresh grant but claim conflicting emails. */
+function validateSelectedGrantEmails(entries: { key: string; agent: BaseAgent; files: Map<string, Buffer> }[]) {
+  const emailByGrant = new Map<string, string>();
+  for (const entry of entries) {
+    if (entry.agent.id !== 'agy') continue;
+    let native: NativeToken;
+    try { native = parseNativeToken(entry.files.get(entry.agent.authFiles[0])!); } catch { continue; }
+    const grant = native.token.refresh_token;
+    const meta = entry.files.get('_meta.json');
+    let metaEmail: string | undefined;
+    if (meta) { try { const obj = JSON.parse(meta.toString()); if (typeof obj?.email === 'string') metaEmail = obj.email; } catch {} }
+    let email = emailByGrant.get(grant);
+    for (const claim of [tokenEmail(native), jwtInfo(native.id_token).email, metaEmail]) {
+      if (typeof claim !== 'string' || !claim.trim()) continue;
+      if (differentEmail(email, claim)) throw new Error('所选备份中的同一授权对应不同邮箱，请核对后分别导入');
+      email = claim;
+    }
+    if (email) emailByGrant.set(grant, email);
+  }
+}
+
+function promoteSavedBackup(agent: BaseAgent, old: string, name: string, source: string, donor: Buffer,
+  incoming: ProfileMeta, writer: Awaited<ReturnType<typeof createImportCredentialWriter>>, undo: Array<() => void>, checkPendingQuota = false) {
+  const id = agent.id, file = agent.authFiles[0], prior = profileDir(id, old), dest = profileDir(id, name);
+  const meta = readProfileMeta(id, old), metadataFile = path.join(prior, '_meta.json');
+  const metadata = fs.existsSync(metadataFile) ? fs.readFileSync(metadataFile) : undefined;
+  const original = agent.credentials(prior)[file]!;
+  const local = agent.identityFromBytes(original)!;
+  const named = agent.identityFromBytes(donor)!;
+  const priorAuth = path.join(source, '.prior-auth');
+  const bind = id === 'agy' && !local.email && !!named.email;
+  if (bind || (checkPendingQuota && id === 'agy')) {
+    let native: NativeToken | undefined;
+    try { native = parseNativeToken(original); } catch { if (bind) throw new Error('无法识别原自动备份的 Antigravity 凭据'); }
+    if (native && pendingAntigravityQuota(local.id, native.token.refresh_token, original, true)) {
+      throw new Error(`「${old}」有待写回的凭据，请先在该账号刷新后重新导入`);
+    }
+  }
+  if (bind) {
+    const bound = bindNativeTokenIdentity(original, parseNativeToken(donor));
+    atomicWrite(path.join(source, file), bound, writer);
+    fs.copyFileSync(path.join(prior, file), priorAuth, fs.constants.COPYFILE_EXCL);
+  }
+  renameAccountLocked(agent, old, name);
+  undo.push(() => {
+    if (bind) fs.renameSync(priorAuth, path.join(dest, file));
+    renameAccountLocked(agent, name, old);
+    if (metadata) atomicWrite(metadataFile, metadata);
+    else fs.rmSync(metadataFile, { force: true });
+  });
+  if (bind) fs.renameSync(path.join(source, file), path.join(dest, file));
+  writeProfileMeta(id, name, { ...meta, label: name, email: meta.email || named.email || incoming.email,
+    savedAt: firstSavedAt(meta.savedAt, incoming.savedAt), subscription: meta.subscription ?? incoming.subscription });
+  return agent.identity(dest)!;
+}
+
+export async function installBackup(parsed: ParsedBackup, keys: string[], names?: ReadonlyMap<string, string>, updates?: ReadonlyMap<string, CredentialUpdateTarget>, previewPlan?: ImportPlan): Promise<ImportResult> {
   if (!Array.isArray(keys) || !keys.length || new Set(keys).size !== keys.length || keys.some(key => !parsed.groups.has(key))) throw new Error('请选择有效的导入账号');
   if (names && (names.size !== keys.length || keys.some(key => !names.has(key)))) throw new Error('请为所选账号填写名称');
   const destinationNames = names ?? new Map(parsed.items.map(item => [item.key, item.profile]));
-  const destinations = new Set<string>();
+  const destinations = new Map<string, CredentialUpdateTarget | undefined>();
   for (const key of keys) {
     const name = destinationNames.get(key)!;
     const update = updates?.get(key);
     validatePoolName(name, update?.profile === name);
     if (names) {
       const destination = `${key.split('/')[0]}/${profileNameKey(name)}`;
-      if (destinations.has(destination)) throw new Error(`账号名称「${name}」重复，请修改后导入`);
-      destinations.add(destination);
+      if (destinations.has(destination)) {
+        const prior = destinations.get(destination);
+        if (!(update && prior && update.profile === prior.profile)) {
+          throw new Error(`账号名称「${name}」重复，请修改后导入`);
+        }
+      } else {
+        destinations.set(destination, update);
+      }
     }
   }
   const entries = keys.map(key => {
@@ -334,80 +338,208 @@ export async function installBackup(parsed: ParsedBackup, keys: string[], names?
     const id = agent.identityFromBytes(files.get(agent.authFiles[0]) ?? null)?.id;
     if (!id) throw new Error(`${agent.label} 没有可用的认证凭据`);
     return { key, agent, files, id };
-  });
-  return withProfileCredentialLocks([], async lockedIds => {
+  }).sort((a, b) => Number(isAutoBackup(destinationNames.get(a.key)!)) - Number(isAutoBackup(destinationNames.get(b.key)!)));
+  validateSelectedGrantEmails(entries);
+  // A CLI-only copy can use the grant fingerprint as its lock while the incoming copy uses an email.
+  const promotions = new Map<string, { agent: BaseAgent; profile: string; grant: string }>();
+  const agentsWithBackups = new Set<string>();
+  for (const { agent } of entries) {
+    if (!agentsWithBackups.has(agent.id) && listProfiles(agent.id).some(isAutoBackup)) agentsWithBackups.add(agent.id);
+  }
+  if (agentsWithBackups.size) {
+    const precheck = importPool();
+    const preInputs: PlanItemInput[] = [];
+    for (const { key, agent, files } of entries) {
+      if (!agentsWithBackups.has(agent.id)) continue;
+      const bytes = files.get(agent.authFiles[0])!, identity = agent.identityFromBytes(bytes)!;
+      const meta = files.get('_meta.json');
+      let metaEmail: string | undefined;
+      if (meta) { try { const obj = JSON.parse(meta.toString()); if (typeof obj?.email === 'string') metaEmail = obj.email; } catch {} }
+      preInputs.push({ key, agent, profile: destinationNames.get(key)!, identity: { ...identity, email: identity.email || metaEmail }, bytes });
+    }
+    const prePlan = planImport(preInputs, precheck, {
+      archive: Boolean(parsed.archive), allowUnknown: false, previewPlan, expectedTargets: updates,
+    });
+    const promotedGroups = new Set<number>();
+    for (const { key, agent } of entries) {
+      const planned = prePlan.entries.get(key);
+      if (!planned || planned.kind !== 'promote' || !planned.poolProfile || !planned.promoteGrant) continue;
+      if (updates?.has(key) || promotedGroups.has(planned.groupId)) continue;
+      promotedGroups.add(planned.groupId);
+      promotions.set(key, { agent, profile: planned.poolProfile, grant: planned.promoteGrant });
+    }
+  }
+  return withProfileCredentialLocks([...promotions.values()], async lockedIds => {
     ensureDir(STORE_DIR);
     const staging = createTemporaryCredentials('import', { store: true });
     const installed: string[] = [];
     const updated: string[] = [];
     const rollbackUpdates: Array<() => void> = [];
+    const postCommitSyncs: Array<() => Promise<string | undefined>> = [];
     const skipped: ImportResult['skipped'] = [];
     const pool = importPool();
     let writer: Awaited<ReturnType<typeof createImportCredentialWriter>> | undefined;
     try {
-      writer = await createImportCredentialWriter(staging);
+      try {
+        writer = await createImportCredentialWriter(staging);
       for (const [index, { agent, files }] of entries.entries()) {
         for (const [file, bytes] of files) atomicWrite(path.join(staging, agent.id, String(index), file), bytes, writer);
       }
       await writer.verifySystemKey();
-      for (const [index, { key, agent }] of entries.entries()) {
-        const { id } = agent, original = destinationNames.get(key)!;
-        const source = path.join(staging, id, String(index));
-        const files = agent.readCredentials(source);
-        const identity = agent.identity(source, files);
-        if (!identity) throw new Error(`${agent.label} 没有可用的认证凭据`);
+      const staged = entries.map((entry, index) => {
+        const original = destinationNames.get(entry.key)!;
+        const source = path.join(staging, entry.agent.id, String(index));
+        const files = entry.agent.readCredentials(source);
+        const identity = entry.agent.identity(source, files);
+        if (!identity) throw new Error(`${entry.agent.label} 没有可用的认证凭据`);
         if (!lockedIds.has(identity.id)) throw new Error('待导入账号身份已变化，请重新解析凭据');
+        const incoming = readJsonFile<ProfileMeta>(path.join(source, '_meta.json')) ?? {};
+        const observed = { ...identity, email: identity.email || incoming.email };
+        const rawAuthBytes = files[entry.agent.authFiles[0]]!;
+        return { index, entry, original, source, files, identity, incoming, observed, rawAuthBytes };
+      });
+      const planInputs: PlanItemInput[] = staged.map(item => ({
+        key: item.entry.key, agent: item.entry.agent, profile: item.original, identity: item.observed, bytes: item.rawAuthBytes,
+      }));
+      const commitPlan = planImport(planInputs, pool, {
+        archive: Boolean(parsed.archive), allowUnknown: false, previewPlan, expectedTargets: updates,
+      });
+      const groupBestBytes = new Map<number, Buffer>();
+      for (const item of staged) {
+        const planned = commitPlan.entries.get(item.entry.key)!;
+        const currentBest = groupBestBytes.get(planned.groupId);
+        if (!currentBest || compareImportedCredentials(item.entry.agent, planned.bytes, currentBest) === 'newer') {
+          groupBestBytes.set(planned.groupId, planned.bytes);
+        }
+      }
+      const ordered = [...staged].sort((a, b) => {
+        const pa = commitPlan.entries.get(a.entry.key), pb = commitPlan.entries.get(b.entry.key);
+        const aExact = Number(Boolean(pa?.poolProfile && !isAutoBackup(a.original) && profileNameKey(a.original) === profileNameKey(pa.poolProfile)));
+        const bExact = Number(Boolean(pb?.poolProfile && !isAutoBackup(b.original) && profileNameKey(b.original) === profileNameKey(pb.poolProfile)));
+        if (aExact !== bExact) return bExact - aExact;
+        const aBk = Number(isAutoBackup(a.original)), bBk = Number(isAutoBackup(b.original));
+        if (aBk !== bBk) return aBk - bBk;
+        return a.index - b.index;
+      });
+      const completedGroups = new Map<number, string>();
+      for (const item of ordered) {
+        const { entry: { key, agent }, original, source, files, incoming, rawAuthBytes } = item;
+        const { id } = agent;
+        const planned = commitPlan.entries.get(key)!;
+        const completed = completedGroups.get(planned.groupId);
+        if (completed) {
+          skipped.push({ key, existing: completed });
+          continue;
+        }
         const expected = updates?.get(key);
         if (expected && (expected.agent !== id || !isSameIdentity(agent.identity(profileDir(id, expected.profile)), expected.identity))) {
           throw new Error('待更新账号已变化，请重新解析凭据');
         }
-        const { byIdentity, byProfile, names: taken } = pool(agent);
-        const duplicate = expected ? byProfile.get(expected.profile) : byIdentity.get(identity.id);
-        if (duplicate) {
-          const profile = duplicate.profile;
-          const target = (!updates || expected) && availableCredentialUpdateTarget(agent, profile);
-          if (target) {
-            const importWriter = writer.forReplacement(profileDir(id, profile));
-            const replacement = await replaceAccountCredentialsLocked(expected || target, files, { importWriter });
-            if (replacement.rollback) rollbackUpdates.push(replacement.rollback);
-            updated.push(`${id}/${replacement.result.profile}`);
-          } else skipped.push({ key, existing: duplicate.key });
+        const indexForAgent = pool(agent);
+        const taken = indexForAgent.names;
+        const authBytes = groupBestBytes.get(planned.groupId) ?? planned.bytes;
+        const effectiveFiles = authBytes === rawAuthBytes ? files : { ...files, [agent.authFiles[0]]: authBytes };
+        const poolEntry = planned.poolProfile ? indexForAgent.byProfile.get(planned.poolProfile) : undefined;
+        const promote = !expected && planned.kind === 'promote' && Boolean(poolEntry);
+        if ((promotions.has(key) && (!promote || poolEntry?.grant !== promotions.get(key)!.grant)) ||
+            (promote && poolEntry && !lockedIds.has(poolEntry.identity.id))) {
+          throw new Error('自动备份在导入期间发生变化，请重新核对');
+        }
+        if (planned.kind === 'update' && planned.target) {
+          if (updates && !expected) {
+            // A new identity appeared in the pool after preview; never silently turn a new import into an update.
+            skipped.push({ key, existing: `${id}/${planned.target.profile}` });
+            continue;
+          }
+          const importWriter = writer.forReplacement(profileDir(id, planned.target.profile));
+          const replacement = await replaceAccountCredentialsLocked(expected || planned.target, effectiveFiles, {
+            importWriter, allowHealthy: planned.target.allowHealthy,
+          });
+          if (replacement.rollback) rollbackUpdates.push(replacement.rollback);
+          if (replacement.syncAfterCommit) postCommitSyncs.push(replacement.syncAfterCommit);
+          const resultKey = `${id}/${replacement.result.profile}`;
+          updated.push(resultKey);
+          completedGroups.set(planned.groupId, resultKey);
+          continue;
+        }
+        if (planned.kind === 'duplicate') {
+          skipped.push({ key, existing: planned.duplicate!.key });
           continue;
         }
         if (names && (taken.has(profileNameKey(original)) || profileExists(id, original))) throw new Error(`账号名称「${original}」已被使用，请修改后导入`);
         let name = original, suffix = 1;
         while (taken.has(profileNameKey(name)) || profileExists(id, name)) name = `${original.slice(0, 80)}-import-${suffix++}`;
-        const dest = profileDir(id, name);
-        ensureDir(path.dirname(dest));
-        fs.renameSync(source, dest);
+        if (promote && poolEntry) {
+          const old = poolEntry.profile, priorBytes = poolEntry.bytes;
+          const order = compareImportedCredentials(agent, authBytes, priorBytes);
+          const shouldUpdate = order === 'newer' || (order !== 'same' && Boolean(availableCredentialUpdateTarget(agent, old)));
+          promoteSavedBackup(agent, old, name, source, authBytes, incoming, writer, rollbackUpdates, shouldUpdate);
+          taken.delete(profileNameKey(old));
+          if (shouldUpdate) {
+            const promoteTarget = availableCredentialUpdateTarget(agent, name, { allowHealthy: true });
+            if (promoteTarget) {
+              const replacement = await replaceAccountCredentialsLocked(promoteTarget, effectiveFiles, {
+                importWriter: writer.forReplacement(profileDir(id, name)),
+              });
+              if (replacement.rollback) rollbackUpdates.push(replacement.rollback);
+              if (replacement.syncAfterCommit) postCommitSyncs.push(replacement.syncAfterCommit);
+            }
+          }
+          const resultKey = `${id}/${name}`;
+          updated.push(resultKey);
+          completedGroups.set(planned.groupId, resultKey);
+        } else {
+          const dest = profileDir(id, name);
+          if (authBytes !== rawAuthBytes) atomicWrite(path.join(source, agent.authFiles[0]), authBytes, writer);
+          const savedAt = firstSavedAt(incoming.savedAt);
+          if (savedAt !== incoming.savedAt) atomicWrite(path.join(source, '_meta.json'), JSON.stringify({ ...incoming, savedAt }), writer);
+          ensureDir(path.dirname(dest));
+          fs.renameSync(source, dest);
+          const resultKey = `${id}/${name}`;
+          installed.push(resultKey);
+          completedGroups.set(planned.groupId, resultKey);
+        }
         taken.add(profileNameKey(name));
-        installed.push(`${id}/${name}`);
-        // Include earlier imports in this batch, not only the initial pool.
-        const entry = { key: `${id}/${name}`, profile: name, source: 'batch' as const };
-        byIdentity.set(identity.id, entry);
-        byProfile.set(name, entry);
       }
       // A key can be revoked during installation too. Roll back while the store lock is held.
       await writer.verifySystemKey();
-      return { imported: installed, ...(updated.length ? { updated } : {}), skipped };
-    } catch (error) {
-      for (const key of installed) { const [id, name] = key.split('/'); fs.rmSync(profileDir(id, name), { recursive: true, force: true }); }
-      for (const rollback of rollbackUpdates.reverse()) rollback();
-      throw error;
+      } catch (error) {
+        for (const key of installed) { const [id, name] = key.split('/'); fs.rmSync(profileDir(id, name), { recursive: true, force: true }); }
+        for (const rollback of rollbackUpdates.reverse()) rollback();
+        throw error;
+      }
+      const warnings: string[] = [];
+      for (const sync of postCommitSyncs) {
+        try {
+          const warning = await sync();
+          if (warning && !warnings.includes(warning)) warnings.push(warning);
+        } catch (error) {
+          const message = (error as Error).message;
+          if (message && !warnings.includes(message)) warnings.push(message);
+        }
+      }
+      return { imported: installed, ...(updated.length ? { updated } : {}), skipped, ...(warnings.length ? { warnings } : {}) };
     } finally {
       writer?.close();
       removeTemporaryCredentials(staging);
     }
-  }, entries.map(entry => entry.id));
+  }, [...entries.map(entry => entry.id), ...entries.map(entry => updates?.get(entry.key)?.identity.id).filter((id): id is string => Boolean(id))]);
 }
 
 export async function previewCredentialUpdate(data: Buffer, id: string, name: string) {
   const parsed = await parseCredentials(data, id, name);
   const agent = resolveAgent(id), target = credentialUpdateTarget(agent, name);
-  const stored = parsed.groups.get(parsed.items[0].key)?.get(agent.authFiles[0]) || null;
+  const key = parsed.items[0].key;
+  const group = parsed.groups.get(key);
+  const rawStored = group?.get(agent.authFiles[0]) || null;
+  const existingBytes = agent.readCredentials(profileDir(id, name))[agent.authFiles[0]];
+  const stored = rawStored && existingBytes ? normalizeSameGrantBytes(agent, rawStored, existingBytes) : rawStored;
+  if (stored && rawStored && stored !== rawStored && group) group.set(agent.authFiles[0], stored);
   const identity = agent.identityFromBytes(stored);
   if (!identity) throw new Error(`${agent.label} 没有可用的认证凭据`);
   if (!isSameIdentity(target.identity, identity)) throw new Error('凭据不属于此账号或工作区，未进行更新');
+  const validationError = stored ? agent.validateReplacement?.({ [agent.authFiles[0]]: stored }) : undefined;
+  if (validationError) throw new Error(validationError);
   return { parsed, target };
 }
 

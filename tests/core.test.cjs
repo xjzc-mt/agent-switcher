@@ -153,10 +153,10 @@ test('portable profile names protect existing accounts and allow correction of l
   store.writeProfileMeta('codex', 'work.', { snapshot: { state: 'expired', authExpired: true, available: true } });
   const update = await backup.previewCredentialUpdate(Buffer.from(auth('A', 'renewed')), 'codex', 'work.');
   assert.equal((await backup.installCredentialUpdate(update.parsed, update.target)).profile, 'work.');
-  assert.equal(readProfile('work.'), auth('A')); // Session updates wait for verification.
+  assert.equal(readProfile('work.'), auth('A', 'renewed'));
   const archive = await backup.exportBackup([{ agent: 'codex', profile: 'work.' }], 'test-passphrase');
   await accounts.renameAccount(agent, 'work.', 'restored');
-  assert.equal(readProfile('restored'), auth('A'));
+  assert.equal(readProfile('restored'), auth('A', 'renewed'));
   fs.rmSync(store.profileDir('codex', 'restored'), { recursive: true });
   const parsed = await backup.parseBackup(archive, 'test-passphrase');
   const key = parsed.items[0].key;
@@ -164,7 +164,7 @@ test('portable profile names protect existing accounts and allow correction of l
   const imports = require('../dist/credential-import');
   const preview = imports.editableBackup(parsed);
   await imports.installCredentialBatch(preview, [key], { [key]: 'team' });
-  assert.equal(readProfile('team'), auth('A'));
+  assert.equal(readProfile('team'), auth('A', 'renewed'));
 });
 test('live credentials roll back when active metadata commit fails', async () => {
   putLive('A'); await accounts.saveAccount(agent, 'A'); putProfile('B', 'B');
@@ -247,10 +247,18 @@ test('legacy ZIP import validates all paths and credentials before committing', 
   assert.deepEqual(store.listProfiles('codex'), []);
   const retired = [['claude/old/.credentials.json', 'legacy bytes'], ['claude/old/_meta.json', '{}']];
   await assert.rejects(backup.parseBackup(zip(retired)), /没有受支持的平台账号/);
-  const mixed = await backup.parseBackup(zip([['codex/A/auth.json', auth('A')], ['codex/A/config.toml', 'model="old"'], ...retired]));
+  putProfile('backup-1', 'B');
+  store.writeProfileMeta('codex','backup-1',{savedAt:'2026-02-31'});
+  const mixed = await backup.parseBackup(zip([['codex/A/auth.json', auth('A')], ['codex/A/config.toml', 'model="old"'],
+    ['codex/B/auth.json',auth('B')], ['codex/B/_meta.json','{"savedAt":"invalid"}'], ...retired]));
   assert.equal(mixed.skippedProfiles, 1);
-  assert.deepEqual([...mixed.groups.keys()], ['codex/A']);
-  await backup.installBackup(mixed, ['codex/A']);
+  const start = Date.now();
+  const restored = await backup.installBackup(mixed, ['codex/A','codex/B']);
+  assert.deepEqual(restored.updated, ['codex/B']);
+  for (const name of ['A','B']) {
+    const saved = Date.parse(store.readProfileMeta('codex',name).savedAt);
+    assert.ok(saved >= start && saved <= Date.now(), 'Restore persists the original import time');
+  }
   assert.ok(store.profileExists('codex', 'A')); assert.equal(fs.existsSync(path.join(store.profileDir('codex', 'A'), 'config.toml')), false);
   assert.equal(fs.existsSync(path.join(store.STORE_DIR, 'claude')), false);
 });
@@ -346,7 +354,6 @@ test('reset refresh bypasses ordinary cache but never invents restored quota', a
 test('large AGS2 backups restore and historical AGS1 archives parse within KDF and ZIP bounds', async () => {
   const { scryptSync, randomBytes, createCipheriv } = require('node:crypto');
   const { ZipFile } = require('yazl');
-  const unzipper = require('unzipper');
 
   // 1. 201 accounts exported with current AGS2 format can be completely restored!
   const items = [];
@@ -414,55 +421,6 @@ test('large AGS2 backups restore and historical AGS1 archives parse within KDF a
     }
     await assert.rejects(backup.exportBackup(exactPkgOverflow, 'large-backup-pass'), /备份文件过大/);
   } finally { ZipFile.prototype.addBuffer = origAddBuffer; }
-
-  fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
-  const baseZip = zip([['codex/zip-check/auth.json', auth('zip-check')]]);
-  const cdPos = baseZip.readUInt32LE(baseZip.length - 6);
-  const nameLen = baseZip.readUInt16LE(cdPos + 28);
-  const zip64Extra = Buffer.from([0x01, 0x00, 0x00, 0x00]);
-  const zipWith64Extra = Buffer.concat([
-    baseZip.subarray(0, cdPos + 46 + nameLen),
-    zip64Extra,
-    baseZip.subarray(cdPos + 46 + nameLen),
-  ]);
-  zipWith64Extra.writeUInt16LE(zip64Extra.length, cdPos + 30);
-  zipWith64Extra.writeUInt32LE(baseZip.readUInt32LE(baseZip.length - 10) + zip64Extra.length, zipWith64Extra.length - 10);
-
-  // C2: ZIP pre-check rejects excessive entries, diskNumber=0xffff (ZIP64 trigger in unzipper!), multi-disk, ZIP64 extra field, and fake EOCD in comment BEFORE unzipper.Open.buffer runs!
-  const eocdTooMany = Buffer.alloc(22);
-  eocdTooMany.writeUInt32LE(0x06054b50, 0);
-  eocdTooMany.writeUInt16LE(10001, 8);
-  eocdTooMany.writeUInt16LE(10001, 10);
-
-  const zipDisk64 = Buffer.from(baseZip);
-  zipDisk64.writeUInt16LE(0xffff, zipDisk64.length - 22 + 4); // diskNumber = 0xffff while totalEntries = 1!
-
-  const zipMultiDisk = Buffer.from(baseZip);
-  zipMultiDisk.writeUInt16LE(1, zipMultiDisk.length - 22 + 6); // diskStart = 1
-
-  const fakeComment = Buffer.alloc(30, 0x41);
-  fakeComment.writeUInt32LE(0x06054b50, 4); // Fake EOCD signature inside comment!
-  const zipFakeComment = Buffer.concat([baseZip, fakeComment]);
-  zipFakeComment.writeUInt16LE(fakeComment.length, baseZip.length - 2);
-
-  // Valid ZIP with 160-byte comment (> unzipper's default 80-byte tailSize) must succeed cleanly!
-  const cleanComment = Buffer.alloc(160, 0x42);
-  const zipLongComment = Buffer.concat([baseZip, cleanComment]);
-  zipLongComment.writeUInt16LE(cleanComment.length, baseZip.length - 2);
-  const parsedLongComment = await backup.parseBackup(zipLongComment);
-  assert.equal(parsedLongComment.items[0].profile, 'zip-check');
-
-  const origOpenBuffer = unzipper.Open.buffer;
-  let openBufferCalls = 0;
-  unzipper.Open.buffer = (...args) => { openBufferCalls++; return origOpenBuffer(...args); };
-  try {
-    await assert.rejects(backup.parseBackup(eocdTooMany), /过多条目/);
-    await assert.rejects(backup.parseBackup(zipDisk64), /分卷或 ZIP64/);
-    await assert.rejects(backup.parseBackup(zipMultiDisk), /分卷或 ZIP64/);
-    await assert.rejects(backup.parseBackup(zipWith64Extra), /分卷或 ZIP64/);
-    await assert.rejects(backup.parseBackup(zipFakeComment), /格式无效或已损坏/);
-    assert.equal(openBufferCalls, 0, 'unzipper.Open.buffer must never be called on rejected ZIP headers');
-  } finally { unzipper.Open.buffer = origOpenBuffer; }
 });
 
 test('store lock serializes writers, protects a successor from a paused reaper and bounds retries', async () => {
@@ -658,4 +616,164 @@ test('P2 #12 & C4: corrupted pool profile does not block CLI, sync step-2 failur
   ], { cwd: path.join(__dirname, '..'), env: { ...process.env, AGS_TEST_HOME: root }, encoding: 'utf8' });
   assert.match(rmOut, /已移除 1 条备份/);
   assert.equal(store.profileExists('codex', 'broken-card'), false);
+});
+
+test('monthly billing roll-forward persists paidAt across Free downgrade, ignores unknown plans, and matches before/after saving unsaved login', async () => {
+  const policy = require('../renderer/account-policy.js');
+  const { jwt } = require('./helpers/test-env.cjs');
+  const makeBillingAuth = (sub, email, start, until, plan, lastRefresh = '2026-12-01T00:00:00Z') => Buffer.from(JSON.stringify({
+    tokens: {
+      id_token: jwt({ sub, email, 'https://api.openai.com/auth': { chatgpt_user_id: sub, chatgpt_account_id: 'ws-b',
+        ...(plan ? { chatgpt_plan_type: plan } : {}),
+        ...(start ? { chatgpt_subscription_active_start: start } : {}),
+        ...(until ? { chatgpt_subscription_active_until: until } : {}) } }),
+      access_token: jwt({ sub, email, 'https://api.openai.com/auth': { chatgpt_user_id: sub, chatgpt_account_id: 'ws-b',
+        ...(plan ? { chatgpt_plan_type: plan } : {}) } }),
+      refresh_token: `rt-${sub}-${plan || 'default'}`, account_id: 'ws-b',
+    },
+    last_refresh: lastRefresh,
+  }));
+  const origQuery = agent.queryCredential;
+  const previousZone = process.env.TZ;
+  process.env.TZ = 'Asia/Shanghai';
+  try {
+    for (const p of store.listProfiles('codex')) fs.rmSync(store.profileDir('codex', p), { recursive: true, force: true });
+    agent.writeCredentials(store.profileDir('codex', 'rolling-plus'), {
+      'auth.json': makeBillingAuth('u-roll', 'roll@example.test', '2026-10-03', '2026-11-03'),
+    });
+    let mockEmail = 'roll@example.test', mockPlan = 'plus', mockFetchedAt = '2026-12-03T13:20:20Z';
+    agent.queryCredential = async () => ({
+      status: { available: true, account: mockEmail, plan: mockPlan, state: 'ok',
+        checkedAt: mockFetchedAt, fetchedAt: mockFetchedAt, quota: { primaryWindow: { usedPercent: 10, windowMins: 300 } } },
+    });
+    const readEffective = (name, nowMs) => {
+      const codex = accounts.dashboard().find(a => a.id === 'codex');
+      const p = name ? codex.profiles.find(x => x.name === name) : undefined;
+      const useLive = (!p || p.isActive) && Boolean(codex.officialExpiresAt || codex.officialPlan);
+      return policy.subscriptionInfo(p?.meta || {}, {
+        expiresAt: useLive ? codex.officialExpiresAt : p.officialExpiresAt,
+        monthly: useLive ? codex.officialMonthly : p.officialMonthly,
+        anchorDay: useLive ? codex.officialAnchorDay : p.officialAnchorDay,
+        plan: useLive ? codex.officialPlan : p.officialPlan,
+        status: !p || p.isActive ? codex.status : p.meta.snapshot,
+      }, nowMs);
+    };
+
+    const expireCooldown = name => {
+      const m = store.readProfileMeta('codex', name);
+      store.writeProfileMeta('codex', name, { ...m, snapshot: { ...m.snapshot, checkedAt: '2026-12-01T00:00:00Z' } });
+    };
+    await accounts.refreshAccount(agent, 'rolling-plus', true);
+    assert.equal(readEffective('rolling-plus', new Date(2026, 11, 3, 21).getTime()).detailDate, '2026-12-03');
+
+    // Subsequent downgrade to Free suppresses expiry display while retaining paidAt on disk for non-Free states.
+    expireCooldown('rolling-plus');
+    mockPlan = 'free'; mockFetchedAt = '2026-12-04T02:00:00Z';
+    await accounts.refreshAccount(agent, 'rolling-plus', true);
+    const afterFree = readEffective('rolling-plus', new Date(2026, 11, 4, 12).getTime());
+    assert.deepEqual(afterFree, { mode: 'free', free: true });
+    assert.equal(store.readProfileMeta('codex', 'rolling-plus').snapshot.plan, 'free');
+    assert.equal(store.readProfileMeta('codex', 'rolling-plus').snapshot.paidAt, '2026-12-03T13:20:20Z');
+
+    expireCooldown('rolling-plus');
+    mockPlan = 'unrecognized_plan_id'; mockFetchedAt = '2026-12-05T02:00:00Z';
+    await accounts.refreshAccount(agent, 'rolling-plus', true);
+    assert.equal(store.readProfileMeta('codex', 'rolling-plus').snapshot.plan, 'unrecognized_plan_id');
+    assert.equal(readEffective('rolling-plus', new Date(2026, 11, 5, 12).getTime()).detailDate, '2026-12-03');
+
+    // Unsaved current Codex login refreshed on 12-04 must show 2027-01-03 both before and immediately after saveAccount.
+    accounts.cancelLogin(agent);
+    agent.writeCredentials(agent.homeDir, {
+      'auth.json': makeBillingAuth('u-unsaved', 'unsaved@example.test', '2026-10-03', '2026-11-03'),
+    });
+    mockEmail = 'unsaved@example.test'; mockPlan = 'plus'; mockFetchedAt = '2026-12-04T02:00:00Z';
+    await accounts.refreshAccount(agent, undefined, true);
+    assert.equal(readEffective(null, new Date(2026, 11, 4, 12).getTime()).detailDate, '2027-01-03');
+    await accounts.saveAccount(agent, 'saved-from-live');
+    assert.equal(readEffective('saved-from-live', new Date(2026, 11, 4, 12).getTime()).detailDate, '2027-01-03');
+
+    // Live Free login on an old Plus profile suppresses expiry BEFORE first query and across failed queries,
+    // while a subsequent successful Plus query takes effect immediately.
+    agent.writeCredentials(agent.homeDir, {
+      'auth.json': makeBillingAuth('u-unsaved', 'unsaved@example.test', undefined, undefined, 'free', '2026-12-04T04:00:00Z'),
+    });
+    assert.deepEqual(readEffective('saved-from-live', new Date(2026, 11, 4, 12).getTime()), { mode: 'free', free: true });
+    agent.queryCredential = async () => ({ status: { available: true, account: 'unsaved@example.test', state: 'error', extra: 'net err' } });
+    await accounts.refreshAccount(agent, 'saved-from-live', true);
+    assert.deepEqual(readEffective('saved-from-live', new Date(2026, 11, 4, 12).getTime()), { mode: 'free', free: true });
+    agent.queryCredential = async () => ({
+      status: { available: true, account: 'unsaved@example.test', plan: 'plus', state: 'ok',
+        checkedAt: '2026-12-04T05:00:00Z', fetchedAt: '2026-12-04T05:00:00Z', quota: { primaryWindow: { usedPercent: 5, windowMins: 300 } } },
+    });
+    const realDateNow = Date.now, futureBase = realDateNow() + 31_000;
+    Date.now = () => futureBase;
+    try { await accounts.refreshAccount(agent, 'saved-from-live', true); }
+    finally { Date.now = realDateNow; }
+    await accounts.setAccountSubscription(agent, 'saved-from-live', { mode: 'date', expiresAt: '2027-01-04' });
+    assert.equal(readEffective('saved-from-live', new Date(2026, 11, 4, 12).getTime()).detailDate, '2027-01-04');
+
+    // Brand-new unqueried Free spare profile suppresses "未设置" and manual dates before first refresh.
+    agent.writeCredentials(store.profileDir('codex', 'unqueried-free'), {
+      'auth.json': makeBillingAuth('u-free', 'free@example.test', undefined, undefined, 'free'),
+    });
+    store.writeProfileMeta('codex', 'unqueried-free', { email: 'free@example.test', subscription: { mode: 'date', expiresAt: '2026-12-05' } });
+    assert.deepEqual(readEffective('unqueried-free', new Date(2026, 11, 4, 12).getTime()), { mode: 'free', free: true });
+
+    // Expired Plus profile with manual date 2026-11-03 re-logged in AGS as Free (both updateAccountCredentials and saveAccount)
+    // hides expiry immediately on save and offline, preserves manual date, and restores display when later confirmed Plus.
+    for (const mode of ['update', 'save']) {
+      const pName = `relogin-${mode}`;
+      const oldAuth = makeBillingAuth(`u-${mode}`, `${mode}@example.test`, '2026-10-03', '2026-11-03', 'plus');
+      agent.writeCredentials(store.profileDir('codex', pName), { 'auth.json': oldAuth });
+      const oldRev = require('../dist/credential-state').credentialState(agent, store.profileDir('codex', pName)).revision;
+      store.writeProfileMeta('codex', pName, {
+        email: `${mode}@example.test`,
+        subscription: { mode: 'date', expiresAt: '2026-11-03' },
+        snapshot: { available: true, account: `${mode}@example.test`, plan: 'plus', state: 'expired', authExpired: true, credentialRevision: oldRev },
+      });
+      const freeAuth = makeBillingAuth(`u-${mode}`, `${mode}@example.test`, undefined, undefined, 'free', '2026-12-04T06:00:00Z');
+      if (mode === 'update') {
+        const target = accounts.credentialUpdateTarget(agent, pName);
+        await accounts.updateAccountCredentials(target, { 'auth.json': freeAuth }, undefined, { trusted: true });
+      } else {
+        const loginDir = await accounts.prepareLogin(agent);
+        agent.writeCredentials(loginDir, { 'auth.json': freeAuth });
+        await accounts.saveAccount(agent, pName);
+      }
+      assert.deepEqual(readEffective(pName, new Date(2026, 11, 4, 12).getTime()), { mode: 'free', free: true });
+      agent.queryCredential = async () => ({ status: { available: true, account: `${mode}@example.test`, state: 'error', extra: 'offline' } });
+      await accounts.refreshAccount(agent, pName, true);
+      assert.deepEqual(readEffective(pName, new Date(2026, 11, 4, 12).getTime()), { mode: 'free', free: true });
+      assert.deepEqual(store.readProfileMeta('codex', pName).subscription, { mode: 'date', expiresAt: '2026-11-03' });
+      agent.queryCredential = async () => ({
+        status: { available: true, account: `${mode}@example.test`, plan: 'plus', state: 'ok',
+          checkedAt: '2026-12-04T07:00:00Z', fetchedAt: '2026-12-04T07:00:00Z', quota: { primaryWindow: { usedPercent: 5, windowMins: 300 } } },
+      });
+      expireCooldown(pName);
+      await accounts.refreshAccount(agent, pName, true);
+      assert.equal(readEffective(pName, new Date(2026, 11, 4, 12).getTime()).detailDate, '2026-11-03');
+    }
+
+    // Legacy unverified Free re-login record (without planUnconfirmed) stays hidden across upgrade, offline refresh, and reload.
+    const legacyFree = makeBillingAuth('u-legacy', 'legacy@example.test', undefined, undefined, 'free', '2026-12-04T06:00:00Z');
+    agent.writeCredentials(store.profileDir('codex', 'legacy-relogin'), { 'auth.json': legacyFree });
+    const legacyRev = require('../dist/credential-state').credentialState(agent, store.profileDir('codex', 'legacy-relogin')).revision;
+    store.writeProfileMeta('codex', 'legacy-relogin', {
+      email: 'legacy@example.test', subscription: { mode: 'date', expiresAt: '2026-11-03' },
+      snapshot: { available: true, account: 'legacy@example.test', plan: 'plus', state: 'unverified', credentialRevision: legacyRev },
+    });
+    assert.deepEqual(readEffective('legacy-relogin', new Date(2026, 11, 4, 12).getTime()), { mode: 'free', free: true });
+    agent.queryCredential = async () => ({ status: { available: true, account: 'legacy@example.test', state: 'error', extra: 'offline' } });
+    await accounts.refreshAccount(agent, 'legacy-relogin', true);
+    assert.equal(store.readProfileMeta('codex', 'legacy-relogin').snapshot.planUnconfirmed, true);
+    assert.deepEqual(readEffective('legacy-relogin', new Date(2026, 11, 4, 12).getTime()), { mode: 'free', free: true });
+    expireCooldown('legacy-relogin');
+    agent.queryCredential = async () => ({ status: { available: true, account: 'legacy@example.test', plan: 'plus', state: 'ok',
+      checkedAt: '2026-12-04T08:00:00Z', fetchedAt: '2026-12-04T08:00:00Z', quota: { primaryWindow: { usedPercent: 5, windowMins: 300 } } } });
+    await accounts.refreshAccount(agent, 'legacy-relogin', true);
+    assert.equal(readEffective('legacy-relogin', new Date(2026, 11, 4, 12).getTime()).detailDate, '2026-11-03');
+  } finally {
+    agent.queryCredential = origQuery;
+    if (previousZone === undefined) delete process.env.TZ; else process.env.TZ = previousZone;
+  }
 });

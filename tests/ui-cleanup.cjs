@@ -13,7 +13,7 @@ module.exports = suite(
     await load();
     await run(`window.accountTestApi.alias('工作账号','备份<&>');loadStatus()`);
     await preview('工作账号');
-    assert.deepEqual(await run(`[...document.querySelectorAll('.delete-profile-list li')].map(e=>e.textContent)`), ['工作账号', '备份<&>']);
+    assert.deepEqual(await run(`document.querySelector('dialog[data-account-details]').deletePreview.profiles`), ['工作账号']);
     assert.equal(await run(`!!document.querySelector('[data-delete-logout]')`), false);
     assert.equal(await run(`window.testApi.calls().filter(c=>c.method==='delete').length`), 0);
     assert.equal(await run(`document.querySelector('.account-detail-dialog').scrollWidth>document.querySelector('.account-detail-dialog').clientWidth`), false);
@@ -59,7 +59,7 @@ module.exports = suite(
     await until(`!agentsData[0].profiles.some(p=>['工作账号','备份<&>'].includes(p.name))`);
     assert.match(await run(`window.batchConfirmation`), /2 份备份/);
     assert.match(await run(`window.batchConfirmation`), /备份<&>/);
-    assert.equal(await run(`window.testApi.calls().filter(c=>c.method==='delete'&&c.name==='工作账号').length`), 1, 'Aliases are deleted by one approved preview');
+    assert.deepEqual(await run(`window.testApi.calls().filter(c=>c.method==='delete').slice(-2).map(c=>c.name)`), ['工作账号', '备份<&>']);
     assert.equal(await run(`window.testApi.calls().filter(c=>c.method==='delete').at(-1).options.logout`), false);
 
     await run(`selectTab('settings')`);

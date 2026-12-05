@@ -133,6 +133,7 @@ test('staged install is discarded on cancelled quit and launched once after the 
   const events = [], staging = deferred(), write = deferred(), launching = deferred();
   let allow = false;
   const guard = createQuitGuard({
+    quitResetMs: 25,
     hasDrafts: () => true, isDownloading: () => false,
     confirm: async () => { events.push('confirm'); return allow; },
     cleanup: async () => { events.push('cleanup'); },
@@ -166,4 +167,26 @@ test('staged install is discarded on cancelled quit and launched once after the 
   launching.resolve();
   await Promise.all([accepted, repeatedQuit]);
   assert.deepEqual(events, ['confirm', 'cleanup', 'launch', 'quit']);
+  await new Promise(resolve => setTimeout(resolve, 45)); // The OS canceled termination before will-quit.
+  assert.equal(await guard.run(() => 'resumed'), 'resumed');
+  await guard.installUpdate(() => assert.fail('the previously launched helper still owns the stage'));
+  assert.deepEqual(events.slice(4), ['confirm', 'cleanup', 'quit']);
+});
+
+test('quit guard self-heals when OS aborts termination before will-quit, and stays sealed after markWillQuit', async () => {
+  const { guard, calls } = setup({ quitResetMs: 25 });
+  await guard.finishQuit();
+  assert.deepEqual(calls, ['cleanup', 'quit']);
+  assert.equal(guard.isClosing(), true);
+  assert.equal(guard.canQuit(), true);
+  await new Promise(resolve => setTimeout(resolve, 45));
+  assert.equal(guard.isClosing(), false);
+  assert.equal(guard.canQuit(), false);
+  assert.equal(await guard.run(() => 'resumed'), 'resumed');
+
+  await guard.finishQuit();
+  guard.markWillQuit();
+  await new Promise(resolve => setTimeout(resolve, 45));
+  assert.equal(guard.isClosing(), true);
+  assert.equal(guard.canQuit(), true);
 });

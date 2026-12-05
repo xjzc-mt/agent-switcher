@@ -50,7 +50,7 @@ export function quotaRefreshTimes(status: StatusResult | undefined, interval: Re
     return { refreshAt: Infinity, hotRefreshAt: Infinity };
   }
   const checked = Date.parse(status?.checkedAt || '');
-  if (!status || !Number.isFinite(checked)) return { refreshAt: now, hotRefreshAt: status?.stagedReplacement ? Infinity : now };
+  if (!status || !Number.isFinite(checked)) return { refreshAt: now, hotRefreshAt: now };
   const period = refreshPeriodMs[interval];
   const fraction = createHash('sha256').update(JSON.stringify([identity, checked])).digest().readUInt32BE(0) / 0xffffffff;
   const windows = [...quotaWindows(status).values()];
@@ -80,5 +80,5 @@ export function quotaRefreshTimes(status: StatusResult | undefined, interval: Re
   refreshAt = Math.max(floor, refreshAt);
   const lastSuccess = Date.parse(status.fetchedAt || '') || checked;
   const hotRefreshAt = status.state === 'ok' ? Math.max(floor, lastSuccess + Math.min(period, 120000) + 1) : refreshAt;
-  return { refreshAt, hotRefreshAt: status.stagedReplacement ? Infinity : hotRefreshAt };
+  return { refreshAt, hotRefreshAt };
 }

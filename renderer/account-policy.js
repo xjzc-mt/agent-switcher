@@ -86,11 +86,11 @@
     return days.length ? Math.min(...days) : null;
   }
   function needsCredentialUpdate(status) {
-    return !!status?.authExpired || status?.state === 'expired' || !!status?.stagedReplacement ||
+    return !!status?.authExpired || status?.state === 'expired' ||
       (status?.state === 'error' && ['authentication-rejected','account-unavailable','quota-recovery-required'].includes(status.authFailure));
   }
   function quotaConfirmed(status, now = Date.now(), agent = 'codex', slots = quotaSlots(status, agent)) {
-    return status?.available !== false && !status?.stagedReplacement && !invalidated(status, now, agent, slots) &&
+    return status?.available !== false && !invalidated(status, now, agent, slots) &&
       slots.length > 0 && slots.every(w => Number.isFinite(w.usedPercent));
   }
   function compare(a, b, now = Date.now(), agent = 'codex') {
@@ -119,7 +119,95 @@
     }
     return headroom(right) - headroom(left) || byName();
   }
-  const policy = { windows, resetText, modelBucket, plan, planInfo, columns, quotaSlots, queryInvalidated, quotaWindowView, invalidated, stale, resetExpiryDays, needsCredentialUpdate, quotaConfirmed, compare };
+  const PAID_CODEX_PLANS = new Set(['plus', 'pro', 'go', 'team', 'business', 'enterprise', 'edu']);
+  function isFreePlan(status, agent = 'codex') {
+    return Boolean(status?.plan || status?.quota?.plan) && planInfo(status, agent).key === 'free';
+  }
+  function isPaidCodexPlan(status) {
+    return Boolean(status?.plan || status?.quota?.plan) && PAID_CODEX_PLANS.has(planInfo(status, 'codex').key);
+  }
+  function confirmedPaidAt(status) {
+    if (!status) return undefined;
+    const saved = typeof status.paidAt === 'string' && Number.isFinite(Date.parse(status.paidAt)) ? status.paidAt : undefined;
+    const fetched = isPaidCodexPlan(status) && typeof status.fetchedAt === 'string' &&
+      Number.isFinite(Date.parse(status.fetchedAt)) ? status.fetchedAt : undefined;
+    if (saved && fetched) return Date.parse(fetched) > Date.parse(saved) ? fetched : saved;
+    return fetched || saved;
+  }
+  function latestPaidAt(a, b) {
+    const left = confirmedPaidAt(a), right = confirmedPaidAt(b);
+    if (left && right) return Date.parse(right) > Date.parse(left) ? right : left;
+    return right || left;
+  }
+  function addMonthsDate(y, m, d, months = 1) {
+    const total = y * 12 + (m - 1) + months;
+    const ty = Math.floor(total / 12), tm = (total % 12) + 1;
+    const maxDay = new Date(Date.UTC(ty, tm, 0)).getUTCDate();
+    return `${String(ty).padStart(4, '0')}-${String(tm).padStart(2, '0')}-${String(Math.min(d, maxDay)).padStart(2, '0')}`;
+  }
+  function localCalendarDate(ms) {
+    const d = new Date(ms);
+    return `${String(d.getFullYear()).padStart(4, '0')}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+  function validCalendarDate(day) {
+    if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
+    const utc = new Date(day + 'T00:00:00Z');
+    return Number.isFinite(utc.getTime()) && utc.toISOString().slice(0,10) === day;
+  }
+  function savedAtTime(value) {
+    const day = typeof value === 'string' && /^(\d{4}-\d{2}-\d{2})(?:$|[T ])/i.exec(value)?.[1];
+    if (!validCalendarDate(day)) return NaN;
+    // Old backups may store a calendar date without a time or offset.
+    return Date.parse(value === day ? day + 'T12:00:00' : value);
+  }
+  function subscriptionInfo(meta, officialBilling, now = Date.now()) {
+    if (officialBilling && typeof officialBilling === 'object') {
+      const st = officialBilling.status;
+      const confirmed = st && st.state !== 'unverified' && !st.planUnconfirmed && (st.plan || st.quota?.plan);
+      const planSource = confirmed ? st : (officialBilling.plan ? { plan: officialBilling.plan } : st);
+      if (isFreePlan(planSource, officialBilling.agent || 'codex')) return { mode: 'free', free: true };
+    }
+    const sub = meta?.subscription;
+    const savedMs = savedAtTime(meta?.savedAt);
+    const base = new Date(Number.isFinite(savedMs) ? savedMs : now);
+    const defaultFromSaved = addMonthsDate(base.getFullYear(), base.getMonth() + 1, base.getDate(), 1);
+    const manualDate = sub?.mode === 'date' && validCalendarDate(sub.expiresAt) ? sub.expiresAt : undefined;
+    const rawOfficial = typeof officialBilling === 'object' && officialBilling ? officialBilling.expiresAt : officialBilling;
+    let official = validCalendarDate(rawOfficial) ? rawOfficial : undefined;
+    if (!manualDate && official && officialBilling?.monthly) {
+      const paidAt = confirmedPaidAt(officialBilling.status);
+      if (paidAt) {
+        const fetchedDay = localCalendarDate(Date.parse(paidAt));
+        if (official < fetchedDay) {
+          const [uy, um, ud] = official.split('-').map(Number), [fy, fm] = fetchedDay.split('-').map(Number);
+          const anchor = Number.isInteger(officialBilling.anchorDay) && officialBilling.anchorDay >= ud && officialBilling.anchorDay <= 31
+            ? officialBilling.anchorDay : ud;
+          const k = Math.max(1, (fy - uy) * 12 + (fm - um));
+          const next = addMonthsDate(uy, um, anchor, k);
+          official = next < fetchedDay ? addMonthsDate(uy, um, anchor, k + 1) : next;
+        }
+      }
+    }
+    const defaultExpiresAt = manualDate || official || defaultFromSaved;
+    if (sub?.mode === 'perpetual') {
+      return { mode: 'perpetual', perpetual: true, detailDate: '长期', defaultExpiresAt, hasManual: true };
+    }
+    const effDate = manualDate || official;
+    if (!effDate) {
+      return { mode: 'unset', unset: true, detailDate: '未设置', defaultExpiresAt, hasManual: false };
+    }
+    const [y, m, d] = effDate.split('-').map(Number);
+    const today = new Date(now);
+    const days = Math.round((Date.UTC(y, m - 1, d) - Date.UTC(today.getFullYear(), today.getMonth(), today.getDate())) / 86400000);
+    const tag = days < 0 ? { text: '已到期', level: 'expired' }
+      : days === 0 ? { text: '今日到期', level: 'urgent' }
+      : days === 1 ? { text: '明日到期', level: 'urgent' }
+      : days <= 7 ? { text: `剩 ${days} 天`, level: 'soon' }
+      : { text: `剩 ${days} 天`, level: 'normal' };
+    return { mode: manualDate ? 'date' : 'auto', days, detailDate: effDate, detailTag: tag, cardBadge: days <= 7 ? tag : undefined,
+      defaultExpiresAt, hasManual: !!manualDate };
+  }
+  const policy = { windows, resetText, modelBucket, plan, planInfo, isFreePlan, isPaidCodexPlan, confirmedPaidAt, latestPaidAt, columns, quotaSlots, queryInvalidated, quotaWindowView, invalidated, stale, resetExpiryDays, validCalendarDate, savedAtTime, subscriptionInfo, needsCredentialUpdate, quotaConfirmed, compare };
   if (typeof module !== 'undefined' && module.exports) module.exports = policy;
   else root.AccountPolicy = policy;
 })(typeof globalThis === 'undefined' ? this : globalThis);

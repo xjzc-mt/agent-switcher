@@ -51,17 +51,17 @@ beforeEach(() => {
   agent.queryLiveRpc = async () => { throw new Error('Unexpected real quota request'); };
 });
 
-test('removal includes proven aliases but preserves other workspaces and users with the same email', async () => {
+test('removal preserves unselected aliases, workspaces and users with the same email', async () => {
   put(agent.homeDir, 'personal');
-  put(dir('A'), 'personal'); put(dir('backup-1'), 'personal');
+  put(dir('A'), 'personal'); put(dir('independent'), 'personal', 2);
   put(dir('work'), 'organization'); put(dir('other-member'), 'personal', 1, 'other-user');
   store.setActiveProfile('codex', 'A'); store.setActiveProfile('agy', 'Google A');
   const preview = await accounts.previewRemoveAccount(agent, 'A');
-  assert.deepEqual(preview.profiles, ['A', 'backup-1']);
-  assert.equal(preview.current, true);
+  assert.deepEqual(preview.profiles, ['A']);
+  assert.equal(preview.current, false);
   const result = await accounts.removeAccount(agent, 'A', { preview });
-  assert.deepEqual(result, { ok: true, removed: ['A', 'backup-1'], loggedOut: false });
-  assert.deepEqual(store.listProfiles('codex'), ['other-member', 'work']);
+  assert.deepEqual(result, { ok: true, removed: ['A'], loggedOut: false, lastCopyRemoved: false });
+  assert.deepEqual(store.listProfiles('codex'), ['independent', 'other-member', 'work']);
   assert.equal(version(agent.homeDir), 'refresh-personal-1');
   assert.equal(store.getActiveProfile('codex'), undefined);
   assert.equal(store.getActiveProfile('agy'), 'Google A');
@@ -83,14 +83,13 @@ test('preview cannot delete a renamed account or a recreated directory with iden
   assert.equal(fs.existsSync(file(old)), true);
 });
 
-test('new aliases or unknown files appearing after preview require a new confirmation', async () => {
+test('unknown files appearing after preview preserve the selected card and its aliases', async () => {
   put(dir('A'), 'personal');
   const preview = await accounts.previewRemoveAccount(agent, 'A');
   put(dir('new-copy'), 'personal');
-  await assert.rejects(accounts.removeAccount(agent, 'A', { preview }), /范围已变化/);
-  const next = await accounts.previewRemoveAccount(agent, 'A');
+
   fs.writeFileSync(path.join(dir('A'), 'notes.txt'), 'must stay');
-  await assert.rejects(accounts.removeAccount(agent, 'A', { preview: next }), /非账号管理文件/);
+  await assert.rejects(accounts.removeAccount(agent, 'A', { preview }), /非账号管理文件/);
   assert.equal(fs.readFileSync(path.join(dir('A'), 'notes.txt'), 'utf8'), 'must stay');
   assert.deepEqual(store.listProfiles('codex'), ['A', 'new-copy']);
 });
@@ -127,17 +126,17 @@ test('removal waits for a rotating current-account query and preserves its new l
     assert.equal(store.profileExists('codex', 'A'), true);
   } finally { release(); }
   assert.equal((await refresh).state, 'ok');
-  assert.deepEqual((await removal).removed, ['A', 'copy']);
+  assert.deepEqual((await removal).removed, ['A']);
   assert.equal(queryFinished, true);
   assert.equal(version(agent.homeDir), 'refresh-rotating-2');
-  assert.deepEqual(store.listProfiles('codex'), ['renamed']);
+  assert.deepEqual(store.listProfiles('codex'), ['copy', 'renamed']);
   assert.equal(version(dir('renamed')), 'refresh-other-1');
 });
 
 test('deleted current account is not silently restored by switching; discard requires an explicit choice', async () => {
   put(agent.homeDir, 'A'); put(dir('A'), 'A'); put(dir('B'), 'B');
   await accounts.removeAccount(agent, 'A');
-  assert.equal(accounts.needsUnmanagedChoice(agent, 'B'), true);
+  assert.equal(accounts.switchBackupNotice(agent, 'B').saveByDefault, true);
   await assert.rejects(accounts.useAccount(agent, 'B'), /明确选择/);
   assert.equal(version(agent.homeDir), 'refresh-A-1');
   assert.deepEqual(store.listProfiles('codex'), ['B']);
@@ -171,7 +170,7 @@ test('a named save prunes only exact backups, after credentials and metadata are
   assert.equal(fs.readFileSync(path.join(dir('backup-4'), 'notes.txt'), 'utf8'), 'keep me');
 });
 
-test('ordinary save preserves a damaged same-name card and a pending replacement', async () => {
+test('ordinary save preserves a damaged same-name card and cleans up leftover legacy .pending', async () => {
   put(agent.homeDir, 'A');
   const saved = file(dir('named')), pending = path.join(dir('named'), 'auth.json.pending');
   const unsupported = Buffer.from('{"tokens":{},"previous_format":"recoverable"}');
@@ -179,8 +178,8 @@ test('ordinary save preserves a damaged same-name card and a pending replacement
   await assert.rejects(accounts.saveAccount(agent, 'named'), /原凭据/);
   assert.deepEqual(readBuffer(saved), unsupported);
   put(dir('named'), 'A'); atomicWrite(pending, auth('A', 2));
-  await assert.rejects(accounts.saveAccount(agent, 'named'), /待验证/);
-  assert.deepEqual(readBuffer(pending), Buffer.from(auth('A', 2)));
+  await accounts.saveAccount(agent, 'named');
+  assert.equal(fs.existsSync(pending), false);
 });
 
 test('saving uses the identity and bytes captured before an external account change', async t => {
@@ -269,20 +268,34 @@ test('explicit logout removes only the approved credentials and pool while leavi
   assert.equal(clearCalls.length, 1);
 });
 
-test('deletion confirmation binds the pending credential and the exact live login approved for logout', async () => {
+test('deletion confirmation binds the exact live login approved for logout and tolerates legacy .pending', async () => {
   put(agent.homeDir, 'A'); put(dir('A'), 'A');
   const pending = path.join(dir('A'), 'auth.json.pending');
   atomicWrite(pending, auth('A', 2));
-  const first = await accounts.previewRemoveAccount(agent, 'A');
-  atomicWrite(pending, auth('A', 3));
-  await assert.rejects(accounts.removeAccount(agent, 'A', { preview: first }), /范围已变化/);
-  const second = await accounts.previewRemoveAccount(agent, 'A');
+  const preview = await accounts.previewRemoveAccount(agent, 'A');
   onReady = () => put(agent.homeDir, 'A', 4);
-  await assert.rejects(accounts.removeAccount(agent, 'A', { preview: second, logout: true }), /当前账号已变化/);
+  await assert.rejects(accounts.removeAccount(agent, 'A', { preview, logout: true }), /当前账号已变化/);
   assert.equal(clearCalls.length, 0);
   assert.equal(version(agent.homeDir), 'refresh-A-4');
   assert.equal(version(dir('A')), 'refresh-A-1');
-  assert.deepEqual(readBuffer(pending), Buffer.from(auth('A', 3)));
+  const removeOnly = await accounts.previewRemoveAccount(agent, 'A');
+  assert.equal((await accounts.removeAccount(agent, 'A', { preview: removeOnly })).ok, true);
+  assert.equal(fs.existsSync(dir('A')), false);
+});
+
+test('removing an auto backup-* profile preserves same-identity named profiles and active selection', async () => {
+  put(agent.homeDir, 'personal');
+  put(dir('个人-Pro'), 'personal', 1);
+  put(dir('backup-1796186761591'), 'personal', 2);
+  store.setActiveProfile('codex', '个人-Pro');
+  const preview = await accounts.previewRemoveAccount(agent, 'backup-1796186761591');
+  assert.deepEqual(preview.profiles, ['backup-1796186761591']);
+  assert.equal(preview.current, false);
+  const result = await accounts.removeAccount(agent, 'backup-1796186761591', { preview });
+  assert.deepEqual(result, { ok: true, removed: ['backup-1796186761591'], loggedOut: false, lastCopyRemoved: false });
+  assert.deepEqual(store.listProfiles('codex'), ['个人-Pro']);
+  assert.equal(version(dir('个人-Pro')), 'refresh-personal-1');
+  assert.equal(store.getActiveProfile('codex'), '个人-Pro');
 });
 
 test('a preview for another caller target cannot authorize removal', async () => {

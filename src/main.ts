@@ -2,15 +2,15 @@ import { app, BrowserWindow, ipcMain, dialog, Tray, Menu, nativeImage, clipboard
 import path from 'path';
 import fs from 'fs';
 import { pathToFileURL } from 'url';
-import { ALL_AGENTS, resolveAgent, dashboard, saveAccount, useAccount, prepareSwitchTarget, previewTraySwitch, removeAccount, previewRemoveAccount, needsUnmanagedChoice, clientSwitchRevision, setCriticalCommitTracker, renameAccount, refreshAccount, prepareLogin, loginStatus, cancelLogin, RemovalPreview } from './accounts';
+import { ALL_AGENTS, resolveAgent, dashboard, saveAccount, useAccount, prepareSwitchTarget, previewTraySwitch, removeAccount, previewRemoveAccount, switchBackupNotice, clientSwitchRevision, setCriticalCommitTracker, renameAccount, setAccountSubscription, refreshAccount, prepareLogin, loginStatus, cancelLogin, RemovalPreview } from './accounts';
 import { antigravityLogin } from './antigravity-login';
 import { antigravityAgent } from './agents/antigravity';
-import { withDashboardNativeSnapshot } from './antigravity-native';
+import { withDashboardNativeSnapshot, withNativeReadSnapshot } from './antigravity-native';
 import { withStoreLock } from './store';
 import { codexLogin } from './codex-login';
 import { runningClients, quitClients, openClients } from './clients';
 import { exportBackup, parseBackup, parseCredentials, isEncryptedBackup, installBackup, ParsedBackup, BackupItem, previewCredentialUpdate, installCredentialUpdate } from './backup';
-import { CredentialBatch, editableBackup, parseCredentialBatch, installCredentialBatch } from './credential-import';
+import { CredentialBatch, classifyBackup, editableBackup, parseCredentialBatch, installCredentialBatch } from './credential-import';
 import type { CredentialUpdateTarget } from './accounts';
 import { atomicWrite } from './utils';
 import { readSettings, saveSettings } from './settings';
@@ -26,11 +26,15 @@ import { createTrayPanel, type TraySnapshot, type WindowCommand } from './tray-m
 import { initializeDiagnostics, runDiagnostic, resultDiagnostic, stepDiagnostic, exportDiagnostics, sourceDiagnosticVersion } from './diagnostics';
 import type { StatusResult } from './agents/base';
 const deletePreviews = new Map<string, { id: string; preview: RemovalPreview; expires: number }>();
-let pendingImport: { id: string; parsed?: ParsedBackup; encrypted?: Buffer; target?: CredentialUpdateTarget; batch?: CredentialBatch } | undefined;
+let pendingImport: { id: string; parsed?: ParsedBackup; encrypted?: Buffer; target?: CredentialUpdateTarget; batch?: CredentialBatch; archiveBatch?: CredentialBatch } | undefined;
 let importGeneration = 0;
 function beginImportPreview() {
+  requireOpenDraft();
   const generation = ++importGeneration, previous = pendingImport;
   return () => generation === importGeneration && previous === pendingImport;
+}
+function requireOpenDraft() {
+  if (quitGuard.isClosing()) throw new Error('正在准备退出 AgentSwitcher，请稍后重试');
 }
 function cancelImportPreview() {
   importGeneration++;
@@ -47,6 +51,7 @@ let updateMenu: ReturnType<typeof installApplicationMenu> | undefined;
 let pendingTrayCommand: WindowCommand | undefined;
 const pendingRefresh = new Set<NonNullable<TraySnapshot['selectedAgent']>>();
 let appUpdates: AppUpdates | undefined;
+let waitingToQuit = false;
 const projectUrl = 'https://github.com/xjzc-mt/agent-switcher';
 const rendererFile = path.join(__dirname, '..', 'renderer', 'index.html');
 const loginManagers = new Map([['codex', codexLogin], ['agy', antigravityLogin]]);
@@ -74,16 +79,24 @@ const quitGuard = createQuitGuard({
     ].filter(Boolean).join('\n');
     const options = { type: 'question' as const, buttons: ['继续使用', '退出 AgentSwitcher'], defaultId: 0, cancelId: 0,
       message: '退出 AgentSwitcher 前还有未完成的操作', detail };
-    const result = mainWindow ? await dialog.showMessageBox(mainWindow, options) : await dialog.showMessageBox(options);
-    return result.response === 1;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      revealMainWindow();
+      app.focus({ steal: true });
+      return (await dialog.showMessageBox(mainWindow, options)).response === 1;
+    }
+    return (await dialog.showMessageBox(options)).response === 1;
   },
   cleanup: async () => {
     await Promise.all([...loginManagers.values()].map(login => login.cancel()));
     cancelImportPreview();
   },
-  quit: () => app.quit(),
+  quit: () => { if (quitGuard.canQuit()) setImmediate(() => app.quit()); else app.quit(); },
+  quitResetMs: 1500,
   onError: error => dialog.showErrorBox('暂时无法退出 AgentSwitcher', error.message),
-  onWaiting: waiting => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('app-quit-state', { waiting }); },
+  onWaiting: waiting => {
+    waitingToQuit = waiting;
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('app-quit-state', { waiting });
+  },
 });
 setCriticalCommitTracker(quitGuard.trackCritical, quitGuard.run);
 // ── Window ───────────────────────────────────────────────────────────────────
@@ -120,6 +133,7 @@ function createWindow(show = true) {
   });
   mainWindow.webContents.on('did-finish-load', () => {
     publishVisibility();
+    mainWindow?.webContents.send('app-quit-state', { waiting: waitingToQuit });
     if (pendingQuotaPlatform || mainWindow?.isFocused()) mainWindow?.webContents.send('quota-open', pendingQuotaPlatform);
     pendingQuotaPlatform = undefined;
   });
@@ -130,7 +144,7 @@ function createWindow(show = true) {
       if (!quitGuard.canQuit()) event.preventDefault();
     } else if (process.platform === 'darwin') {
       event.preventDefault();
-      if (!(trayReady && traySnapshot?.menu?.blocked) && !hasWindowDrafts()) mainWindow?.hide();
+      if (!(trayReady && traySnapshot?.menu?.blocked) && !hasWindowDrafts() && !appUpdates?.isDownloading()) mainWindow?.hide();
     }
   });
   mainWindow.on('closed', () => {
@@ -166,6 +180,12 @@ function revealMainWindow() {
 }
 
 function dispatchTrayCommand(command: WindowCommand) {
+  if (command.action === 'open' && !quitGuard.canQuit()) {
+    const win = mainWindow ?? createWindow(true);
+    if (win.webContents.isCrashed()) win.webContents.reload();
+    revealMainWindow();
+    return;
+  }
   if (quitGuard.isClosing()) {
     if (command.action === 'switch' && command.request) trayPanel?.replySwitch(command.request, { error: '正在准备退出 AgentSwitcher' });
     return;
@@ -265,16 +285,16 @@ app.on('window-all-closed', () => {
 app.on('before-quit', event => {
   if (!app.isReady() || quitGuard.canQuit()) return;
   event.preventDefault();
+  if (!quitGuard.isClosing()) importGeneration++; // Discard late picker results while retaining any confirmed preview.
   void quitGuard.finishQuit();
 });
-app.on('will-quit', () => appUpdates?.stop());
+app.on('will-quit', () => { quitGuard.markWillQuit(); appUpdates?.stop(); });
 
 
 // IPC validates its sender once; domain logic is shared with the CLI.
 const accountOperations = new Set([
-  'save-profile', 'update-from-login', 'delete-profile', 'rename-profile', 'use-profile',
-  'export-profiles', 'preview-import', 'unlock-import', 'preview-credentials',
-  'preview-credential-update', 'commit-import', 'commit-credential-update', 'launch-login', 'cancel-import', 'cancel-login',
+  'save-profile', 'update-from-login', 'delete-profile', 'rename-profile', 'set-profile-subscription', 'use-profile',
+  'export-profiles', 'commit-import', 'commit-credential-update', 'launch-login',
   'save-settings', 'restart-client',
 ]);
 function handle(channel: string, callback: (...args: any[]) => unknown) {
@@ -442,11 +462,12 @@ handle('delete-profile', async (id: string, name: string, options: { previewId: 
   }
   if (deletePreviews.get(key) === pending) deletePreviews.delete(key);
   // Do not discard an unsaved authorization when an obsolete removal fails.
-  try { await loginManagers.get(id)?.cancelIdentity(pending.preview.identity); }
+  try { await loginManagers.get(id)?.cancelRemovedProfile(name, pending.preview.identity, result.lastCopyRemoved); }
   catch { return { ...result, warning: '账号已移除；独立登录临时副本尚未清理，请关闭添加窗口或重启 AGS 后复查' }; }
   return result;
 });
 handle('rename-profile', (id: string, oldName: string, newName: string) => renameAccount(resolveAgent(id), oldName, newName));
+handle('set-profile-subscription', (id: string, name: string, subscription: unknown) => setAccountSubscription(resolveAgent(id), name, subscription));
 let pendingTraySwitch: { token: string; signature: string } | undefined;
 handle('use-profile', async (id: string, name: string, source?: string, decision?: { token: string; saveUnmanaged?: boolean }) => {
   const fromTray = source === 'tray';
@@ -480,12 +501,12 @@ handle('use-profile', async (id: string, name: string, source?: string, decision
     for (;;) {
       const { state, recheck } = await previewTraySwitch(agent, name);
       const clients = state.alreadySelected ? [] : await runningClients(id, { failClosed: native });
-      const { interrupted, unmanaged, migration } = state;
-      if (interrupted || unmanaged || migration || clients.length) {
-        const risks = { clients: [...new Set([...clients, ...closed])].sort(), unmanaged, migration, interrupted };
+      const { interrupted, unsaved, migration } = state;
+      if (interrupted || unsaved || migration || clients.length) {
+        const risks = { clients: [...new Set([...clients, ...closed])].sort(), unsaved, migration, interrupted };
         const signature = JSON.stringify([id, name, state, risks]);
         if (!decision || !previous || previous.token !== decision.token || previous.signature !== signature ||
-            (unmanaged && typeof decision.saveUnmanaged !== 'boolean')) {
+            (unsaved && typeof decision.saveUnmanaged !== 'boolean')) {
           const token = randomUUID();
           pendingTraySwitch = { token, signature };
           stepDiagnostic('confirm');
@@ -499,7 +520,7 @@ handle('use-profile', async (id: string, name: string, source?: string, decision
         await closeForSwitch(clients);
       }
       if (!interrupted) return useAccount(agent, name, {
-        expectedCurrentRevision: state.currentRevision, saveUnmanaged: unmanaged ? decision?.saveUnmanaged : undefined,
+        expectedCurrentRevision: state.currentRevision, expectedBackupNotice: unsaved, saveUnmanaged: unsaved ? decision?.saveUnmanaged : undefined,
         allowFileMigration: migration, recheckConfirmation: recheck,
       });
       await recoverSwitch(recheck);
@@ -522,19 +543,20 @@ handle('use-profile', async (id: string, name: string, source?: string, decision
       await recoverSwitch();
     }
 
-    const expectedCurrentRevision = clientSwitchRevision(agent);
+    const { expectedCurrentRevision, notice } = withNativeReadSnapshot(() => ({
+      expectedCurrentRevision: clientSwitchRevision(agent), notice: switchBackupNotice(agent, name),
+    }));
     let saveUnmanaged: boolean | undefined;
-    if (needsUnmanagedChoice(agent, name)) {
+    if (notice) {
       const { response } = await confirmSwitch({
-        type: 'question', buttons: ['取消', '不保存并切换', '保存后切换'], defaultId: 2, cancelId: 0,
-        message: '当前账号未保存在 AGS，是否先保存？',
-        detail: '包括曾从 AGS 移除的账号；只有选择保存才会加入账号池。不保存可能需要重新登录才能再次使用。',
+        type: 'question', buttons: ['取消', '不保存并切换', '保存后切换'], defaultId: notice.saveByDefault ? 2 : 0, cancelId: 0,
+        message: '切换前保存这些登录？', detail: notice.detail,
       });
       if (response === 0) return { canceled: true };
       saveUnmanaged = response === 2;
     }
     const prepared = native ? await prepareSwitchTarget(agent, name, expectedCurrentRevision) : undefined;
-    if (prepared?.alreadySelected) return { ok: true, files: [], warnings: [] };
+    if (prepared?.alreadySelected) return { ok: true, files: [], warnings: prepared.warnings };
     const clients = await runningClients(id, { failClosed: native });
     const allowFileMigration = !!prepared && agent.needsFileMigration?.(prepared.target[agent.authFiles[0]]) === true;
     if (clients.length || allowFileMigration) {
@@ -551,7 +573,7 @@ handle('use-profile', async (id: string, name: string, source?: string, decision
       if (response !== 1) return { canceled: true };
       if (clients.length) await closeForSwitch(clients);
     }
-    return useAccount(agent, name, { saveUnmanaged, expectedCurrentRevision, allowFileMigration });
+    return useAccount(agent, name, { saveUnmanaged, expectedBackupNotice: notice, expectedCurrentRevision, allowFileMigration });
   }
   let result;
   try { result = fromTray ? await switchFromTray() : await switchFromWindow(); }
@@ -608,8 +630,9 @@ function importPreview(parsed: ParsedBackup, current: () => boolean) {
   if (!current()) return { canceled: true };
   const batch = editableBackup(parsed);
   if (batch) return batchPreview(batch);
-  pendingImport = {id:randomUUID(),parsed};
-  return {id:pendingImport.id,items:parsed.items,skippedProfiles:parsed.skippedProfiles};
+  const archiveBatch = classifyBackup(parsed);
+  pendingImport = { id: randomUUID(), parsed, archiveBatch };
+  return { id: pendingImport.id, items: archiveBatch.items, skippedProfiles: parsed.skippedProfiles };
 }
 handle('preview-import', async (kind = 'backup', agent?: string) => {
   if (kind === 'credentials') {
@@ -634,7 +657,7 @@ handle('preview-import', async (kind = 'backup', agent?: string) => {
     title: '导入账号或备份', properties: ['openFile'],
     filters: [{ name: '账号备份', extensions: ['ags', 'zip'] }],
   });
-  if (canceled || !filePaths[0]) return { canceled: true };
+  if (!current() || canceled || !filePaths[0]) return { canceled: true };
   if ((await fs.promises.stat(filePaths[0])).size > 32 * 1024 * 1024) throw new Error('文件过大');
   const data = await fs.promises.readFile(filePaths[0]);
   if (!current()) return { canceled: true };
@@ -647,8 +670,8 @@ handle('preview-import', async (kind = 'backup', agent?: string) => {
 });
 handle('unlock-import', async (id: string, password: string) => {
   if (!pendingImport?.encrypted || pendingImport.id !== id) throw new Error('请重新选择备份文件');
-  const pending = pendingImport;
-  return importPreview(await parseBackup(pending.encrypted!, password), () => pendingImport === pending);
+  const current = beginImportPreview();
+  return importPreview(await parseBackup(pendingImport.encrypted, password), current);
 });
 handle('preview-credentials', async (text: string, id: string) => {
   resolveAgent(id);
@@ -662,7 +685,17 @@ handle('preview-credentials', async (text: string, id: string) => {
 handle('commit-import', async (id: string, keys: string[], names?: Record<string, string>) => {
   const pending = pendingImport;
   if (!pending || pending.id !== id || pending.target || (!pending.batch && !pending.parsed)) throw new Error('请重新选择备份文件');
-  const result = pending.batch ? await installCredentialBatch(pending.batch, keys, names || {}) : await installBackup(pending.parsed!, keys);
+  let result;
+  if (pending.batch) {
+    result = await installCredentialBatch(pending.batch, keys, names || {});
+  } else {
+    const classified = pending.archiveBatch;
+    const previewSkipped = classified
+      ? classified.items.filter(item => item.state === 'duplicate' && !keys.includes(item.key)).map(item => ({ key: item.key, existing: item.duplicate!.key }))
+      : [];
+    const installed = keys.length ? await installBackup(pending.parsed!, keys, undefined, classified?.updates, classified?.plan) : { imported: [], skipped: [] };
+    result = { ...installed, skipped: [...previewSkipped, ...installed.skipped] };
+  }
   if (pendingImport === pending) pendingImport = undefined;
   return { ok: true, ...result };
 });
@@ -674,7 +707,7 @@ handle('preview-credential-update', async (id: string, name: string, text?: stri
     const { filePaths, canceled } = await dialog.showOpenDialog(mainWindow!, {
       title: '选择新的账号凭据', properties: ['openFile'], filters: [{ name: '客户端凭据', extensions: ['json'] }],
     });
-    if (canceled || !filePaths[0]) return { canceled: true };
+    if (!current() || canceled || !filePaths[0]) return { canceled: true };
     if ((await fs.promises.stat(filePaths[0])).size > 1024 * 1024) throw new Error('凭据文件过大');
     data = await fs.promises.readFile(filePaths[0]);
   } else {
@@ -694,8 +727,9 @@ handle('commit-credential-update', async (id: string) => {
   if (pendingImport === pending) pendingImport = undefined;
   return result;
 });
-handle('cancel-import', cancelImportPreview);
+handle('cancel-import', () => { requireOpenDraft(); cancelImportPreview(); });
 handle('cancel-login', async (id?: string) => {
+  requireOpenDraft();
   for (const agent of id ? [resolveAgent(id)] : ALL_AGENTS) {
     const login = loginManagers.get(agent.id);
     if (login) await login.cancel(); else cancelLogin(agent);

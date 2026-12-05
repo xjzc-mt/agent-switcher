@@ -34,20 +34,21 @@ export interface StatusResult {
   refreshFailures?: number;
   spareActivity?: { activeRounds: number; unchangedRounds: number };
   fetchedAt?: string;
+  paidAt?: string;
   creditActivity?: { lastDecreaseAt: string; previousBalance: string; currentBalance: string };
   credentialRevision?: string;
-  stagedReplacement?: boolean;
+  planUnconfirmed?: boolean;
   authFailure?: 'refresh-revoked' | 'refresh-reused' | 'refresh-expired' | 'refresh-invalid' | 'authentication-rejected' | 'account-unavailable' | 'quota-recovery-required';
 }
 export interface Identity { id: string; email?: string }
 export type CredentialFiles = Record<string, Buffer | null>;
-export interface AuxiliaryCredential { identity: Identity; files: Record<string, Buffer | null> }
+export interface AuxiliaryCredential { source: string; identity: Identity; files: Record<string, Buffer | null> }
 export type CredentialTracker = <T>(work: () => Promise<T>) => Promise<T>;
 export interface QueryOptions {
-  expectedEmail?: string; allowRefresh?: boolean; renewRejectedBearer?: boolean; verifyTarget?: Buffer | null;
+  expectedEmail?: string; allowRefresh?: boolean; renewRejectedBearer?: boolean;
   quotaCopies?: Buffer[]; allowUndatedBearer?: boolean; reportRejectedBearer?: boolean; withSharedRenewal?: CredentialTracker;
 }
-export interface CredentialQuery { status: StatusResult; rotated?: Buffer; temporaryDirectory?: string; verifiedReplacement?: boolean; waitingForClient?: boolean }
+export interface CredentialQuery { status: StatusResult; rotated?: Buffer; temporaryDirectory?: string; waitingForClient?: boolean }
 export interface LiveMutationJournal {
   hasMutations(): boolean;
   beginWrite?(appliedRevision?: string): void;
@@ -99,8 +100,10 @@ export abstract class BaseAgent {
   identity(dir = this.homeDir, files?: CredentialFiles): Identity | undefined {
     return this.identityFromBytes((files ?? this.readCredentials(dir))[this.authFiles[0]], dir === this.homeDir);
   }
-  adoptRecoveredQuota?(output: Buffer): void;
+  subscriptionBilling?(_bytes: Buffer | null): { expiresAt?: string; monthly?: boolean; anchorDay?: number; plan?: string } | undefined;
+  subscriptionUntil?(_bytes: Buffer | null): string | undefined;
   canRecoverQuotaRotation?(original: Buffer, output: Buffer, registeredEmail?: string): boolean;
+  validateReplacement?(files: CredentialFiles): string | undefined;
   queryCredential?(original: Buffer | null, options?: QueryOptions): Promise<CredentialQuery>;
   // The caller holds the store lock; adapters own file/Keychain writes.
   commitQuery(dir: string, revision: string | undefined, query: CredentialQuery): StatusResult {
@@ -144,7 +147,6 @@ export abstract class BaseAgent {
   hasPendingSwitchCleanup(): boolean { return false; }
   recoverInterruptedSwitch?(): Promise<void> | void;
   switchFingerprint(): string | undefined { return undefined; }
-  canVerifyReplacement(_targetBytes: Buffer | null): boolean { return false; }
   createMutationJournal(): LiveMutationJournal {
     let mutated = false, completed = false, wasCorrupted = false;
     let previous: Record<string, Buffer | null> = {};

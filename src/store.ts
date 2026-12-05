@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { randomUUID } from 'crypto';
-import { atomicWrite, ensureDir, fingerprint, readJsonFile } from './utils';
+import { atomicWrite, ensureDir, fingerprint, readJsonFile, validCalendarDate } from './utils';
 import { tryClaimFileLock, withFileLock, releaseAtomicLock } from './file-lock';
 import type { StatusResult } from './agents/base';
 
@@ -20,16 +20,25 @@ export interface PendingCaseRename {
   hadLabel: boolean;
   oldLabel?: string;
 }
+export type AccountSubscription = { mode: 'date'; expiresAt: string } | { mode: 'perpetual' };
 export interface ProfileMeta {
   label?: string;
   plan?: string;
   quotaNote?: string;
   email?: string;
   savedAt?: string;
+  subscription?: AccountSubscription;
   /** Exact client generation that still needs the newly verified pool credential applied. */
   pendingLiveRevision?: string;
   snapshot?: StatusResult;
-  stagedCheck?: { revision: string; checkedAt: string; sourcesUnavailable?: boolean };
+}
+
+export function normalizeSubscription(value: unknown): AccountSubscription | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  if (raw.mode === 'perpetual') return { mode: 'perpetual' };
+  if (raw.mode === 'date' && validCalendarDate(raw.expiresAt)) return { mode: 'date', expiresAt: raw.expiresAt };
+  return undefined;
 }
 
 export const profileNameError: (name: string, portable?: boolean) => string = require('../renderer/profile-name.js');

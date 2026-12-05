@@ -60,9 +60,10 @@ export function snapshotForCredentials(status: StatusResult | undefined, revisio
     return status;
   }
   // Keep useful quota history and its colors, but recheck this credential version.
+  const hasPlan = Boolean(status.plan || status.quota?.plan);
   return { ...status, state: status.state === 'ok' ? 'ok' : 'unverified', authExpired: false,
     checkedAt: undefined, extra: undefined, authFailure: undefined, refreshConsumed: undefined, consumedRefreshFingerprint: undefined, refreshFailures: undefined,
-    creditActivity: undefined, spareActivity: undefined, credentialRevision: revision };
+    creditActivity: undefined, spareActivity: undefined, ...(hasPlan ? { planUnconfirmed: true } : {}), credentialRevision: revision };
 }
 
 export class CredentialChangedError extends Error {

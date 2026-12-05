@@ -47,6 +47,7 @@ contextBridge.exposeInMainWorld('api', {
   previewDeleteProfile: (id: string, name: string) => ipcRenderer.invoke('preview-delete-profile', id, name),
   deleteProfile: (id: string, name: string, options: { previewId: string; logout: boolean }) => ipcRenderer.invoke('delete-profile', id, name, options),
   renameProfile: (id: string, oldName: string, newName: string) => ipcRenderer.invoke('rename-profile', id, oldName, newName),
+  setProfileSubscription: (id: string, name: string, subscription: unknown) => ipcRenderer.invoke('set-profile-subscription', id, name, subscription),
   exportProfiles: (items: Array<{ agent: string; profile: string }>, password: string) => ipcRenderer.invoke('export-profiles', items, password),
   previewImport: (kind: string, agent?: string) => ipcRenderer.invoke('preview-import', kind, agent),
   unlockImport: (id: string, password: string) => ipcRenderer.invoke('unlock-import', id, password),

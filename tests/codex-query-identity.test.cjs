@@ -82,7 +82,6 @@ test('fresh access uses a read-only nonpending copy and rechecks the login befor
       assert.equal(allow, false);
       assert.equal(JSON.parse(fs.readFileSync(authFile)).tokens.refresh_token,'ags-refresh-disabled');
       assert.ok(!JSON.parse(fs.readFileSync(path.join(dir,'.ags-temporary-owner.json'))).pendingCommit);
-      if (process.platform !== 'win32') assert.equal(fs.statSync(authFile).mode & 0o777,0o400);
       if (outcome === 'ok') return live();
       if (outcome === 'outage') throw new Error('fixture rate service unavailable');
       if (outcome === 'pool-changed') atomicWrite(file, successor);
@@ -142,139 +141,8 @@ test('Windows file login honors effective storage and keeps unidentified live cr
     queries++; return live();
   };
   assert.equal((await accounts.refreshAccount(agent,'windows-backup',true)).state,'ok');
-  atomicWrite(saved+'.pending',signed('windows-candidate'));
-  assert.equal((await accounts.refreshAccount(agent,'windows-backup',true)).stagedReplacement,true);
   assert.equal(queries,1);
   assert.deepEqual(readCredentialFile(saved),bytes); assert.deepEqual(fs.readFileSync(file),bytes);
-  assert.deepEqual(readCredentialFile(saved+'.pending'),signed('windows-candidate'));
-});
-
-test('an opaque pair binds only the issuer identity proven by its own refresh, under the original card revision', async () => {
-  const agent = fixtureAgent('opaque'), old = auth({access_token:'old-access',refresh_token:'original-lineage'});
-  const target = profile('bind');
-  atomicWrite(target, old);
-  store.writeProfileMeta('codex','bind',{label:'keep',email});
-  const visited = [];
-  agent.queryLiveRpc = async (home,allowRefresh,forceRefresh) => {
-    visited.push([allowRefresh,forceRefresh]);
-    const file=path.join(home,'auth.json'), input=JSON.parse(fs.readFileSync(file));
-    if (forceRefresh) {
-      assert.equal(input.tokens.refresh_token,'original-lineage');
-      const updated=JSON.parse(signed('new-lineage'));
-      updated.tokens.account_id=input.tokens.account_id;
-      atomicWrite(file,JSON.stringify(updated));
-      throw new Error('temporary selector unresolved');
-    }
-    assert.equal(input.tokens.account_id,workspace);
-    assert.equal(input.tokens.refresh_token,'ags-refresh-disabled');
-    return live();
-  };
-  const result=await accounts.refreshAccount(agent,'bind',true);
-  assert.equal(result.state,'ok',result.extra);
-  assert.deepEqual(visited,[[true,true],[false,undefined]]);
-  assert.deepEqual(readCredentialFile(target),signed('new-lineage'));
-  assert.equal(store.readProfileMeta('codex','bind').label,'keep');
-});
-
-test('a registered subject without a workspace acquires only the same user’s issued workspace', async () => {
-  const original = auth({id_token:accessToken(undefined,sub,email), access_token:accessToken(undefined,sub,email), refresh_token:'before'});
-  for (const user of [sub,'other-member']) {
-    const agent=fixtureAgent('no-workspace-'+user);
-    let consumed=0, retained;
-    agent.queryLiveRpc=async (home,allow,force)=>{
-      if (force) {
-        consumed++;
-        retained=home;
-        atomicWrite(path.join(home,'auth.json'),signed('after',user));
-      }
-      return live();
-    };
-    const busy=await agent.queryCredential(original,{allowRefresh:false});
-    assert.equal(busy.status.state,'unverified');
-    const result=await agent.queryCredential(original);
-    assert.equal(consumed,1);
-    if (user===sub) {
-      assert.equal(result.status.state,'ok',result.status.extra);
-      assert.equal(JSON.parse(result.rotated).tokens.account_id,workspace);
-      const again=await agent.queryCredential(result.rotated);
-      assert.equal(again.status.state,'ok');
-      assert.equal(consumed,1);
-    } else {
-      assert.equal(result.status.refreshConsumed,true);
-      assert.equal(result.rotated,undefined);
-      assert.ok(result.status.extra.includes(retained));
-    }
-    releaseTemporaryCredentials(retained);
-  }
-});
-
-test('opaque binding rejects a wrong registered user, wrong workspace, echo and unsupported issuer claims', async () => {
-  for (const kind of ['wrong user','wrong workspace','echo','no issued workspace']) {
-    const agent=fixtureAgent(kind), target=profile(kind);
-    const old=auth({account_id:workspace,access_token:'opaque',refresh_token:'old'});
-    atomicWrite(target,old);
-    store.writeProfileMeta('codex',kind,{email});
-    let directory;
-    agent.queryLiveRpc=async home=>{
-      directory=home;
-      if (kind !== 'echo') {
-        const rotated=JSON.parse(signed('new',sub,kind==='wrong user'?'other@example.test':email,kind==='wrong workspace'?'other-team':workspace));
-        if (kind==='no issued workspace') {
-          rotated.tokens.access_token='new-opaque';
-          rotated.tokens.id_token=accessToken(undefined,sub,email);
-        }
-        atomicWrite(path.join(home,'auth.json'),JSON.stringify(rotated));
-      }
-      return live();
-    };
-    const status=await accounts.refreshAccount(agent,kind,true);
-    assert.equal(status.state,kind==='echo'?'error':'expired',kind);
-    assert.equal(!!status.refreshConsumed,kind!=='echo');
-    assert.equal(status.quota,undefined);
-    assert.deepEqual(readCredentialFile(target),old);
-    if (kind==='echo') assert.ok(!fs.existsSync(directory));
-    else {
-      assert.ok(status.extra.includes(directory),status.extra);
-      assert.ok(fs.existsSync(path.join(directory,'auth.json')));
-      releaseTemporaryCredentials(directory);
-    }
-  }
-});
-
-test('a known account accepts an opaque bearer issued with its fresh identity without repeating that exchange', async () => {
-  const agent=fixtureAgent('issued-opaque'), old=auth({
-    account_id:workspace,id_token:accessToken(workspace,sub,email),access_token:'old',refresh_token:'old',
-  });
-  const issued=auth({account_id:workspace,id_token:accessToken(workspace,sub,email,'new'),access_token:'issued opaque bearer',refresh_token:'new'});
-  let exchanges=0;
-  agent.queryLiveRpc=async (home,allow,force)=>{
-    if (force) { exchanges++; atomicWrite(path.join(home,'auth.json'),issued); }
-    return live(email.toUpperCase());
-  };
-  const first=await agent.queryCredential(old);
-  assert.equal(first.status.state,'ok',first.status.extra);
-  assert.deepEqual(first.rotated,issued);
-  releaseTemporaryCredentials(first.temporaryDirectory);
-  assert.equal((await agent.queryCredential(issued,{allowRefresh:false})).status.state,'ok');
-  assert.equal(exchanges,1);
-});
-
-test('quota failure after an authenticated first binding saves the successor without attributing new quota', async () => {
-  const agent=fixtureAgent('quota-outage'), target=profile('after-outage');
-  atomicWrite(target,auth({account_id:workspace,refresh_token:'consumed',access_token:'opaque'}));
-  store.writeProfileMeta('codex','after-outage',{email});
-  const next=auth({account_id:workspace,id_token:accessToken(workspace,sub,email),access_token:'issuer-opaque',refresh_token:'usable'});
-  agent.queryLiveRpc=async (home,allow,force)=>{
-    assert.equal(force,true);
-    atomicWrite(path.join(home,'auth.json'),next);
-    throw new Error('fixture quota endpoint unavailable');
-  };
-  const status=await accounts.refreshAccount(agent,'after-outage',true);
-  assert.equal(status.state,'error');
-  assert.equal(status.quota,undefined);
-  assert.deepEqual(readCredentialFile(target),next);
-  agent.queryLiveRpc=async (home,allow,force)=>{assert.ok(!force); return live();};
-  assert.equal((await agent.queryCredential(next,{allowRefresh:false})).status.state,'ok');
 });
 
 test('a normal RPC can fail after the CLI already persisted a matching newly issued opaque pair', async () => {
@@ -298,8 +166,6 @@ test('normal quota checks reject conflicting claims and RPC returns, including a
   const mismatched=JSON.parse(old); mismatched.tokens.access_token=accessToken(workspace,'different-user',foreign);
   agent.queryLiveRpc=async()=>assert.fail('conflicting input must stop before RPC');
   assert.equal((await agent.queryCredential(Buffer.from(JSON.stringify(mismatched)))).status.state,'error');
-  const wrongSub=JSON.parse(old); wrongSub.tokens.access_token=accessToken(workspace,undefined,email);
-  assert.equal((await agent.queryCredential(Buffer.from(JSON.stringify(wrongSub)),{allowRefresh:false})).status.state,'unverified');
   for (const allowRefresh of [false,true]) {
     agent.queryLiveRpc=async()=>live(foreign);
     const query=await agent.queryCredential(old,{allowRefresh});

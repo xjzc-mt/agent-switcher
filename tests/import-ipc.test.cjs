@@ -21,7 +21,7 @@ const app = {
     return prevented;
   },
 };
-let selectedFile,selectedFiles,lastDialogOptions,copiedText;
+let selectedFile,selectedFiles,lastDialogOptions,copiedText,openFilePicker;
 const load = Module._load;
 Module._load = function (name, ...args) {
   if (name === 'electron') return {
@@ -30,8 +30,8 @@ Module._load = function (name, ...args) {
     clipboard: { writeText: text => { copiedText = text; } },
     shell: { openExternal: async url => { openedUrls.push(url); } },
     dialog: {
-      showOpenDialog: async (_window,options) => {lastDialogOptions=options;const files=selectedFiles|| (selectedFile?[selectedFile]:[]);return {filePaths:files,canceled:!files.length};},
-      showMessageBox: async (...args) => { confirmations.push(args.at(-1)); return { response: confirmationResponse }; },
+      showOpenDialog: async (_window,options) => {lastDialogOptions=options;if(openFilePicker)return openFilePicker;const files=selectedFiles|| (selectedFile?[selectedFile]:[]);return {filePaths:files,canceled:!files.length};},
+      showMessageBox: async (...args) => { confirmations.push(args.at(-1)); return { response: confirmationResponse ?? args.at(-1).defaultId }; },
       showErrorBox: (title, message) => { quitErrors.push({ title, message }); },
     },
   };
@@ -154,7 +154,7 @@ test('Desktop-only Antigravity restores backups; GUI use-profile invalidates sta
     t.mock.method(agyAgent, 'recoverInterruptedSwitch', async () => { interrupted = false; });
     const traySwitch = decision => invoke('use-profile', 'agy', 'AGY-LONG', 'tray', decision);
     const initial = (await traySwitch()).confirmation;
-    assert.deepEqual(initial, { token: initial.token, clients: ['Antigravity'], interrupted: true, unmanaged: false, migration: false });
+    assert.deepEqual(initial, { token: initial.token, clients: ['Antigravity'], interrupted: true, unsaved: undefined, migration: false });
     assert.equal(interrupted, true);
     assert.deepEqual(desktopActions, []);
     const unmanaged = makeTok('unsaved@example.test');
@@ -166,7 +166,7 @@ test('Desktop-only Antigravity restores backups; GUI use-profile invalidates sta
     assert.equal(interrupted, true);
     assert.deepEqual(desktopActions, []);
     const next = (await traySwitch({ token: renewed.token })).confirmation;
-    assert.deepEqual(next, { token: next.token, clients: ['Antigravity'], interrupted: false, unmanaged: true, migration: true });
+    assert.deepEqual(next, { token: next.token, clients: ['Antigravity'], interrupted: false, unsaved: { detail: 'CLI 登录 unsaved@example.test 尚未保存。', saveByDefault: true }, migration: true });
     assert.deepEqual(desktopActions, ['quit', 'open']);
     assert.deepEqual(fs.readFileSync(cliPath), unmanaged);
     const poolBefore = store.listProfiles('agy');
@@ -215,9 +215,11 @@ test('Desktop-only Antigravity restores backups; GUI use-profile invalidates sta
 
     // User can now re-confirm cleanly on C:
     native.sharedAntigravitySessions = async () => [];
-    confirmationResponse = 2; // "保存后切换"
+    confirmationResponse = undefined; // accept the recommended action
     const r1Retry = await invoke('use-profile', 'agy', 'AGY-TARGET');
-    assert.equal(r1Retry.ok, true);
+    assert.equal(r1Retry.ok, true, r1Retry.error);
+    assert.equal(confirmations.at(-1).defaultId, 2);
+    assert.equal(confirmations.at(-1).detail, 'CLI 登录 cli-c@example.test 尚未保存。');
     assert.equal(fs.existsSync(cliPath), false);
     assert.equal(store.listProfiles('agy').some(p => agyAgent.identity(store.profileDir('agy', p))?.email === 'cli-c@example.test'), true);
 
@@ -283,6 +285,114 @@ test('actual import IPC selects encrypted file before password, supports retry a
   assert.deepEqual(store.listProfiles('codex'), ['source']);
   assert.equal(codexAgent.identity(),undefined);
   assert.equal((await invoke('commit-import',unlocked.id,[unlocked.items[0].key])).ok,false);
+
+  // Standard encrypted .ags archive with no comparable timestamps surfaces an opt-in update row.
+  const noTs = token => Buffer.from(JSON.stringify({
+    auth_mode: 'chatgpt',
+    tokens: { access_token: 'opaque-' + token, refresh_token: token, account_id: 'ws-nots', id_token: jwt({ sub: 'u-nots', email: 'nots@example.test' }) },
+  }));
+  atomicWrite(path.join(store.profileDir('codex', '无时间卡'), 'auth.json'), noTs('rt-remote'));
+  selectedFile = path.join(root, 'nots.ags');
+  atomicWrite(selectedFile, await backup.exportBackup([{ agent: 'codex', profile: '无时间卡' }], 'test-password'));
+  atomicWrite(path.join(store.profileDir('codex', '无时间卡'), 'auth.json'), noTs('rt-local'));
+  store.writeProfileMeta('codex', '无时间卡', { snapshot: { state: 'ok', available: true } });
+  const selNoTs = await invoke('preview-import', 'backup');
+  const previewNoTs = await invoke('unlock-import', selNoTs.id, 'test-password');
+  assert.equal(previewNoTs.items[0].state, 'update');
+  assert.equal(previewNoTs.items[0].profile, '无时间卡');
+  // Unchecking the update row keeps the local copy untouched.
+  const uncheckedNoTs = await invoke('commit-import', previewNoTs.id, []);
+  assert.equal(uncheckedNoTs.ok, true);
+  assert.equal(JSON.parse(readCredentialFile(path.join(store.profileDir('codex', '无时间卡'), 'auth.json'))).tokens.refresh_token, 'rt-local');
+  // Checking it updates the formal credential directly without creating .pending.
+  const selNoTs2 = await invoke('preview-import', 'backup');
+  const previewNoTs2 = await invoke('unlock-import', selNoTs2.id, 'test-password');
+  const checkedNoTs = await invoke('commit-import', previewNoTs2.id, [previewNoTs2.items[0].key]);
+  assert.deepEqual(checkedNoTs.updated, ['codex/无时间卡']);
+  assert.equal(JSON.parse(readCredentialFile(path.join(store.profileDir('codex', '无时间卡'), 'auth.json'))).tokens.refresh_token, 'rt-remote');
+  assert.equal(fs.existsSync(path.join(store.profileDir('codex', '无时间卡'), 'auth.json.pending')), false);
+
+  // Archive containing independent A and B logins reserves exact-name B regardless of entry order (both timed and untimed).
+  const codexLogin = (token, lastRefresh) => Buffer.from(JSON.stringify({
+    auth_mode: 'chatgpt', ...(lastRefresh ? { last_refresh: lastRefresh } : {}),
+    tokens: { access_token: 'access-' + token, refresh_token: token, account_id: 'ws-order', id_token: jwt({ sub: 'u-order', email: 'order@example.test' }) },
+  }));
+  for (const withTime of [true, false]) {
+    for (const order of [['A', 'B'], ['B', 'A']]) {
+      fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+      const zip = new (require('yazl').ZipFile)();
+      for (const name of order) {
+        const bytes = codexLogin('rt-' + name + '-remote', withTime ? '2026-11-02T00:00:00Z' : undefined);
+        zip.addBuffer(bytes, `codex/${name}/auth.json`);
+        zip.addBuffer(Buffer.from(JSON.stringify({ email: 'order@example.test' })), `codex/${name}/_meta.json`);
+      }
+      zip.end();
+      const archive = await backup.encryptBackup(await require('node:stream/consumers').buffer(zip.outputStream), 'test-password');
+      selectedFile = path.join(root, `order-${withTime}-${order.join('')}.ags`);
+      atomicWrite(selectedFile, archive);
+      atomicWrite(path.join(store.profileDir('codex', 'B'), 'auth.json'), codexLogin('rt-B-local', withTime ? '2026-11-01T00:00:00Z' : undefined));
+      store.writeProfileMeta('codex', 'B', { snapshot: { state: 'ok', available: true } });
+      const sel = await invoke('preview-import', 'backup');
+      const prev = await invoke('unlock-import', sel.id, 'test-password');
+      const itemA = prev.items.find(i => i.key === 'codex/A');
+      const itemB = prev.items.find(i => i.key === 'codex/B');
+      assert.equal(itemA.state, 'ready', `order=${order} withTime=${withTime}`);
+      assert.equal(itemB.state, 'update', `order=${order} withTime=${withTime}`);
+      assert.equal(itemB.profile, 'B');
+      const onlyB = await invoke('commit-import', prev.id, [itemB.key]);
+      assert.deepEqual(onlyB.updated, ['codex/B']);
+      assert.deepEqual(store.listProfiles('codex'), ['B']);
+      assert.equal(JSON.parse(readCredentialFile(path.join(store.profileDir('codex', 'B'), 'auth.json'))).tokens.refresh_token, 'rt-B-remote');
+
+      // Selecting only A (unchecking B) installs A as an independent card without touching local B.
+      atomicWrite(path.join(store.profileDir('codex', 'B'), 'auth.json'), codexLogin('rt-B-local', withTime ? '2026-11-01T00:00:00Z' : undefined));
+      const selOnlyA = await invoke('preview-import', 'backup');
+      const prevOnlyA = await invoke('unlock-import', selOnlyA.id, 'test-password');
+      const onlyA = await invoke('commit-import', prevOnlyA.id, ['codex/A']);
+      assert.deepEqual(onlyA.imported, ['codex/A']);
+      assert.deepEqual(new Set(store.listProfiles('codex')), new Set(['A', 'B']));
+      assert.equal(fs.existsSync(path.join(store.profileDir('codex', 'B'), 'auth.json.pending')), false);
+    }
+  }
+
+  // Antigravity archive full selection merges freshest same-grant bearer from backup-1 while single selection respects the older card.
+  fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+  const agy = require('../dist/agents/antigravity').antigravityAgent;
+  const agyTok = (access, expiry) => Buffer.from(JSON.stringify({
+    auth_method: 'consumer', id_token_email: 'merge@example.test',
+    token: { access_token: access, refresh_token: 'rt-agy-merge', expiry },
+  }));
+  const agyZip = new (require('yazl').ZipFile)();
+  for (const [name, bytes] of [['个人-Pro', agyTok('access-nov1', '2026-11-01T00:00:00Z')], ['backup-1', agyTok('access-dec5', '2026-12-05T00:00:00Z')]]) {
+    agyZip.addBuffer(bytes, `agy/${name}/${agy.authFiles[0]}`);
+    agyZip.addBuffer(Buffer.from(JSON.stringify({ email: 'merge@example.test' })), `agy/${name}/_meta.json`);
+  }
+  agyZip.end();
+  selectedFile = path.join(root, 'agy-merge.ags');
+  atomicWrite(selectedFile, await backup.encryptBackup(await require('node:stream/consumers').buffer(agyZip.outputStream), 'test-password'));
+  const selAll = await invoke('preview-import', 'backup');
+  const prevAll = await invoke('unlock-import', selAll.id, 'test-password');
+  assert.deepEqual(prevAll.items.map(i => i.state), ['ready', 'ready']);
+  const fullRes = await invoke('commit-import', prevAll.id, prevAll.items.map(i => i.key));
+  assert.deepEqual(fullRes.imported, ['agy/个人-Pro']);
+  assert.equal(JSON.parse(readCredentialFile(path.join(store.profileDir('agy', '个人-Pro'), agy.authFiles[0]))).token.access_token, 'access-dec5');
+
+  fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+  const selOne = await invoke('preview-import', 'backup');
+  const prevOne = await invoke('unlock-import', selOne.id, 'test-password');
+  const formalItem = prevOne.items.find(i => i.key === 'agy/个人-Pro');
+  const singleRes = await invoke('commit-import', prevOne.id, [formalItem.key]);
+  assert.deepEqual(singleRes.imported, ['agy/个人-Pro']);
+  assert.equal(JSON.parse(readCredentialFile(path.join(store.profileDir('agy', '个人-Pro'), agy.authFiles[0]))).token.access_token, 'access-nov1');
+
+  // Non-empty pool with older formal card (Oct 1): full selection updates directly to Dec 5.
+  atomicWrite(path.join(store.profileDir('agy', '个人-Pro'), agy.authFiles[0]), agyTok('access-oct1', '2026-10-01T00:00:00Z'));
+  const selPoolAll = await invoke('preview-import', 'backup');
+  const prevPoolAll = await invoke('unlock-import', selPoolAll.id, 'test-password');
+  assert.deepEqual(prevPoolAll.items.map(i => i.state), ['update', 'update']);
+  const poolAllRes = await invoke('commit-import', prevPoolAll.id, prevPoolAll.items.map(i => i.key));
+  assert.deepEqual(poolAllRes.updated, ['agy/个人-Pro']);
+  assert.equal(JSON.parse(readCredentialFile(path.join(store.profileDir('agy', '个人-Pro'), agy.authFiles[0]))).token.access_token, 'access-dec5');
 });
 
 test('truncated encrypted files report corruption rather than asking for a password again', async () => {
@@ -306,9 +416,11 @@ test('credential update IPC cancels file previews and binds pasted candidates to
   assert.equal(pasted.updating,true);assert.equal(pasted.profile,'expired-target');
   assert.equal((await invoke('commit-import',pasted.id,[pasted.items[0].key])).ok,false);
   assert.equal((await invoke('commit-credential-update',pasted.id)).ok,true);
-  // Staged in .pending, original auth.json untouched until verified!
-  assert.equal(JSON.parse(readCredentialFile(path.join(dir,'auth.json'))).tokens.refresh_token,'old');
-  assert.equal(JSON.parse(readCredentialFile(path.join(dir,'auth.json.pending'))).tokens.refresh_token,'new');
+  // Direct atomic update writes auth.json immediately with no .pending file and clears expired state.
+  assert.equal(JSON.parse(readCredentialFile(path.join(dir,'auth.json'))).tokens.refresh_token,'new');
+  assert.equal(fs.existsSync(path.join(dir,'auth.json.pending')),false);
+  // Once updated, single-card update refuses re-preview unless marked expired again, and replay fails.
+  assert.equal((await invoke('preview-credential-update','codex','expired-target',credential('another'))).ok,false);
   assert.equal((await invoke('commit-credential-update',pasted.id)).ok,false);
 });
 
@@ -324,29 +436,976 @@ test('file and paste IPC share a multi-account preview and commit only selected 
     .map(value=>JSON.stringify(value)).join('\n');
   atomicWrite(file,document);
   selectedFiles=[file];
-  const preview=await invoke('preview-import','credentials','codex');
-  assert.deepEqual(lastDialogOptions.properties,['openFile']);
-  assert.ok(lastDialogOptions.filters[0].extensions.includes('jsonl'));
-  assert.equal(preview.kind,'credentials');
-  assert.deepEqual(preview.items.map(x=>x.state),['error','ready','ready','duplicate','update']);
-  assert.equal(preview.items[1].profile,'批量甲');
-  assert.equal(preview.items[0].sourceIndex,1);
-  assert.doesNotMatch(JSON.stringify(preview),/refresh_token|batch-0/);
-  const pasted=await invoke('preview-credentials',document,'codex');
-  assert.deepEqual(pasted.items.map(x=>[x.profile,x.state]),preview.items.map(x=>[x.profile,x.state]));
-  assert.equal((await invoke('commit-import',preview.id,[preview.items[1].key])).ok,false);
-  const key=pasted.items[2].key;
-  const update=pasted.items[4];
-  const result=await invoke('commit-import',pasted.id,[key,update.key],{[key]:'导入时命名',[update.key]:update.profile});
-  assert.deepEqual(result.updated,['codex/原名']);
-  assert.equal(JSON.parse(readCredentialFile(saved)).tokens.refresh_token,'previous');
-  assert.equal(JSON.parse(readCredentialFile(saved+'.pending')).tokens.refresh_token,expired.tokens.refresh_token);
-  assert.deepEqual(result.imported,['codex/导入时命名']);assert.equal(result.skipped.length,1);assert.equal(result.failed.length,1);
-  assert.equal(store.profileExists('codex','批量甲'),false);
-  assert.equal(codexAgent.identity(),undefined);
-  selectedFiles=[];assert.equal((await invoke('preview-import','credentials','codex')).canceled,true);
-  selectedFiles=[file,file];assert.equal((await invoke('preview-import','credentials','codex')).ok,false);
-  selectedFiles=undefined;
+  try {
+    const preview=await invoke('preview-import','credentials','codex');
+    assert.deepEqual(lastDialogOptions.properties,['openFile']);
+    assert.ok(lastDialogOptions.filters[0].extensions.includes('jsonl'));
+    assert.equal(preview.kind,'credentials');
+    assert.deepEqual(preview.items.map(x=>x.state),['error','ready','ready','duplicate','update']);
+    assert.equal(preview.items[1].profile,'批量甲');
+    assert.equal(preview.items[0].sourceIndex,1);
+    assert.doesNotMatch(JSON.stringify(preview),/refresh_token|batch-0/);
+    const pasted=await invoke('preview-credentials',document,'codex');
+    assert.deepEqual(pasted.items.map(x=>[x.profile,x.state]),preview.items.map(x=>[x.profile,x.state]));
+    assert.equal((await invoke('commit-import',preview.id,[preview.items[1].key])).ok,false);
+    const key=pasted.items[2].key;
+    const update=pasted.items[4];
+    const result=await invoke('commit-import',pasted.id,[key,update.key],{[key]:'导入时命名',[update.key]:update.profile});
+    assert.deepEqual(result.updated,['codex/原名']);
+    assert.equal(JSON.parse(readCredentialFile(saved)).tokens.refresh_token,expired.tokens.refresh_token);
+    assert.equal(fs.existsSync(saved+'.pending'),false);
+    assert.deepEqual(result.imported,['codex/导入时命名']);assert.equal(result.skipped.length,1);assert.equal(result.failed.length,1);
+    assert.equal(store.profileExists('codex','批量甲'),false);
+    assert.equal(codexAgent.identity(),undefined);
+    selectedFiles=[];assert.equal((await invoke('preview-import','credentials','codex')).canceled,true);
+    selectedFiles=[file,file];assert.equal((await invoke('preview-import','credentials','codex')).ok,false);
+  } finally {
+    selectedFiles=undefined;
+  }
+});
+
+test('archive preview targets match commit results across swapped grants, sole-card fallback, auto-backup promotion, and AGY backup-1 merges', async () => {
+  const yazl = require('yazl');
+  const { buffer } = require('node:stream/consumers');
+  const agy = require('../dist/agents/antigravity').antigravityAgent;
+  const agyFile = agy.authFiles[0];
+  const makeCodex = (rt, at, lastRefresh, owner) => Buffer.from(JSON.stringify({
+    auth_mode: 'chatgpt', ...(lastRefresh ? { last_refresh: lastRefresh } : {}),
+    tokens: {
+      account_id: 'ws-p1', access_token: at, refresh_token: rt, ...(owner ? { login_owner_id: owner } : {}),
+      id_token: jwt({ sub: 'u-p1', email: 'p1@example.test', 'https://api.openai.com/auth': { chatgpt_account_id: 'ws-p1', user_id: 'u-p1' } }),
+    },
+  }));
+  const makeAgy = (rt, at, expiry, email = 'p1@example.test') => Buffer.from(JSON.stringify({
+    auth_method: 'consumer', ...(email ? { id_token_email: email } : {}),
+    token: { access_token: at, refresh_token: rt, expiry },
+  }));
+  const makeZip = async (entries, pass = 'test-password') => {
+    const z = new yazl.ZipFile();
+    for (const { agent, name, bytes, email } of entries) {
+      const authName = agent === 'agy' ? agyFile : 'auth.json';
+      z.addBuffer(bytes, `${agent}/${name}/${authName}`);
+      if (email) z.addBuffer(Buffer.from(JSON.stringify({ email })), `${agent}/${name}/_meta.json`);
+    }
+    z.end();
+    return backup.encryptBackup(await buffer(z.outputStream), pass);
+  };
+  const unlockArchive = async (filePath, pass = 'test-password') => {
+    selectedFile = filePath;
+    const sel = await invoke('preview-import', 'backup');
+    return invoke('unlock-import', sel.id, pass);
+  };
+
+  try {
+    // 1. Source has independent A & B; target only has B holding A's old grant (Codex & Antigravity, both orders).
+    for (const kind of ['codex', 'agy']) {
+      for (const order of [['A', 'B'], ['B', 'A']]) {
+        const aBytes = kind === 'codex'
+          ? makeCodex('rt-A', 'at-A-day02', '2026-11-02T00:00:00Z', 'owner-A')
+          : makeAgy('rt-A', 'at-A-day02', '2026-11-02T00:00:00Z');
+        const bBytes = kind === 'codex'
+          ? makeCodex('rt-B', 'at-B-day05', '2026-11-05T00:00:00Z', 'owner-B')
+          : makeAgy('rt-B', 'at-B-day05', '2026-11-05T00:00:00Z');
+        const localB = kind === 'codex'
+          ? makeCodex('rt-A', 'at-A-day01', '2026-11-01T00:00:00Z', 'owner-A')
+          : makeAgy('rt-A', 'at-A-day01', '2026-11-01T00:00:00Z');
+        const archivePath = path.join(root, `swap-${kind}-${order.join('')}.ags`);
+        const rows = order.map(name => ({ agent: kind, name, bytes: name === 'A' ? aBytes : bBytes, email: 'p1@example.test' }));
+        atomicWrite(archivePath, await makeZip(rows));
+        const authName = kind === 'agy' ? agyFile : 'auth.json';
+
+        const resetPool = () => {
+          fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+          atomicWrite(path.join(store.profileDir(kind, 'B'), authName), localB);
+          store.writeProfileMeta(kind, 'B', { email: 'p1@example.test', snapshot: { state: 'ok', available: true } });
+        };
+
+        // Full select: restores A as new card and stages B update on B.
+        resetPool();
+        const prevAll = await unlockArchive(archivePath);
+        const itemA = prevAll.items.find(i => i.key === `${kind}/A`);
+        const itemB = prevAll.items.find(i => i.key === `${kind}/B`);
+        assert.equal(itemA.state, 'ready', `${kind} ${order} A should be ready`);
+        assert.equal(itemB.state, 'update', `${kind} ${order} B should be update`);
+        assert.equal(itemB.profile, 'B');
+        const resAll = await invoke('commit-import', prevAll.id, prevAll.items.map(i => i.key));
+        assert.deepEqual(resAll.imported, [`${kind}/A`]);
+        assert.deepEqual(resAll.updated, [`${kind}/B`]);
+        assert.deepEqual(store.listProfiles(kind).sort(), ['A', 'B']);
+        assert.equal(JSON.parse(readCredentialFile(path.join(store.profileDir(kind, 'B'), authName)))[kind === 'agy' ? 'token' : 'tokens'].refresh_token, 'rt-B');
+
+        // Only A: installs A independently without touching B.
+        resetPool();
+        const prevA = await unlockArchive(archivePath);
+        const resA = await invoke('commit-import', prevA.id, [`${kind}/A`]);
+        assert.deepEqual(resA.imported, [`${kind}/A`]);
+        assert.deepEqual(store.listProfiles(kind).sort(), ['A', 'B']);
+        assert.equal(JSON.parse(readCredentialFile(path.join(store.profileDir(kind, 'B'), authName)))[kind === 'agy' ? 'token' : 'tokens'].refresh_token, 'rt-A');
+
+        // Only B: updates B without adding A.
+        resetPool();
+        const prevB = await unlockArchive(archivePath);
+        const resB = await invoke('commit-import', prevB.id, [`${kind}/B`]);
+        assert.deepEqual(resB.updated, [`${kind}/B`]);
+        assert.deepEqual(store.listProfiles(kind), ['B']);
+      }
+    }
+
+    // 2a. Target has sole differently-named formal card C; archive has independent A & B; committing only B installs B cleanly.
+    const soleArchive = path.join(root, 'sole-ab.ags');
+    atomicWrite(soleArchive, await makeZip([
+      { agent: 'codex', name: 'A', bytes: makeCodex('rt-A', 'at-A', '2026-11-05T00:00:00Z', 'owner-A'), email: 'p1@example.test' },
+      { agent: 'codex', name: 'B', bytes: makeCodex('rt-B', 'at-B', '2026-11-06T00:00:00Z', 'owner-B'), email: 'p1@example.test' },
+    ]));
+    fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+    atomicWrite(path.join(store.profileDir('codex', 'C'), 'auth.json'), makeCodex('rt-C', 'at-C', '2026-11-01T00:00:00Z', 'owner-C'));
+    store.writeProfileMeta('codex', 'C', { email: 'p1@example.test', snapshot: { state: 'ok', available: true } });
+    const prevSoleC = await unlockArchive(soleArchive);
+    assert.equal(prevSoleC.items.find(i => i.key === 'codex/A').state, 'update');
+    assert.equal(prevSoleC.items.find(i => i.key === 'codex/A').profile, 'C');
+    assert.equal(prevSoleC.items.find(i => i.key === 'codex/B').state, 'ready');
+    const resOnlyB = await invoke('commit-import', prevSoleC.id, ['codex/B']);
+    assert.deepEqual(resOnlyB.imported, ['codex/B']);
+    assert.deepEqual(store.listProfiles('codex').sort(), ['B', 'C']);
+    assert.equal(fs.existsSync(path.join(store.profileDir('codex', 'C'), 'auth.json.pending')), false);
+
+    // 2b. Target has sole backup-1; archive has independent A & B; committing both promotes backup-1 once and installs second card without error.
+    fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+    atomicWrite(path.join(store.profileDir('codex', 'backup-1'), 'auth.json'), makeCodex('rt-bk', 'at-bk', '2026-11-01T00:00:00Z', 'owner-bk'));
+    store.writeProfileMeta('codex', 'backup-1', { email: 'p1@example.test', snapshot: { state: 'ok', available: true } });
+    const prevSoleBk = await unlockArchive(soleArchive);
+    const resBothBk = await invoke('commit-import', prevSoleBk.id, ['codex/A', 'codex/B']);
+    assert.equal(resBothBk.ok, true, resBothBk.error);
+    assert.deepEqual(store.listProfiles('codex').sort(), ['A', 'B']);
+
+    // 3. Antigravity archive has {工作(day05), backup-1(day15)} sharing grant-1 while local 工作 holds different grant-2 (days 01, 10, 20).
+    for (const [dWork, dBk] of [['05', '15'], ['15', '05']]) {
+      const agyArch = path.join(root, `agy-merge-${dWork}-${dBk}.ags`);
+      atomicWrite(agyArch, await makeZip([
+        { agent: 'agy', name: '工作', bytes: makeAgy('rt-g1', `at-day${dWork}`, `2026-12-${dWork}T00:00:00Z`), email: 'p1@example.test' },
+        { agent: 'agy', name: 'backup-1', bytes: makeAgy('rt-g1', `at-day${dBk}`, `2026-12-${dBk}T00:00:00Z`), email: 'p1@example.test' },
+      ]));
+      const olderKey = dWork === '05' ? 'agy/工作' : 'agy/backup-1';
+      const newerKey = dWork === '15' ? 'agy/工作' : 'agy/backup-1';
+      const seedWork = day => {
+        fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+        atomicWrite(path.join(store.profileDir('agy', '工作'), agyFile), makeAgy('rt-g2', `at-local-${day}`, `2026-12-${day}T00:00:00Z`));
+        store.writeProfileMeta('agy', '工作', { email: 'p1@example.test', snapshot: { state: 'ok', available: true } });
+      };
+
+      // Local day 01: full select updates day 15 on 工作; only olderKey updates day 05 on 工作.
+      seedWork('01');
+      let p = await unlockArchive(agyArch);
+      assert.deepEqual(p.items.map(i => [i.state, i.profile]), [['update', '工作'], ['update', '工作']]);
+      let r = await invoke('commit-import', p.id, p.items.map(i => i.key));
+      assert.deepEqual(r.updated, ['agy/工作']);
+      assert.deepEqual(store.listProfiles('agy'), ['工作']);
+      assert.equal(JSON.parse(readCredentialFile(path.join(store.profileDir('agy', '工作'), agyFile))).token.access_token, 'at-day15');
+
+      seedWork('01');
+      p = await unlockArchive(agyArch);
+      r = await invoke('commit-import', p.id, [olderKey]);
+      assert.deepEqual(r.updated, ['agy/工作']);
+      assert.deepEqual(store.listProfiles('agy'), ['工作']);
+      assert.equal(JSON.parse(readCredentialFile(path.join(store.profileDir('agy', '工作'), agyFile))).token.access_token, 'at-day05');
+
+      // Local day 10: day 05 is duplicate(older), day 15 is update; forced commit of olderKey protects local day 10 and never creates backup-1.
+      seedWork('10');
+      p = await unlockArchive(agyArch);
+      assert.equal(p.items.find(i => i.key === olderKey).state, 'duplicate');
+      assert.equal(p.items.find(i => i.key === olderKey).duplicate.reason, 'older');
+      assert.equal(p.items.find(i => i.key === newerKey).state, 'update');
+      r = await invoke('commit-import', p.id, [olderKey]);
+      assert.deepEqual(r.imported, []);
+      assert.equal(r.updated, undefined);
+      assert.deepEqual(store.listProfiles('agy'), ['工作']);
+      assert.equal(fs.existsSync(path.join(store.profileDir('agy', '工作'), agyFile + '.pending')), false);
+
+      // Local day 20 (newer than both): both duplicate(older), forced commit skips both without creating backup-1.
+      seedWork('20');
+      p = await unlockArchive(agyArch);
+      assert.deepEqual(p.items.map(i => [i.state, i.duplicate?.reason]), [['duplicate', 'older'], ['duplicate', 'older']]);
+      r = await invoke('commit-import', p.id, [newerKey]);
+      assert.deepEqual(r.imported, []);
+      assert.equal(r.updated, undefined);
+      assert.deepEqual(store.listProfiles('agy'), ['工作']);
+      assert.equal(fs.existsSync(path.join(store.profileDir('agy', '工作'), agyFile + '.pending')), false);
+    }
+  } finally {
+    selectedFile = undefined;
+    fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+  }
+});
+
+test('same-login multi-version imports pick the demonstrably newer credential regardless of order across JSON batches and Codex archives', async () => {
+  const yazl = require('yazl');
+  const { buffer } = require('node:stream/consumers');
+  const agy = require('../dist/agents/antigravity').antigravityAgent;
+  const agyFile = agy.authFiles[0];
+  const codexObj = (name, rt, day, owner = 'owner-same') => ({
+    name, auth_mode: 'chatgpt', last_refresh: `2026-12-${day}T00:00:00Z`,
+    tokens: {
+      account_id: 'ws-ver', access_token: `at-${day}`, refresh_token: rt, login_owner_id: owner,
+      id_token: jwt({ sub: 'u-ver', email: 'ver@example.test', 'https://api.openai.com/auth': { chatgpt_account_id: 'ws-ver', user_id: 'u-ver' } }),
+    },
+  });
+  const agyObj = (name, rt, day) => ({
+    name, auth_method: 'consumer', id_token_email: 'ver@example.test',
+    token: { access_token: `at-${day}`, refresh_token: rt, expiry: `2026-12-${day}T00:00:00Z` },
+  });
+
+  try {
+    // 1. Bulk JSON (Codex & Antigravity), both [day10, day15] and [day15, day10] orders.
+    for (const kind of ['codex', 'agy']) {
+      const authName = kind === 'agy' ? agyFile : 'auth.json';
+      const mk = (name, rt, day) => kind === 'codex' ? codexObj(name, rt, day) : agyObj(name, rt, day);
+      const readAt = p => {
+        const obj = JSON.parse(readCredentialFile(p));
+        return kind === 'codex' ? obj.tokens.access_token : obj.token.access_token;
+      };
+      for (const order of [['10', '15'], ['15', '10']]) {
+        const doc = order.map(d => JSON.stringify(mk(d === '10' ? '旧版' : '新版', 'rt-same', d))).join('\n');
+
+        // Empty pool -> installs day 15.
+        fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+        let prev = await invoke('preview-credentials', doc, kind);
+        const ready = prev.items.filter(i => i.state === 'ready');
+        assert.equal(ready.length, 1);
+        assert.equal(ready[0].profile, '新版');
+        assert.equal(prev.items.find(i => i.state === 'duplicate').duplicate.source, 'batch');
+        let res = await invoke('commit-import', prev.id, [ready[0].key], { [ready[0].key]: ready[0].profile });
+        assert.deepEqual(res.imported, [`${kind}/新版`]);
+        assert.equal(readAt(path.join(store.profileDir(kind, '新版'), authName)), 'at-15');
+
+        // Local older (day 01) -> stages day 15.
+        fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+        atomicWrite(path.join(store.profileDir(kind, '工作'), authName), JSON.stringify(mk('工作', 'rt-same', '01')));
+        store.writeProfileMeta(kind, '工作', { email: 'ver@example.test', snapshot: { state: 'ok', available: true } });
+        prev = await invoke('preview-credentials', doc, kind);
+        const upd = prev.items.filter(i => i.state === 'update');
+        assert.equal(upd.length, 1);
+        assert.equal(upd[0].profile, '工作');
+        res = await invoke('commit-import', prev.id, [upd[0].key], { [upd[0].key]: '工作' });
+        assert.deepEqual(res.updated, [`${kind}/工作`]);
+        assert.equal(readAt(path.join(store.profileDir(kind, '工作'), authName)), 'at-15');
+
+        // Local newer (day 20) -> both skipped as older.
+        fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+        atomicWrite(path.join(store.profileDir(kind, '工作'), authName), JSON.stringify(mk('工作', 'rt-same', '20')));
+        store.writeProfileMeta(kind, '工作', { email: 'ver@example.test', snapshot: { state: 'ok', available: true } });
+        prev = await invoke('preview-credentials', doc, kind);
+        assert.deepEqual(prev.items.map(i => [i.state, i.duplicate?.reason]), [['duplicate', 'older'], ['duplicate', 'older']]);
+      }
+    }
+
+    // 2. Codex encrypted archive with same-login two formal cards (rotated RT, same login_owner_id) and formal + backup-1.
+    for (const pair of [[['主号', '10'], ['副号', '15']], [['副号', '15'], ['主号', '10']], [['工作', '10'], ['backup-1', '15']], [['backup-1', '15'], ['工作', '10']]]) {
+      const z = new yazl.ZipFile();
+      for (const [name, day] of pair) {
+        z.addBuffer(Buffer.from(JSON.stringify(codexObj(name, `rt-${day}`, day, 'owner-codex'))), `codex/${name}/auth.json`);
+        z.addBuffer(Buffer.from(JSON.stringify({ email: 'ver@example.test' })), `codex/${name}/_meta.json`);
+      }
+      z.end();
+      selectedFile = path.join(root, `codex-ver-${pair[0][0]}-${pair[1][0]}.ags`);
+      atomicWrite(selectedFile, await backup.encryptBackup(await buffer(z.outputStream), 'test-password'));
+
+      // Empty pool full select -> single card carrying day 15 (formal name preferred over backup-1).
+      fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+      let sel = await invoke('preview-import', 'backup');
+      let prev = await invoke('unlock-import', sel.id, 'test-password');
+      let res = await invoke('commit-import', prev.id, prev.items.map(i => i.key));
+      assert.equal(res.imported.length, 1);
+      const installedName = res.imported[0].slice('codex/'.length);
+      assert.equal(installedName.startsWith('backup-'), false);
+      assert.equal(JSON.parse(readCredentialFile(path.join(store.profileDir('codex', installedName), 'auth.json'))).tokens.access_token, 'at-15');
+
+      // Single selection of the day 10 card installs day 10 without leaking unselected day 15.
+      const oldName = pair.find(([, d]) => d === '10')[0];
+      fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+      sel = await invoke('preview-import', 'backup');
+      prev = await invoke('unlock-import', sel.id, 'test-password');
+      res = await invoke('commit-import', prev.id, [`codex/${oldName}`]);
+      assert.deepEqual(res.imported, [`codex/${oldName}`]);
+      assert.equal(JSON.parse(readCredentialFile(path.join(store.profileDir('codex', oldName), 'auth.json'))).tokens.access_token, 'at-10');
+    }
+  } finally {
+    selectedFile = undefined;
+    fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+  }
+});
+
+test('legacy archive with unrelated invalid profile name allows merging same-target updates while still rejecting duplicate new names', async () => {
+  const yazl = require('yazl');
+  const { buffer } = require('node:stream/consumers');
+  const agy = require('../dist/agents/antigravity').antigravityAgent;
+  const agyFile = agy.authFiles[0];
+  const agyTok = (email, rt, at, day) => Buffer.from(JSON.stringify({
+    auth_method: 'consumer', id_token_email: email,
+    token: { access_token: at, refresh_token: rt, expiry: `2026-12-${day}T00:00:00Z` },
+  }));
+  const z = new yazl.ZipFile();
+  z.addBuffer(agyTok('other@example.test', 'rt-other', 'at-other', '05'), `agy/Lab:Old/${agyFile}`);
+  z.addBuffer(Buffer.from(JSON.stringify({ email: 'other@example.test' })), 'agy/Lab:Old/_meta.json');
+  z.addBuffer(agyTok('work@example.test', 'rt-g1', 'at-day05', '05'), `agy/工作/${agyFile}`);
+  z.addBuffer(Buffer.from(JSON.stringify({ email: 'work@example.test' })), 'agy/工作/_meta.json');
+  z.addBuffer(agyTok('work@example.test', 'rt-g1', 'at-day15', '15'), `agy/backup-1/${agyFile}`);
+  z.addBuffer(Buffer.from(JSON.stringify({ email: 'work@example.test' })), 'agy/backup-1/_meta.json');
+  z.end();
+  const legacyFile = path.join(root, 'legacy-invalid-name.ags');
+  atomicWrite(legacyFile, await backup.encryptBackup(await buffer(z.outputStream), 'test-password'));
+
+  const seedWork = () => {
+    fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+    atomicWrite(path.join(store.profileDir('agy', '工作'), agyFile), agyTok('work@example.test', 'rt-g2', 'at-local-01', '01'));
+    store.writeProfileMeta('agy', '工作', { email: 'work@example.test', snapshot: { state: 'ok', available: true } });
+  };
+  const openLegacy = async () => {
+    selectedFile = legacyFile;
+    const sel = await invoke('preview-import', 'backup');
+    return invoke('unlock-import', sel.id, 'test-password');
+  };
+
+  try {
+    // 1. Uncheck Lab:Old, commit both same-grant updates targeting 工作 -> merges and stages day 15 without duplicate-name error.
+    seedWork();
+    let prev = await openLegacy();
+    assert.equal(prev.kind, 'credentials');
+    assert.equal(prev.items.find(i => i.key === 'agy/Lab:Old').state, 'ready');
+    assert.equal(prev.items.find(i => i.key === 'agy/工作').state, 'update');
+    assert.equal(prev.items.find(i => i.key === 'agy/backup-1').state, 'update');
+    assert.equal(prev.items.find(i => i.key === 'agy/backup-1').profile, '工作');
+    assert.equal(prev.items.find(i => i.key === 'agy/backup-1').sourceProfile, 'backup-1');
+    let res = await invoke('commit-import', prev.id, ['agy/工作', 'agy/backup-1'], { 'agy/工作': '工作', 'agy/backup-1': '工作' });
+    assert.equal(res.ok, true, res.error);
+    assert.deepEqual(res.updated, ['agy/工作']);
+    assert.deepEqual(store.listProfiles('agy'), ['工作']);
+    assert.equal(JSON.parse(readCredentialFile(path.join(store.profileDir('agy', '工作'), agyFile))).token.access_token, 'at-day15');
+    assert.equal(fs.existsSync(path.join(store.profileDir('agy', '工作'), agyFile + '.pending')), false);
+
+    // 2. Single selection of 工作 updates day 05; single selection of backup-1 updates day 15.
+    for (const [key, expectedAt] of [['agy/工作', 'at-day05'], ['agy/backup-1', 'at-day15']]) {
+      seedWork();
+      prev = await openLegacy();
+      res = await invoke('commit-import', prev.id, [key], { [key]: '工作' });
+      assert.equal(res.ok, true, res.error);
+      assert.deepEqual(res.updated, ['agy/工作']);
+      assert.equal(JSON.parse(readCredentialFile(path.join(store.profileDir('agy', '工作'), agyFile))).token.access_token, expectedAt);
+    }
+
+    // 3. Negative guard: renaming the unrelated new card Lab:Old to collide with 工作 is still rejected.
+    seedWork();
+    prev = await openLegacy();
+    const dupErr = await invoke('commit-import', prev.id, ['agy/Lab:Old', 'agy/工作'], { 'agy/Lab:Old': '工作', 'agy/工作': '工作' });
+    assert.equal(dupErr.ok, false);
+    assert.match(dupErr.error, /重复/);
+  } finally {
+    selectedFile = undefined;
+    fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+  }
+});
+
+test('exact-name targets stay bound across same-login archives and dual-login JSON, single auto-backup selection updates in place, and historical AGY metadata restores newer CLI copies', async () => {
+  const yazl = require('yazl');
+  const { buffer } = require('node:stream/consumers');
+  const agy = require('../dist/agents/antigravity').antigravityAgent;
+  const agyFile = agy.authFiles[0];
+  const makeCodex = (rt, day, owner) => ({
+    auth_mode: 'chatgpt', last_refresh: `2026-12-${day}T00:00:00Z`,
+    tokens: {
+      account_id: 'ws-r5', access_token: `at-${rt}-${day}`, refresh_token: rt, ...(owner ? { login_owner_id: owner } : {}),
+      id_token: jwt({ sub: 'u-r5', email: 'r5@example.test', 'https://api.openai.com/auth': { chatgpt_account_id: 'ws-r5', user_id: 'u-r5' } }),
+    },
+  });
+  const makeAgy = (rt, day, email = 'r5@example.test') => ({
+    auth_method: 'consumer', ...(email ? { id_token_email: email } : {}),
+    token: { access_token: `at-${rt}-${day}`, refresh_token: rt, expiry: `2026-12-${day}T00:00:00Z` },
+  });
+  const makeZip = async entries => {
+    const z = new yazl.ZipFile();
+    for (const { agent, name, bytes, meta } of entries) {
+      z.addBuffer(bytes, `${agent}/${name}/${agent === 'agy' ? agyFile : 'auth.json'}`);
+      if (meta) z.addBuffer(Buffer.from(JSON.stringify(meta)), `${agent}/${name}/_meta.json`);
+    }
+    z.end();
+    return backup.encryptBackup(await buffer(z.outputStream), 'test-password');
+  };
+  const unlock = async filePath => {
+    selectedFile = filePath;
+    const sel = await invoke('preview-import', 'backup');
+    return invoke('unlock-import', sel.id, 'test-password');
+  };
+  const readRt = (kind, name) => {
+    const file = path.join(store.profileDir(kind, name), kind === 'agy' ? agyFile : 'auth.json');
+    const obj = JSON.parse(readCredentialFile(file));
+    return kind === 'agy' ? obj.token.refresh_token : obj.tokens.refresh_token;
+  };
+  const readAt = (kind, name) => {
+    const file = path.join(store.profileDir(kind, name), kind === 'agy' ? agyFile : 'auth.json');
+    const obj = JSON.parse(readCredentialFile(file));
+    return kind === 'agy' ? obj.token.access_token : obj.tokens.access_token;
+  };
+
+  try {
+    // 1a. Archive with source A & B sharing one login against local formal A & B (different logins):
+    // selecting only B updates local B without touching A, and cross-target versions do not overwrite a newer A.
+    for (const kind of ['codex', 'agy']) {
+      const authName = kind === 'agy' ? agyFile : 'auth.json';
+      const mk = (rt, day, owner) => Buffer.from(JSON.stringify(kind === 'agy' ? makeAgy(rt, day) : makeCodex(rt, day, owner)));
+      for (const order of [['A', 'B'], ['B', 'A']]) {
+        const archPath = path.join(root, `r5-exact-${kind}-${order.join('')}.ags`);
+        atomicWrite(archPath, await makeZip(order.map(name => ({
+          agent: kind, name, bytes: mk('rt-shared-src', name === 'A' ? '10' : '15', 'owner-shared'), meta: { email: 'r5@example.test' },
+        }))));
+        fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+        atomicWrite(path.join(store.profileDir(kind, 'A'), authName), mk('rt-local-A', '12', 'owner-local-A'));
+        atomicWrite(path.join(store.profileDir(kind, 'B'), authName), mk('rt-local-B', '01', 'owner-local-B'));
+        for (const n of ['A', 'B']) store.writeProfileMeta(kind, n, { email: 'r5@example.test', snapshot: { state: 'ok', available: true } });
+
+        const prev = await unlock(archPath);
+        const itemA = prev.items.find(i => i.key === `${kind}/A`);
+        const itemB = prev.items.find(i => i.key === `${kind}/B`);
+        assert.equal(itemA.state, 'duplicate', `${kind} ${order} older A must stay protected`);
+        assert.equal(itemA.duplicate.profile, 'A');
+        assert.equal(itemB.state, 'update', `${kind} ${order} B must target B`);
+        assert.equal(itemB.profile, 'B');
+        const res = await invoke('commit-import', prev.id, [`${kind}/B`]);
+        assert.deepEqual(res.updated, [`${kind}/B`]);
+        assert.equal(readRt(kind, 'B'), 'rt-shared-src');
+        assert.equal(readAt(kind, 'B'), 'at-rt-shared-src-15');
+        assert.equal(readRt(kind, 'A'), 'rt-local-A');
+      }
+
+      // 1b. Bulk JSON with two independent logins A (day 10) & B (day 15) against local formal A (day 01) & B (day 05).
+      for (const order of [['A', 'B'], ['B', 'A']]) {
+        fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+        atomicWrite(path.join(store.profileDir(kind, 'A'), authName), mk('rt-local-A', '01', 'owner-A'));
+        atomicWrite(path.join(store.profileDir(kind, 'B'), authName), mk('rt-local-B', '05', 'owner-B'));
+        for (const n of ['A', 'B']) store.writeProfileMeta(kind, n, { email: 'r5@example.test', snapshot: { state: 'ok', available: true } });
+        const doc = order.map(name => JSON.stringify({
+          name,
+          ...(kind === 'agy'
+            ? makeAgy(name === 'A' ? 'rt-new-A' : 'rt-new-B', name === 'A' ? '10' : '15')
+            : makeCodex(name === 'A' ? 'rt-new-A' : 'rt-new-B', name === 'A' ? '10' : '15', name === 'A' ? 'owner-A2' : 'owner-B2')),
+        })).join('\n');
+
+        // Full select updates A -> A and B -> B independently.
+        let prev = await invoke('preview-credentials', doc, kind);
+        assert.deepEqual(prev.items.map(i => [i.profile, i.state]).sort(), [['A', 'update'], ['B', 'update']]);
+        let names = Object.fromEntries(prev.items.map(i => [i.key, i.profile]));
+        let res = await invoke('commit-import', prev.id, prev.items.map(i => i.key), names);
+        assert.deepEqual(res.updated.sort(), [`${kind}/A`, `${kind}/B`]);
+        assert.equal(readRt(kind, 'A'), 'rt-new-A');
+        assert.equal(readRt(kind, 'B'), 'rt-new-B');
+
+        // Single select of B updates only B and leaves A untouched.
+        fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+        atomicWrite(path.join(store.profileDir(kind, 'A'), authName), mk('rt-local-A', '01', 'owner-A'));
+        atomicWrite(path.join(store.profileDir(kind, 'B'), authName), mk('rt-local-B', '05', 'owner-B'));
+        for (const n of ['A', 'B']) store.writeProfileMeta(kind, n, { email: 'r5@example.test', snapshot: { state: 'ok', available: true } });
+        prev = await invoke('preview-credentials', doc, kind);
+        const onlyB = prev.items.find(i => i.profile === 'B');
+        res = await invoke('commit-import', prev.id, [onlyB.key], { [onlyB.key]: 'B' });
+        assert.deepEqual(res.updated, [`${kind}/B`]);
+        assert.equal(readRt(kind, 'B'), 'rt-new-B');
+        assert.equal(readRt(kind, 'A'), 'rt-local-A');
+      }
+
+      // 2. Local pool only has backup-1 (day 01); archive has same-grant formal A (day 17) + backup-1 (day 19).
+      for (const order of [['A', 'backup-1'], ['backup-1', 'A']]) {
+        const bkArch = path.join(root, `r5-bk-${kind}-${order.join('')}.ags`);
+        atomicWrite(bkArch, await makeZip(order.map(name => ({
+          agent: kind, name, bytes: mk('rt-bk-grant', name === 'A' ? '17' : '19', 'owner-bk'), meta: { email: 'r5@example.test' },
+        }))));
+        const seedBk = () => {
+          fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+          atomicWrite(path.join(store.profileDir(kind, 'backup-1'), authName), mk('rt-bk-grant', '01', 'owner-bk'));
+          store.writeProfileMeta(kind, 'backup-1', { email: 'r5@example.test', snapshot: { state: 'ok', available: true } });
+        };
+
+        // Single-select backup-1 updates local backup-1 in place with day 19.
+        seedBk();
+        let prev = await unlock(bkArch);
+        assert.equal(prev.items.find(i => i.key === `${kind}/A`).state, 'ready');
+        assert.equal(prev.items.find(i => i.key === `${kind}/backup-1`).state, 'update');
+        let res = await invoke('commit-import', prev.id, [`${kind}/backup-1`]);
+        assert.deepEqual(res.updated, [`${kind}/backup-1`]);
+        assert.deepEqual(store.listProfiles(kind), ['backup-1']);
+        assert.equal(readAt(kind, 'backup-1'), 'at-rt-bk-grant-19');
+
+        // Full select promotes backup-1 -> A with day 19.
+        seedBk();
+        prev = await unlock(bkArch);
+        res = await invoke('commit-import', prev.id, prev.items.map(i => i.key));
+        assert.deepEqual(res.updated, [`${kind}/A`]);
+        assert.deepEqual(store.listProfiles(kind), ['A']);
+        assert.equal(readAt(kind, 'A'), 'at-rt-bk-grant-19');
+
+        // Single-select A promotes backup-1 -> A with day 17.
+        seedBk();
+        prev = await unlock(bkArch);
+        res = await invoke('commit-import', prev.id, [`${kind}/A`]);
+        assert.deepEqual(res.updated, [`${kind}/A`]);
+        assert.deepEqual(store.listProfiles(kind), ['A']);
+        assert.equal(readAt(kind, 'A'), 'at-rt-bk-grant-17');
+      }
+    }
+
+    // 3. Historical AGY archive: formal 工作 (day 05, with email) + email-less CLI backup-1 (day 15, same grant) WITH _meta.json email,
+    // against local 工作 (day 10, different grant). Also verify conflicting metadata email and different grant stay protected.
+    for (const hasMetaEmail of [true, false]) {
+      const histArch = path.join(root, `r5-agy-hist-${hasMetaEmail}.ags`);
+      atomicWrite(histArch, await makeZip([
+        { agent: 'agy', name: '工作', bytes: Buffer.from(JSON.stringify(makeAgy('rt-hist-g1', '05', 'r5@example.test'))), meta: { email: 'r5@example.test' } },
+        { agent: 'agy', name: 'backup-1', bytes: Buffer.from(JSON.stringify(makeAgy('rt-hist-g1', '15', null))), ...(hasMetaEmail ? { meta: { email: 'r5@example.test' } } : {}) },
+      ]));
+      fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+      atomicWrite(path.join(store.profileDir('agy', '工作'), agyFile), Buffer.from(JSON.stringify(makeAgy('rt-hist-g2', '10', 'r5@example.test'))));
+      store.writeProfileMeta('agy', '工作', { email: 'r5@example.test', snapshot: { state: 'ok', available: true } });
+
+      const prev = await unlock(histArch);
+      assert.equal(prev.items.find(i => i.key === 'agy/工作').state, 'duplicate');
+      const bkItem = prev.items.find(i => i.key === 'agy/backup-1');
+      assert.equal(bkItem.state, 'update', `hasMetaEmail=${hasMetaEmail}`);
+      assert.equal(bkItem.profile, '工作');
+      const res = await invoke('commit-import', prev.id, [bkItem.key]);
+      assert.deepEqual(res.updated, ['agy/工作']);
+      assert.deepEqual(store.listProfiles('agy'), ['工作']);
+      const savedObj = JSON.parse(readCredentialFile(path.join(store.profileDir('agy', '工作'), agyFile)));
+      assert.equal(savedObj.token.access_token, 'at-rt-hist-g1-15');
+      assert.equal(savedObj.id_token_email, 'r5@example.test');
+    }
+
+    // Negative controls: conflicting metadata email and different-grant email-less backup-1 must not update 工作.
+    const conflictArch = path.join(root, 'r5-agy-hist-conflict.ags');
+    atomicWrite(conflictArch, await makeZip([
+      { agent: 'agy', name: '工作', bytes: Buffer.from(JSON.stringify(makeAgy('rt-hist-g1', '05', 'r5@example.test'))), meta: { email: 'r5@example.test' } },
+      { agent: 'agy', name: 'backup-1', bytes: Buffer.from(JSON.stringify(makeAgy('rt-hist-g1', '15', null))), meta: { email: 'other@example.test' } },
+    ]));
+    fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+    atomicWrite(path.join(store.profileDir('agy', '工作'), agyFile), Buffer.from(JSON.stringify(makeAgy('rt-hist-g2', '10', 'r5@example.test'))));
+    store.writeProfileMeta('agy', '工作', { email: 'r5@example.test', snapshot: { state: 'ok', available: true } });
+    const prevConflict = await unlock(conflictArch);
+    assert.notEqual(prevConflict.items.find(i => i.key === 'agy/backup-1').state, 'update');
+
+    const diffGrantArch = path.join(root, 'r5-agy-hist-diff-grant.ags');
+    atomicWrite(diffGrantArch, await makeZip([
+      { agent: 'agy', name: '工作', bytes: Buffer.from(JSON.stringify(makeAgy('rt-hist-g1', '05', 'r5@example.test'))), meta: { email: 'r5@example.test' } },
+      { agent: 'agy', name: 'backup-1', bytes: Buffer.from(JSON.stringify(makeAgy('rt-hist-g3', '15', null))), meta: { email: 'r5@example.test' } },
+    ]));
+    const prevDiff = await unlock(diffGrantArch);
+    assert.notEqual(prevDiff.items.find(i => i.key === 'agy/backup-1').state, 'update');
+  } finally {
+    selectedFile = undefined;
+    fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+  }
+});
+
+test('AGS-0027: Desktop-only Antigravity without agy CLI updates existing cards directly from .ags backup and switches immediately', { skip: process.platform !== 'darwin' }, async t => {
+  const native = require('../dist/antigravity-native');
+  const clients = require('../dist/clients');
+  const accounts = require('../dist/accounts');
+  const agyAgent = accounts.resolveAgent('agy');
+  const agyFile = agyAgent.authFiles[0];
+  const prevReadNative = native.readNativeToken;
+  const prevWriteNative = native.writeNativeToken;
+  const prevRunning = clients.runningClients;
+  const prevSwitchSupport = agyAgent.switchSupport;
+  const prevNativeEnabled = agyAgent.nativeEnabled;
+  const makeAgy = (email, rt, at, day) => Buffer.from(JSON.stringify({
+    auth_method: 'consumer', id_token_email: email,
+    token: { access_token: at, refresh_token: rt, expiry: `2026-12-${day}T00:00:00Z` },
+  }));
+  const keychain = mockKeychainCommands(makeAgy('live@example.test', 'rt-live', 'at-live', '01'));
+  keychain.state.verifyRetiredPayload = true;
+  native.readNativeToken = realReadNative;
+  native.writeNativeToken = realWriteNative;
+  clients.runningClients = async () => [];
+  agyAgent.nativeEnabled = true;
+  agyAgent.switchSupport = () => undefined;
+  t.mock.method(agyAgent, 'cliStatus', () => ({ state: 'missing' }));
+
+  try {
+    assert.equal(agyAgent.management().quota, false);
+    const day05 = makeAgy('desk@example.test', 'rt-day05', 'at-day05', '05');
+    const day15 = makeAgy('desk@example.test', 'rt-day15', 'at-day15', '15');
+    const day01 = makeAgy('desk@example.test', 'rt-day01', 'at-day01', '01');
+
+    // Export day15 and day01 encrypted backups.
+    fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+    atomicWrite(path.join(store.profileDir('agy', '工作'), agyFile), day15);
+    const arch15 = path.join(root, 'ags27-day15.ags');
+    atomicWrite(arch15, await backup.exportBackup([{ agent: 'agy', profile: '工作' }], 'desk-pass'));
+    atomicWrite(path.join(store.profileDir('agy', '工作'), agyFile), day01);
+    const arch01 = path.join(root, 'ags27-day01.ags');
+    atomicWrite(arch01, await backup.exportBackup([{ agent: 'agy', profile: '工作' }], 'desk-pass'));
+
+    // 1. Existing older card (day05) in Desktop-only mode updates directly to day15 with zero .pending left behind.
+    fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+    atomicWrite(path.join(store.profileDir('agy', 'LiveCard'), agyFile), makeAgy('live@example.test', 'rt-live', 'at-live', '01'));
+    atomicWrite(path.join(store.profileDir('agy', '工作'), agyFile), day05);
+    store.writeProfileMeta('agy', '工作', { email: 'desk@example.test', snapshot: { state: 'ok', available: true } });
+    selectedFile = arch15;
+    const sel15 = await invoke('preview-import', 'backup');
+    const prev15 = await invoke('unlock-import', sel15.id, 'desk-pass');
+    assert.equal(prev15.items[0].state, 'update');
+    const res15 = await invoke('commit-import', prev15.id, [prev15.items[0].key]);
+    assert.deepEqual(res15.updated, ['agy/工作']);
+    assert.equal(JSON.parse(readCredentialFile(path.join(store.profileDir('agy', '工作'), agyFile))).token.access_token, 'at-day15');
+    assert.equal(fs.existsSync(path.join(store.profileDir('agy', '工作'), agyFile + '.pending')), false);
+    const card = accounts.dashboard().find(a => a.id === 'agy').profiles.find(p => p.name === '工作');
+    assert.equal(card.meta.snapshot.stagedReplacement, undefined);
+
+    // 2. Switching to the updated card via IPC immediately writes the 15-day credential into live Keychain.
+    const sw = await invoke('use-profile', 'agy', '工作');
+    assert.equal(sw.ok, true, sw.error);
+    assert.equal(JSON.parse(native.readNativeToken().toString()).token.access_token, 'at-day15');
+
+    // 3. Importing older day01 backup over the day15 card is still safely skipped.
+    selectedFile = arch01;
+    const sel01 = await invoke('preview-import', 'backup');
+    const prev01 = await invoke('unlock-import', sel01.id, 'desk-pass');
+    assert.equal(prev01.items[0].state, 'duplicate');
+    assert.equal(prev01.items[0].duplicate.reason, 'older');
+  } finally {
+    selectedFile = undefined;
+    keychain.restore();
+    native.readNativeToken = prevReadNative;
+    native.writeNativeToken = prevWriteNative;
+    clients.runningClients = prevRunning;
+    agyAgent.switchSupport = prevSwitchSupport;
+    agyAgent.nativeEnabled = prevNativeEnabled;
+    fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+  }
+});
+
+test('AGS-0027: normal imports surface running-client switch warnings and preserve pendingLiveRevision across consecutive updates (v1 -> v2 -> v3)', async () => {
+  const clients = require('../dist/clients');
+  const accounts = require('../dist/accounts');
+  const { credentialState } = require('../dist/credential-state');
+  const prevRunning = clients.runningClients;
+  const makeTok = (rt, day, owner) => Buffer.from(JSON.stringify({
+    auth_mode: 'chatgpt', last_refresh: `2026-12-${day}T00:00:00Z`,
+    tokens: {
+      account_id: 'ws-live-pending', access_token: `at-${rt}`, refresh_token: rt, login_owner_id: owner,
+      id_token: jwt({ sub: 'u-live-pending', email: 'live-pending@example.test', 'https://api.openai.com/auth': { chatgpt_account_id: 'ws-live-pending', user_id: 'u-live-pending' } }),
+    },
+  }));
+  const v1 = makeTok('rt-v1', '01', 'owner-1');
+  const v2 = makeTok('rt-v2', '05', 'owner-2');
+  const v3 = makeTok('rt-v3', '10', 'owner-3');
+  const v4 = makeTok('rt-v4', '15', 'owner-4');
+  const liveFile = path.join(codexAgent.homeDir, 'auth.json');
+  const poolFile = path.join(store.profileDir('codex', 'A'), 'auth.json');
+
+  try {
+    // Export v2 as an encrypted .ags archive.
+    fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+    atomicWrite(poolFile, v2);
+    const archV2 = path.join(root, 'ags27-v2.ags');
+    atomicWrite(archV2, await backup.exportBackup([{ agent: 'codex', profile: 'A' }], 'live-pass'));
+
+    // Seed live client (running) and pool card A on v1.
+    fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+    fs.rmSync(codexAgent.homeDir, { recursive: true, force: true });
+    atomicWrite(liveFile, v1);
+    atomicWrite(poolFile, v1);
+    store.setActiveProfile('codex', 'A');
+    store.writeProfileMeta('codex', 'A', { email: 'live-pending@example.test', snapshot: { state: 'ok', available: true } });
+    const rev1 = credentialState(codexAgent).revision;
+
+    clients.runningClients = async () => ['Codex'];
+
+    // 1. Import v2 via .ags backup while Codex is running -> returns switch warning, keeps live on v1, marks pendingLiveRevision=rev1.
+    selectedFile = archV2;
+    const sel2 = await invoke('preview-import', 'backup');
+    const prev2 = await invoke('unlock-import', sel2.id, 'live-pass');
+    assert.equal(prev2.items[0].state, 'update');
+    const res2 = await invoke('commit-import', prev2.id, [prev2.items[0].key]);
+    assert.deepEqual(res2.updated, ['codex/A']);
+    assert.equal(res2.warnings?.length, 1);
+    assert.match(res2.warnings[0], /切换到此账号/);
+    assert.equal(JSON.parse(readCredentialFile(poolFile)).tokens.refresh_token, 'rt-v2');
+    assert.equal(JSON.parse(readCredentialFile(liveFile)).tokens.refresh_token, 'rt-v1');
+    assert.equal(store.readProfileMeta('codex', 'A').pendingLiveRevision, rev1);
+    assert.equal(accounts.dashboard().find(a => a.id === 'codex').active, undefined);
+
+    // 2. Immediately import v3 via JSON (still while Codex runs v1, no refresh in between) -> preserves pendingLiveRevision=rev1 and warning!
+    const prev3 = await invoke('preview-credentials', v3.toString(), 'codex');
+    assert.equal(prev3.items[0].state, 'update');
+    const res3 = await invoke('commit-import', prev3.id, [prev3.items[0].key], { [prev3.items[0].key]: 'A' });
+    assert.deepEqual(res3.updated, ['codex/A']);
+    assert.equal(res3.warnings?.length, 1);
+    assert.match(res3.warnings[0], /切换到此账号/);
+    assert.equal(JSON.parse(readCredentialFile(poolFile)).tokens.refresh_token, 'rt-v3');
+    assert.equal(JSON.parse(readCredentialFile(liveFile)).tokens.refresh_token, 'rt-v1');
+    assert.equal(store.readProfileMeta('codex', 'A').pendingLiveRevision, rev1);
+    assert.equal(accounts.dashboard().find(a => a.id === 'codex').active, undefined);
+
+    // 3. After Codex stops, switching applies v3 cleanly without false unmanaged-login notice and clears pendingLiveRevision.
+    clients.runningClients = async () => [];
+    assert.equal(accounts.switchBackupNotice(codexAgent, 'A'), undefined);
+    const sw = await accounts.useAccount(codexAgent, 'A');
+    assert.equal(sw.ok, true);
+    assert.equal(JSON.parse(readCredentialFile(liveFile)).tokens.refresh_token, 'rt-v3');
+    assert.equal(store.readProfileMeta('codex', 'A').pendingLiveRevision, undefined);
+    assert.equal(accounts.dashboard().find(a => a.id === 'codex').active, 'A');
+
+    // 4. If client stops between v3 -> v4 (after a running-client import set pendingLiveRevision), importing v4 syncs live immediately.
+    clients.runningClients = async () => ['Codex'];
+    const prev4a = await invoke('preview-credentials', makeTok('rt-v3b', '12', 'owner-3b').toString(), 'codex');
+    const res4a = await invoke('commit-import', prev4a.id, [prev4a.items[0].key], { [prev4a.items[0].key]: 'A' });
+    assert.equal(res4a.warnings?.length, 1);
+    clients.runningClients = async () => [];
+    const prev4b = await invoke('preview-credentials', v4.toString(), 'codex');
+    const res4b = await invoke('commit-import', prev4b.id, [prev4b.items[0].key], { [prev4b.items[0].key]: 'A' });
+    assert.equal(res4b.warnings, undefined);
+    assert.equal(JSON.parse(readCredentialFile(liveFile)).tokens.refresh_token, 'rt-v4');
+    assert.equal(store.readProfileMeta('codex', 'A').pendingLiveRevision, undefined);
+  } finally {
+    selectedFile = undefined;
+    clients.runningClients = prevRunning;
+    fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+    fs.rmSync(codexAgent.homeDir, { recursive: true, force: true });
+  }
+});
+
+test('AGS-0027: updating active card while client runs never promotes an independent same-identity auto-backup or spare card to active', { skip: process.platform !== 'darwin' }, async t => {
+  const native = require('../dist/antigravity-native');
+  const clients = require('../dist/clients');
+  const accounts = require('../dist/accounts');
+  const agyAgent = accounts.resolveAgent('agy');
+  const agyFile = agyAgent.authFiles[0];
+  const prevReadNative = native.readNativeToken;
+  const prevWriteNative = native.writeNativeToken;
+  const prevRunning = clients.runningClients;
+  const prevSwitchSupport = agyAgent.switchSupport;
+  const prevNativeEnabled = agyAgent.nativeEnabled;
+  const makeAgy = (rt, at, day) => Buffer.from(JSON.stringify({
+    auth_method: 'consumer', id_token_email: 'same@example.test',
+    token: { access_token: at, refresh_token: rt, expiry: `2026-12-${day}T00:00:00Z` },
+  }));
+  const aOld = makeAgy('rt-A', 'at-A-day05', '05');
+  const aNew = makeAgy('rt-A', 'at-A-day15', '15');
+  const otherLogin = makeAgy('rt-OTHER', 'at-OTHER-day02', '02');
+  const keychain = mockKeychainCommands(otherLogin);
+  keychain.state.verifyRetiredPayload = true;
+  native.readNativeToken = realReadNative;
+  native.writeNativeToken = realWriteNative;
+  clients.runningClients = async () => [];
+  agyAgent.nativeEnabled = true;
+  agyAgent.switchSupport = () => undefined;
+  t.mock.method(agyAgent, 'cliStatus', () => ({ state: 'missing' }));
+
+  try {
+    // 1. Desktop-only Antigravity: empty pool -> import A -> live holds otherLogin -> switch to A with saveUnmanaged -> creates backup-*.
+    fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+    const prevA = await invoke('preview-credentials', JSON.stringify({ name: 'A', ...JSON.parse(aOld.toString()) }), 'agy');
+    const resA = await invoke('commit-import', prevA.id, [prevA.items[0].key], { [prevA.items[0].key]: 'A' });
+    assert.deepEqual(resA.imported, ['agy/A']);
+    await accounts.useAccount(agyAgent, 'A', { saveUnmanaged: true });
+    const backupName = store.listProfiles('agy').find(n => /^backup-\d+$/.test(n));
+    assert.ok(backupName);
+    assert.equal(accounts.dashboard().find(a => a.id === 'agy').active, 'A');
+    assert.equal(accounts.activeProfile(agyAgent), 'A');
+
+    // 2. Keep Antigravity running, import newer A via JSON -> live stays on aOld, pool A has aNew, and backup-* must NOT become active!
+    clients.runningClients = async () => ['Antigravity'];
+    const prevNew = await invoke('preview-credentials', JSON.stringify({ name: 'A', ...JSON.parse(aNew.toString()) }), 'agy');
+    assert.equal(prevNew.items[0].state, 'update');
+    assert.equal(prevNew.items[0].profile, 'A');
+    const resNew = await invoke('commit-import', prevNew.id, [prevNew.items[0].key], { [prevNew.items[0].key]: 'A' });
+    assert.deepEqual(resNew.updated, ['agy/A']);
+    assert.match(resNew.warnings?.[0] || '', /切换到此账号/);
+    assert.equal(JSON.parse(native.readNativeToken().toString()).token.access_token, 'at-A-day05');
+    assert.equal(JSON.parse(readCredentialFile(path.join(store.profileDir('agy', 'A'), agyFile))).token.access_token, 'at-A-day15');
+    const dash = accounts.dashboard().find(a => a.id === 'agy');
+    assert.equal(dash.active, undefined, 'backup-* holding another grant must stay switchable instead of becoming active');
+    assert.equal(accounts.activeProfile(agyAgent), undefined);
+    assert.deepEqual(dash.profiles.map(p => p.name).sort(), ['A', backupName].sort());
+
+    // 3. Switching to backup-* makes backup-* active (while A remains switchable); switching to A applies aNew and makes A active!
+    clients.runningClients = async () => [];
+    await accounts.useAccount(agyAgent, backupName, { saveUnmanaged: false });
+    assert.equal(accounts.dashboard().find(a => a.id === 'agy').active, backupName);
+    assert.equal(accounts.activeProfile(agyAgent), backupName);
+    await accounts.useAccount(agyAgent, 'A');
+    assert.equal(JSON.parse(native.readNativeToken().toString()).token.access_token, 'at-A-day15');
+    assert.equal(accounts.dashboard().find(a => a.id === 'agy').active, 'A');
+    assert.equal(accounts.activeProfile(agyAgent), 'A');
+
+    // 4. Codex control: active A + unrelated spare/backup holding another grant while Codex runs A's old version -> active stays undefined.
+    const makeCodex = (rt, day, owner) => Buffer.from(JSON.stringify({
+      auth_mode: 'chatgpt', last_refresh: `2026-12-${day}T00:00:00Z`,
+      tokens: {
+        account_id: 'ws-p2', access_token: `at-${rt}`, refresh_token: rt, login_owner_id: owner,
+        id_token: jwt({ sub: 'u-p2', email: 'p2@example.test', 'https://api.openai.com/auth': { chatgpt_account_id: 'ws-p2', user_id: 'u-p2' } }),
+      },
+    }));
+    fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+    fs.rmSync(codexAgent.homeDir, { recursive: true, force: true });
+    const c1 = makeCodex('rt-c1', '01', 'owner-c1'), c2 = makeCodex('rt-c2', '10', 'owner-c2'), cSpare = makeCodex('rt-cs', '03', 'owner-cs');
+    atomicWrite(path.join(codexAgent.homeDir, 'auth.json'), c1);
+    atomicWrite(path.join(store.profileDir('codex', 'A'), 'auth.json'), c1);
+    atomicWrite(path.join(store.profileDir('codex', 'backup-1'), 'auth.json'), cSpare);
+    store.setActiveProfile('codex', 'A');
+    clients.runningClients = async () => ['Codex'];
+    const pCodex = await invoke('preview-credentials', JSON.stringify({ name: 'A', ...JSON.parse(c2.toString()) }), 'codex');
+    const rCodex = await invoke('commit-import', pCodex.id, [pCodex.items[0].key], { [pCodex.items[0].key]: 'A' });
+    assert.deepEqual(rCodex.updated, ['codex/A']);
+    assert.match(rCodex.warnings?.[0] || '', /切换到此账号/);
+    assert.equal(accounts.dashboard().find(a => a.id === 'codex').active, undefined);
+    assert.equal(accounts.activeProfile(codexAgent), undefined);
+  } finally {
+    keychain.restore();
+    native.readNativeToken = prevReadNative;
+    native.writeNativeToken = prevWriteNative;
+    clients.runningClients = prevRunning;
+    agyAgent.switchSupport = prevSwitchSupport;
+    agyAgent.nativeEnabled = prevNativeEnabled;
+    fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+    fs.rmSync(codexAgent.homeDir, { recursive: true, force: true });
+  }
+});
+
+test('AGS-0027: switching B -> A clears pendingLiveRevision so natural renewal persists, and active backup renewal stays active', { skip: process.platform !== 'darwin' }, async t => {
+  const native = require('../dist/antigravity-native');
+  const clients = require('../dist/clients');
+  const accounts = require('../dist/accounts');
+  const agyAgent = accounts.resolveAgent('agy');
+  const agyFile = agyAgent.authFiles[0];
+  const prevReadNative = native.readNativeToken;
+  const prevWriteNative = native.writeNativeToken;
+  const prevRunning = clients.runningClients;
+  const prevSwitchSupport = agyAgent.switchSupport;
+  const prevNativeEnabled = agyAgent.nativeEnabled;
+  const makeAgy = (email, rt, at, day) => Buffer.from(JSON.stringify({
+    auth_method: 'consumer', id_token_email: email,
+    token: { access_token: at, refresh_token: rt, expiry: `2026-12-${day}T00:00:00Z` },
+  }));
+  const aDay10 = makeAgy('a@example.test', 'rt-A', 'at-A-day10', '10');
+  const aDay20 = makeAgy('a@example.test', 'rt-A', 'at-A-day20', '20');
+  const aDay23 = makeAgy('a@example.test', 'rt-A', 'at-A-day23', '23');
+  const bDay10 = makeAgy('b@example.test', 'rt-B', 'at-B-day10', '10');
+  const otherA10 = makeAgy('a@example.test', 'rt-OTHER', 'at-OTHER-day10', '10');
+  const otherA25 = makeAgy('a@example.test', 'rt-OTHER', 'at-OTHER-day25', '25');
+  const keychain = mockKeychainCommands(aDay10);
+  keychain.state.verifyRetiredPayload = true;
+  native.readNativeToken = realReadNative;
+  native.writeNativeToken = realWriteNative;
+  clients.runningClients = async () => [];
+  agyAgent.nativeEnabled = true;
+  agyAgent.switchSupport = () => undefined;
+  t.mock.method(agyAgent, 'cliStatus', () => ({ state: 'missing' }));
+
+  try {
+    // 1. P1 on Desktop-only Antigravity: A(day10) active -> import A(day20) while running -> switch A->B->A -> natural renewal to day23 -> switch A->B->A must keep day23.
+    fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+    for (const [name, buf] of [['A', aDay10], ['B', bDay10]]) {
+      const prev = await invoke('preview-credentials', JSON.stringify({ name, ...JSON.parse(buf.toString()) }), 'agy');
+      await invoke('commit-import', prev.id, [prev.items[0].key], { [prev.items[0].key]: name });
+    }
+    store.setActiveProfile('agy', 'A');
+    assert.equal(accounts.dashboard().find(a => a.id === 'agy').active, 'A');
+
+    clients.runningClients = async () => ['Antigravity'];
+    const prevUpd = await invoke('preview-credentials', JSON.stringify({ name: 'A', ...JSON.parse(aDay20.toString()) }), 'agy');
+    const resUpd = await invoke('commit-import', prevUpd.id, [prevUpd.items[0].key], { [prevUpd.items[0].key]: 'A' });
+    assert.deepEqual(resUpd.updated, ['agy/A']);
+    assert.ok(store.readProfileMeta('agy', 'A').pendingLiveRevision);
+
+    clients.runningClients = async () => [];
+    await accounts.useAccount(agyAgent, 'B');
+    assert.equal(accounts.dashboard().find(a => a.id === 'agy').active, 'B');
+    await accounts.useAccount(agyAgent, 'A');
+    assert.equal(JSON.parse(native.readNativeToken().toString()).token.access_token, 'at-A-day20');
+    assert.equal(store.readProfileMeta('agy', 'A').pendingLiveRevision, undefined, 'B -> A must clear pendingLiveRevision once A is applied');
+
+    native.writeNativeToken(aDay23);
+    assert.equal(accounts.dashboard().find(a => a.id === 'agy').active, 'A');
+    assert.equal(accounts.activeProfile(agyAgent), 'A');
+
+    await accounts.useAccount(agyAgent, 'B');
+    assert.equal(JSON.parse(readCredentialFile(path.join(store.profileDir('agy', 'A'), agyFile))).token.access_token, 'at-A-day23');
+    await accounts.useAccount(agyAgent, 'A');
+    const finalAgy = JSON.parse(native.readNativeToken().toString());
+    assert.equal(finalAgy.token.access_token, 'at-A-day23');
+    assert.equal(finalAgy.token.expiry, '2026-12-23T00:00:00Z');
+    assert.equal(JSON.parse(readCredentialFile(path.join(store.profileDir('agy', 'A'), agyFile))).token.expiry, '2026-12-23T00:00:00Z');
+
+    // 2. P2 on Desktop-only Antigravity: active backup-* naturally renews -> must remain active so formal card A keeps its Switch action.
+    native.writeNativeToken(otherA10);
+    await accounts.useAccount(agyAgent, 'A', { saveUnmanaged: true });
+    const backupName = store.listProfiles('agy').find(n => /^backup-\d+$/.test(n));
+    assert.ok(backupName);
+    await accounts.useAccount(agyAgent, backupName);
+    assert.equal(accounts.dashboard().find(a => a.id === 'agy').active, backupName);
+
+    native.writeNativeToken(otherA25);
+    const dashBackup = accounts.dashboard().find(a => a.id === 'agy');
+    assert.equal(dashBackup.active, backupName, 'renewed active backup-* must stay active instead of promoting formal card A');
+    assert.equal(accounts.activeProfile(agyAgent), backupName);
+    assert.equal(dashBackup.profiles.find(p => p.name === 'A').isActive, false);
+    assert.equal(dashBackup.profiles.find(p => p.name === backupName).isActive, true);
+    assert.equal(accounts.switchBackupNotice(agyAgent, 'A'), undefined);
+
+    await accounts.useAccount(agyAgent, 'A');
+    assert.equal(JSON.parse(readCredentialFile(path.join(store.profileDir('agy', backupName), agyFile))).token.access_token, 'at-OTHER-day25');
+    assert.equal(JSON.parse(native.readNativeToken().toString()).token.access_token, 'at-A-day23');
+    assert.equal(accounts.dashboard().find(a => a.id === 'agy').active, 'A');
+
+    // 3. P1 & P2 Codex controls: B -> A clears pendingLiveRevision, and renewed active backup-* stays active.
+    const makeCodex = (sub, email, ws, owner, rt, at, day) => Buffer.from(JSON.stringify({
+      auth_mode: 'chatgpt', last_refresh: `2026-12-${day}T00:00:00Z`,
+      tokens: {
+        account_id: ws, access_token: at, refresh_token: rt, login_owner_id: owner,
+        id_token: jwt({ sub, email, 'https://api.openai.com/auth': { chatgpt_account_id: ws, user_id: sub } }),
+      },
+    }));
+    fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+    fs.rmSync(codexAgent.homeDir, { recursive: true, force: true });
+    const cA10 = makeCodex('u-a', 'a@example.test', 'ws-a', 'owner-a', 'rt-a10', 'at-a10', '10');
+    const cA20 = makeCodex('u-a', 'a@example.test', 'ws-a', 'owner-a', 'rt-a20', 'at-a20', '20');
+    const cA23 = makeCodex('u-a', 'a@example.test', 'ws-a', 'owner-a', 'rt-a23', 'at-a23', '23');
+    const cB10 = makeCodex('u-b', 'b@example.test', 'ws-b', 'owner-b', 'rt-b10', 'at-b10', '10');
+    const liveFile = path.join(codexAgent.homeDir, 'auth.json');
+    atomicWrite(liveFile, cA10);
+    atomicWrite(path.join(store.profileDir('codex', 'A'), 'auth.json'), cA10);
+    atomicWrite(path.join(store.profileDir('codex', 'B'), 'auth.json'), cB10);
+    store.setActiveProfile('codex', 'A');
+
+    clients.runningClients = async () => ['Codex'];
+    const pCodex = await invoke('preview-credentials', JSON.stringify({ name: 'A', ...JSON.parse(cA20.toString()) }), 'codex');
+    await invoke('commit-import', pCodex.id, [pCodex.items[0].key], { [pCodex.items[0].key]: 'A' });
+    assert.ok(store.readProfileMeta('codex', 'A').pendingLiveRevision);
+
+    clients.runningClients = async () => [];
+    await accounts.useAccount(codexAgent, 'B');
+    await accounts.useAccount(codexAgent, 'A');
+    assert.equal(store.readProfileMeta('codex', 'A').pendingLiveRevision, undefined);
+    atomicWrite(liveFile, cA23);
+    assert.equal(accounts.dashboard().find(a => a.id === 'codex').active, 'A');
+    await accounts.useAccount(codexAgent, 'B');
+    await accounts.useAccount(codexAgent, 'A');
+    assert.equal(JSON.parse(readCredentialFile(liveFile)).tokens.access_token, 'at-a23');
+    assert.equal(JSON.parse(readCredentialFile(path.join(store.profileDir('codex', 'A'), 'auth.json'))).tokens.access_token, 'at-a23');
+
+    const cBackup12 = makeCodex('u-a', 'a@example.test', 'ws-a', 'owner-backup', 'rt-bk12', 'at-bk12', '12');
+    const cBackup25 = makeCodex('u-a', 'a@example.test', 'ws-a', 'owner-backup', 'rt-bk25', 'at-bk25', '25');
+    atomicWrite(path.join(store.profileDir('codex', 'backup-1'), 'auth.json'), cBackup12);
+    atomicWrite(liveFile, cBackup25);
+    store.setActiveProfile('codex', 'backup-1');
+    assert.equal(accounts.dashboard().find(a => a.id === 'codex').active, 'backup-1');
+    assert.equal(accounts.activeProfile(codexAgent), 'backup-1');
+  } finally {
+    keychain.restore();
+    native.readNativeToken = prevReadNative;
+    native.writeNativeToken = prevWriteNative;
+    clients.runningClients = prevRunning;
+    agyAgent.switchSupport = prevSwitchSupport;
+    agyAgent.nativeEnabled = prevNativeEnabled;
+    fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+    fs.rmSync(codexAgent.homeDir, { recursive: true, force: true });
+  }
 });
 
 test('canceling during an asynchronous backup read keeps the pending import cleared', async () => {
@@ -402,17 +1461,18 @@ test('deletion IPC binds a short-lived preview to the exact target and refuses r
     atomicWrite(path.join(store.profileDir('codex', name), 'auth.json'), JSON.stringify({ OPENAI_API_KEY: name === 'delete-B' ? 'fixture-key-B' : 'fixture-key-A' }));
   }
   const preview = await invoke('preview-delete-profile', 'codex', 'delete-A');
-  assert.deepEqual(preview.profiles, ['delete-A', 'delete-copy']);
+  assert.deepEqual(preview.profiles, ['delete-A']);
   assert.doesNotMatch(JSON.stringify(preview), /fixture-key|identity|signature|liveRevision/);
   assert.equal((await invoke('delete-profile', 'codex', 'delete-B', { previewId: preview.id, logout: false })).ok, false);
   assert.equal((await invoke('delete-profile', 'codex', 'delete-A')).ok, false);
   const result = await invoke('delete-profile', 'codex', 'delete-A', { previewId: preview.id, logout: false });
-  assert.deepEqual(result.removed, ['delete-A', 'delete-copy']);
+  assert.deepEqual(result.removed, ['delete-A']);
   assert.equal(store.profileExists('codex', 'delete-B'), true);
+  assert.equal(store.profileExists('codex', 'delete-copy'), true);
   assert.equal((await invoke('delete-profile', 'codex', 'delete-A', { previewId: preview.id, logout: false })).ok, false);
 });
 
-test('large deletion selections retain each confirmation and reject changes to its original scope', async t => {
+test('large deletion selections retain each confirmation and preserve aliases added later', async t => {
   const accounts = require('../dist/accounts');
   const put = (name, key) => atomicWrite(path.join(store.profileDir('codex', name), 'auth.json'), JSON.stringify({ OPENAI_API_KEY: key }));
   const first = 'selected-first', changed = 'selected-changed';
@@ -428,8 +1488,7 @@ test('large deletion selections retain each confirmation and reject changes to i
   assert.equal((await remove(first, previous.id)).ok, false);
   assert.deepEqual((await remove(first, selected.id)).removed, [first]);
   put('new-alias', 'large-selection-changed');
-  assert.equal((await remove(changed, other.id)).ok, false);
-  assert.ok(store.profileExists('codex', changed));
+  assert.deepEqual((await remove(changed, other.id)).removed, [changed]);
   assert.ok(store.profileExists('codex', 'new-alias'));
 });
 
@@ -481,12 +1540,18 @@ test('actual quit lifecycle quits promptly during slow network lookup, but drain
     const draft = await invoke('preview-credentials', JSON.stringify({ OPENAI_API_KEY: 'quit-draft' }), 'codex');
     const slowLookup = invoke('refresh-account', 'codex', 'quit-test-card', true);
     await lookupRunning;
+    let chooseFile;
+    openFilePicker = new Promise(resolve => { chooseFile = resolve; });
+    const latePreview = invoke('preview-import', 'backup');
     confirmationResponse = 0; // cancel quit at draft prompt — reached IMMEDIATELY without waiting for lookupGate!
     assert.equal(app.quit(), true);
     await drain();
     assert.equal(confirmations.length, 1, 'Cmd+Q must reach confirmation promptly without waiting on slow network lookup');
     assert.match(confirmations[0].detail, /待确认的导入/);
     assert.equal(quitCount, 0);
+    chooseFile({ filePaths: [path.join(root, 'obsolete-choice.ags')], canceled: false });
+    assert.deepEqual(await latePreview, { canceled: true }, 'a pre-quit file picker cannot replace the preserved draft after continuing');
+    openFilePicker = undefined;
     releaseLookup();
     await slowLookup;
 
@@ -543,6 +1608,7 @@ test('actual quit lifecycle quits promptly during slow network lookup, but drain
     codexAgent.queryCredential = origQueryCredential;
     store.withStoreLock = origWithLock;
   } finally {
+    openFilePicker = undefined;
     releaseLookup?.(); releaseCommit?.();
     codexAgent.queryLiveRpc = origQuery;
     codexAgent.commitQuery = origCommit;

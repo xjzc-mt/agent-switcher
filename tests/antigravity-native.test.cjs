@@ -18,7 +18,7 @@ installMockKeychain();
 const native = require('../dist/antigravity-native');
 const clients = require('../dist/clients');
 const { AntigravityAgent } = require('../dist/agents/antigravity');
-const { activeProfile, saveAccount, useAccount, refreshAccount, needsUnmanagedChoice, clientSwitchRevision } = require('../dist/accounts');
+const { activeProfile, saveAccount, useAccount, refreshAccount, switchBackupNotice, clientSwitchRevision } = require('../dist/accounts');
 const store = require('../dist/store');
 const { profileDir, listProfiles } = store;
 const { atomicWrite } = require('../dist/utils');
@@ -614,7 +614,7 @@ test('an email-less CLI file permits shared quota for the same grant and isolate
     assert.deepEqual(fs.readFileSync(paths.cli), independent);
     clientsRunning.mock.restore();
     writeFile(paths.cli, sameGrant);
-    assert.equal(needsUnmanagedChoice(agent, 'CLI-spare'), false);
+    assert.equal(!!switchBackupNotice(agent, 'CLI-spare'), false);
     await useAccount(agent, 'CLI-spare');
     assert.equal(fs.existsSync(paths.cli), false);
     assert.deepEqual(realReadNative(), rotated);
@@ -677,7 +677,7 @@ test('fallback files (stub, older/newer same identity, pool spare, markers) reso
     writeFile(paths.cli, JSON.stringify(poolCopy));
     writeFile(paths.cliMarker, '1');
     assert.equal(agent.identity().email, 'fb@example.test');
-    assert.equal(needsUnmanagedChoice(agent, 'FA'), false);
+    assert.equal(!!switchBackupNotice(agent, 'FA'), false);
     await useAccount(agent, 'FA');
     assert.equal(agent.identity().email, 'fa@example.test');
     assert.deepEqual(JSON.parse(realReadNative()).token, poolCopy.token);
@@ -801,7 +801,7 @@ test('unmanaged fallback credential requires explicit save or discard choice and
     writeFile(paths.cli, unmanagedBytes);
     writeFile(paths.cliMarker, '1');
 
-    assert.equal(needsUnmanagedChoice(agent, 'UB'), true);
+    assert.equal(!!switchBackupNotice(agent, 'UB'), true);
     await assert.rejects(useAccount(agent, 'UB'), /明确选择/);
     assert.equal(agent.identity().email, 'ua@example.test');
     assert.deepEqual(fs.readFileSync(paths.cli), unmanagedBytes);
@@ -843,7 +843,7 @@ test('unmanaged fallback credential requires explicit save or discard choice and
     for (const b of backups) fs.rmSync(profileDir('agy', b), { recursive: true, force: true });
     await useAccount(agent, 'UA');
     writeFile(paths.cli, unmanagedBytes);
-    assert.equal(needsUnmanagedChoice(agent, 'UB'), true);
+    assert.equal(!!switchBackupNotice(agent, 'UB'), true);
     await useAccount(agent, 'UB', { saveUnmanaged: false });
     assert.equal(fs.existsSync(paths.cli), false);
     assert.deepEqual(listProfiles('agy').sort(), before.sort());
@@ -964,7 +964,7 @@ test('switching preserves independent Keychain and file logins', { skip: process
     writeFile(paths.desktop, token('desk-b@example.test', 1));
     writeFile(paths.desktopMarker, '1', 10_000);
 
-    assert.equal(needsUnmanagedChoice(agent, 'TARGET-C'), true);
+    assert.equal(!!switchBackupNotice(agent, 'TARGET-C'), true);
     await useAccount(agent, 'TARGET-C', { saveUnmanaged: true });
     const savedEmails = listProfiles('agy').map(p => agent.identity(profileDir('agy', p))?.email).sort();
     assert.deepEqual(savedEmails, ['desk-b@example.test', 'masked-a@example.test', 'target-c@example.test']);
@@ -980,8 +980,15 @@ test('switching preserves independent Keychain and file logins', { skip: process
       token: { access_token: 'a2', refresh_token: 'cli-unique-rt', expiry: '2027-05-01T00:00:00Z' } }));
     atomicWrite(path.join(profileDir('agy', 'AMB'), agent.authFiles[0]), poolB);
     writeFile(paths.cli, cliB);
-    await assert.rejects(useAccount(agent, 'AMB'), /无法确认新旧/);
+    assert.deepEqual(switchBackupNotice(agent, 'AMB'), {
+      detail: 'CLI 登录 amb@example.test 与「AMB」使用不同授权。', saveByDefault: false,
+    });
+    await assert.rejects(useAccount(agent, 'AMB'), /明确选择/);
     assert.deepEqual(fs.readFileSync(paths.cli), cliB);
+    assert.deepEqual(readCredentialFile(path.join(profileDir('agy', 'AMB'), agent.authFiles[0])), poolB);
+    await useAccount(agent, 'AMB', { saveUnmanaged: true });
+    const saved = listProfiles('agy').find(name => name.startsWith('backup-'));
+    assert.deepEqual(readCredentialFile(path.join(profileDir('agy', saved), agent.authFiles[0])), cliB);
     assert.deepEqual(readCredentialFile(path.join(profileDir('agy', 'AMB'), agent.authFiles[0])), poolB);
   });
 
@@ -1077,7 +1084,7 @@ test('explicit isolated macOS user: compact system-readable writes and long cred
   }
 });
 
-test('A2, A4 & B2: same-email independent tokens never merge/delete, rollback only undoes AGS-touched unchanged sources, and Antigravity verifyTarget retains rotated temp dir on usage failure', { skip: process.platform !== 'darwin' }, async () => {
+test('A2 & A4: same-email independent tokens never merge/delete and rollback only undoes AGS-touched unchanged sources', { skip: process.platform !== 'darwin' }, async () => {
   const makeSameExpiry = (email, rt, expiryIso = '2028-06-01T00:00:00Z') => Buffer.from(JSON.stringify({
     auth_method: 'consumer',
     id_token_email: email,
@@ -1189,29 +1196,6 @@ test('A2, A4 & B2: same-email independent tokens never merge/delete, rollback on
     } finally {
       state.failWrite = false;
       store.setActiveProfile = origSetActive;
-    }
-
-    // B2 (Antigravity): External credential verification rotates token via ACP, then /usage fails -> temp dir MUST be retained and surfaced!
-    const cliMod = require('../dist/antigravity-cli');
-    const { createTemporaryCredentials, releaseTemporaryCredentials } = require('../dist/temporary-credentials');
-    const origIsolated = cliMod.queryIsolatedUsage;
-    let retainedAgyTemp = '';
-    cliMod.queryIsolatedUsage = async () => {
-      retainedAgyTemp = createTemporaryCredentials('agy-b2');
-      return {
-        rotated: token('a4-init@example.test', 99),
-        error: new Error('模拟 /usage 网络超时'),
-        temporaryDirectory: retainedAgyTemp,
-      };
-    };
-    try {
-      const q = await agent.queryCredential(token('a4-init@example.test', 2), { verifyTarget: token('a4-init@example.test', 1) });
-      assert.equal(q.verifiedReplacement, false);
-      assert.ok(retainedAgyTemp && fs.existsSync(retainedAgyTemp), 'rotated Antigravity temp dir must survive usage error');
-      assert.ok((q.status.extra || '').includes(retainedAgyTemp));
-    } finally {
-      cliMod.queryIsolatedUsage = origIsolated;
-      if (retainedAgyTemp) releaseTemporaryCredentials(retainedAgyTemp);
     }
   });
 });

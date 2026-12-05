@@ -1,6 +1,6 @@
 {
   "name": "agent-switcher",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Multi-account & quota manager for AI coding agents",
   "main": "dist/main.js",
   "bin": {
@@ -90,7 +90,6 @@
       "dist/**/*.js",
       "renderer/**/*",
       "assets/**/*",
-      "!assets/icon-candidates/**/*",
       "!assets/windows/**/*"
     ],
     "directories": {

@@ -537,3 +537,47 @@ test('zero-download GitHub release signing verifies commit, build workflow, and 
   }
   assert.ok(calls.some(c => c[0] === 'gh' && c[1] === 'release' && c[2] === 'edit' && c.includes('--latest') && c.includes('--draft=false')));
 });
+
+test('releases without a matching signed installer keep available status and GitHub guidance across restarts without becoming downloaded', async () => {
+  const version = '1.2.0';
+  const cases = [
+    { options: { platform: 'win32', arch: 'x64' }, data: release(version, true, [assetName(version)]), message: /没有适用于当前系统和架构的安装包.*GitHub/ },
+    { options: { platform: 'linux', arch: 'x64' }, data: release(version, true, [assetName(version), `AgentSwitcher-Setup-${version}-x64.exe`]), message: /前往 GitHub 发布页查看适用于此系统的安装包/ },
+    { options: { platform: 'darwin', arch: 'arm64' }, data: release(version, false, [assetName(version)]), message: /缺少有效的发布者签名.*GitHub/ },
+  ];
+  for (const item of cases) {
+    const f = fixture(item.options);
+    f.updates.setAutoCheck(false);
+    f.network.responses.push(response(item.data));
+    const checked = await f.updates.check();
+    assert.equal(checked.status, 'available');
+    assert.equal(checked.release.version, version);
+    assert.equal(checked.release.downloadable, false);
+    assert.match(checked.message, item.message);
+
+    // Even if a matching download file path is injected into the cache, missing or unsigned assets must never restore as downloaded.
+    const cacheFile = path.join(f.root, 'app-updates.json');
+    const cached = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+    fs.mkdirSync(f.options.downloadsDir, { recursive: true });
+    const fakeDir = fs.mkdtempSync(path.join(f.options.downloadsDir, 'AgentSwitcher-update-'));
+    const fakeFile = path.join(fakeDir, cached.record.info.name || 'fake.bin');
+    fs.writeFileSync(fakeFile, payload);
+    fs.writeFileSync(cacheFile, JSON.stringify({ ...cached, downloadedPath: fakeFile }));
+
+    const restored = new AppUpdates(f.options, key.publicKey);
+    const state = restored.getState();
+    assert.equal(state.status, 'available');
+    assert.equal(state.release?.version, version);
+    assert.equal(state.release?.downloadable, false);
+    assert.match(state.message, item.message);
+    await assert.rejects(restored.download(), /暂无可下载/);
+    await assert.rejects(restored.prepareInstall());
+    restored.stop();
+
+    // Upgrading to the cached version clears the cached notice cleanly.
+    const upgraded = new AppUpdates({ ...f.options, currentVersion: version }, key.publicKey);
+    assert.equal(upgraded.getState().status, 'idle');
+    assert.equal(upgraded.getState().release, undefined);
+    upgraded.stop();
+  }
+});

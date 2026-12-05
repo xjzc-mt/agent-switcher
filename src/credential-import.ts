@@ -1,8 +1,8 @@
-import { importPool } from './import-pool';
+import { importPool, planImport, type ImportPlan, type PlanItemInput } from './import-pool';
 import path from 'path';
 import { Worker } from 'worker_threads';
 import { randomUUID } from 'crypto';
-import { resolveAgent, availableCredentialUpdateTarget, CredentialUpdateTarget } from './accounts';
+import { resolveAgent, CredentialUpdateTarget } from './accounts';
 import { ParsedBackup, emptyCredentialBackup, appendCredentialEntry, installBackup, ImportResult } from './backup';
 import { profileNameError, profileNameKey } from './store';
 import { parseCredentialDocument } from './credential-document';
@@ -12,17 +12,19 @@ export interface CredentialImportItem {
   key: string;
   agent?: string;
   profile: string;
+  sourceProfile?: string;
   email?: string;
   fileName?: string;
   sourceIndex?: number;
   state: 'ready' | 'update' | 'duplicate' | 'error';
-  duplicate?: { key: string; profile: string; source: 'pool' | 'batch' };
+  duplicate?: { key: string; profile: string; source: 'pool' | 'batch'; reason?: 'same' | 'older' };
   error?: string;
 }
 export interface CredentialBatch {
   parsed: ParsedBackup;
   items: CredentialImportItem[];
   updates: Map<string, CredentialUpdateTarget>;
+  plan?: ImportPlan;
 }
 function defaultName(fileName: string | undefined, email: string | undefined, agent: string): string {
   const stem = fileName?.replace(/\.(?:json|jsonl|ndjson|jsonc)$/i, '').replace(/^\./, '').trim();
@@ -33,33 +35,64 @@ function defaultName(fileName: string | undefined, email: string | undefined, ag
 }
 
 /** Only identity metadata is exposed to the renderer. Credential bytes stay in the main process. */
-function classify(batch: CredentialBatch): void {
+function classify(batch: CredentialBatch, renameCollisions = true): void {
   const pool = importPool();
   const parsedItems = new Map(batch.parsed.items.map(item => [item.key, item]));
+  const planInputs: PlanItemInput[] = [];
   for (const item of batch.items) {
     if (item.state === 'error' || !item.agent) continue;
     const agent = resolveAgent(item.agent);
-    const { names: used, byIdentity } = pool(agent);
     const identity = batch.parsed.identities.get(item.key)!;
-    const duplicate = byIdentity.get(identity.id);
-    const update = duplicate?.source === 'pool' ? availableCredentialUpdateTarget(agent, duplicate.profile) : undefined;
-    item.state = update ? 'update' : duplicate ? 'duplicate' : 'ready';
-    item.duplicate = duplicate && !update ? { key: duplicate.key, profile: duplicate.profile, source: duplicate.source } : undefined;
-    if (update) {
-      item.profile = update.profile;
-      batch.updates.set(item.key, update);
-    } else if (!duplicate) {
-      const original = item.profile;
-      let suffix = 2;
-      while (used.has(profileNameKey(item.profile))) item.profile = `${original.slice(0, 80)} (${suffix++})`;
+    const bytes = batch.parsed.groups.get(item.key)!.get(agent.authFiles[0])!;
+    planInputs.push({ key: item.key, agent, profile: item.profile, identity, bytes });
+  }
+  const plan = planImport(planInputs, pool, { archive: Boolean(batch.parsed.archive), allowUnknown: true });
+  batch.plan = plan;
+  const usedByAgent = new Map<string, Set<string>>();
+  const usedNames = (agentId: string) => {
+    let used = usedByAgent.get(agentId);
+    if (!used) { used = new Set(pool(resolveAgent(agentId)).names); usedByAgent.set(agentId, used); }
+    return used;
+  };
+  for (const item of batch.items) {
+    if (item.state === 'error' || !item.agent) continue;
+    const planned = plan.entries.get(item.key);
+    if (!planned) continue;
+    if (planned.kind === 'update' && planned.target) {
+      item.state = 'update';
+      item.duplicate = undefined;
+      if (item.profile !== planned.target.profile) item.sourceProfile = item.profile;
+      item.profile = planned.target.profile;
+      batch.updates.set(item.key, planned.target);
+    } else if (planned.kind === 'duplicate') {
+      item.state = 'duplicate';
+      item.duplicate = planned.duplicate;
+    } else {
+      item.state = 'ready';
+      item.duplicate = undefined;
+      const used = usedNames(item.agent);
+      if (renameCollisions) {
+        const original = item.profile;
+        let suffix = 2;
+        while (used.has(profileNameKey(item.profile))) item.profile = `${original.slice(0, 80)} (${suffix++})`;
+        parsedItems.get(item.key)!.profile = item.profile;
+      }
       used.add(profileNameKey(item.profile));
-      parsedItems.get(item.key)!.profile = item.profile;
     }
-    if (update || !duplicate) byIdentity.set(identity.id, { key: item.key, profile: item.profile, source: 'batch' });
+  }
+  for (const item of batch.items) {
+    if (item.duplicate?.source === 'batch') item.duplicate.profile = parsedItems.get(item.duplicate.key)?.profile ?? item.duplicate.profile;
   }
 }
 
 type CredentialDocument = ReturnType<typeof parseCredentialDocument>;
+
+/** Classify a standard archive for preview so users can see and toggle in-place updates. */
+export function classifyBackup(parsed: ParsedBackup): CredentialBatch {
+  const batch: CredentialBatch = { parsed, updates: new Map(), items: parsed.items.map(item => ({ ...item, state: 'ready' })) };
+  classify(batch, false);
+  return batch;
+}
 
 /** Older backups with nonportable names use the existing editable import preview. */
 export function editableBackup(parsed: ParsedBackup): CredentialBatch | undefined {
@@ -115,7 +148,7 @@ export async function installCredentialBatch(batch: CredentialBatch, keys: strin
     if (batch.updates.has(key) && names[key] !== batch.updates.get(key)!.profile) throw new Error('更新凭据会保留原账号名称');
     renamed.set(key, names[key]);
   }
-  const result = keys.length ? await installBackup(batch.parsed, keys, renamed, batch.updates) : { imported: [], skipped: [] };
+  const result = keys.length ? await installBackup(batch.parsed, keys, renamed, batch.updates, batch.plan) : { imported: [], skipped: [] };
   return {
     ...result,
     skipped: [...batch.items.filter(item => item.state === 'duplicate').map(item => ({ key: item.key, existing: item.duplicate!.key })), ...result.skipped],

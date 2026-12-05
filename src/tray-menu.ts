@@ -14,6 +14,7 @@ export interface TrayAccount {
   windows: { label: string; usedPercent?: number; invalidated: boolean; resetsAt?: number }[];
   cached?: boolean;
   expired: boolean;
+  expiry?: { text: string; level: 'soon' | 'urgent' | 'expired' };
 }
 export interface TrayGroup {
   id: TrayAgent;
