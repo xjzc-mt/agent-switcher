@@ -6,7 +6,11 @@ import * as vault from './credential-vault';
 
 export type CredentialWriter = Pick<typeof vault, 'encodeCredentialFile' | 'verifyCredentialWrite'>;
 
-export const validCalendarDate: (value: unknown) => value is string = require('../renderer/account-policy.js').validCalendarDate;
+export function validCalendarDate(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const utc = new Date(`${value}T00:00:00Z`);
+  return Number.isFinite(utc.getTime()) && utc.toISOString().slice(0, 10) === value;
+}
 
 export function ensureDir(dir: string): void {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
