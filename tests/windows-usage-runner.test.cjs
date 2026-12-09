@@ -116,7 +116,19 @@ test('Windows recovery requires Job drain proof and recovers the sealed output a
     fs.writeFileSync(token, 'new credentials');
     require('node:assert/strict').throws(() => temp.readDrainedAntigravityQuota(dir), /仍在处理/);
     fs.writeFileSync(path.join(dir, '.ags-win-drained-' + process.pid), '1');
+    const origLstat = fs.lstatSync, origFstat = fs.fstatSync;
+    fs.lstatSync = (target, opts) => {
+      const s = origLstat(target, opts);
+      if (s && target === token) s.dev = opts?.bigint ? 0n : 0;
+      return s;
+    };
+    fs.fstatSync = (fd, opts) => {
+      const s = origFstat(fd, opts);
+      s.dev = opts?.bigint ? 0x8c2a1b34n : 0x8c2a1b34;
+      return s;
+    };
     const bytes = temp.readDrainedAntigravityQuota(dir);
+    fs.lstatSync = origLstat; fs.fstatSync = origFstat;
     temp.recordAntigravityQuotaOutput(dir, bytes);
     require('node:assert/strict').equal(fs.existsSync(token), false);
     process.stdout.write(dir);

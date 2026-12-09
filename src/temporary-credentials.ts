@@ -315,6 +315,24 @@ export function antigravityQuotaTokenPath(directory: string): string {
   return path.join(directory, ...(process.platform === 'win32' ? ['cli-home'] : []), '.gemini/antigravity-cli/antigravity-oauth-token');
 }
 
+function readCheckedQuotaFile(file: string, modeMask: number): Buffer | undefined {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false, bigint: true });
+  if (!stat) return;
+  const checkOwner = process.platform !== 'win32';
+  if (!stat.isFile() || stat.nlink !== 1n || stat.size > 1024n * 1024n ||
+      (checkOwner && (Number(stat.uid) !== process.getuid!() || (Number(stat.mode) & modeMask)))) {
+    throw new PendingQuotaConflict();
+  }
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+  try {
+    const actual = fs.fstatSync(fd, { bigint: true });
+    // Windows 11 24H2+ GetFileInformationByName (lstat) can report dev === 0n while fstat queries the volume serial.
+    const sameDev = actual.dev === stat.dev || (process.platform === 'win32' && (stat.dev === 0n || actual.dev === 0n));
+    if (!actual.isFile() || actual.nlink !== 1n || !sameDev || actual.ino !== stat.ino) throw new PendingQuotaConflict();
+    return fs.readFileSync(fd);
+  } finally { fs.closeSync(fd); }
+}
+
 function readAntigravityOutput(directory: string, record: Owner): Buffer | undefined {
   const file = antigravityQuotaTokenPath(directory);
   if (process.platform === 'win32') {
@@ -326,22 +344,8 @@ function readAntigravityOutput(directory: string, record: Owner): Buffer | undef
       throw new PendingQuotaConflict(true, 'recovery-owner-unknown');
     }
   }
-  const checkOwner = process.platform !== 'win32';
-  if (hasUnsafeParent(file, roots().temporary, checkOwner)) throw new PendingQuotaConflict();
-  try {
-    const stat = fs.lstatSync(file);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024 * 1024 ||
-        (checkOwner && (stat.uid !== process.getuid!() || (stat.mode & 0o022)))) throw new PendingQuotaConflict();
-    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
-    try {
-      const actual = fs.fstatSync(fd);
-      if (!actual.isFile() || actual.dev !== stat.dev || actual.ino !== stat.ino) throw new PendingQuotaConflict();
-      return fs.readFileSync(fd);
-    } finally { fs.closeSync(fd); }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-    throw error;
-  }
+  if (hasUnsafeParent(file, roots().temporary, process.platform !== 'win32')) throw new PendingQuotaConflict();
+  return readCheckedQuotaFile(file, 0o022);
 }
 
 export class PendingQuotaConflict extends Error {
@@ -362,16 +366,7 @@ export class ConsumedCodexRotation extends PendingQuotaConflict {
 
 /** Read back only a private, regular file inside a stopped Codex query's checked directory. */
 function codexRecoveryFile(file: string): Buffer | undefined {
-  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-  if (!stat) return;
-  if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024 * 1024 || (process.platform !== 'win32' &&
-      (stat.uid !== process.getuid!() || (stat.mode & 0o077)))) throw new PendingQuotaConflict();
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
-  try {
-    const actual = fs.fstatSync(fd);
-    if (actual.dev !== stat.dev || actual.ino !== stat.ino) throw new PendingQuotaConflict();
-    return fs.readFileSync(fd);
-  } finally { fs.closeSync(fd); }
+  return readCheckedQuotaFile(file, 0o077);
 }
 
 export function pendingCodexQuota(identity: string, token: string, original: Buffer, revision?: string) {

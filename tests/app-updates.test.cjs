@@ -757,7 +757,7 @@ test('macOS incremental patch selects matching runtimeId, verifies and re-signs 
     fs.copyFileSync('/usr/bin/true', path.join(appDir, 'Contents/MacOS/AgentSwitcher'));
     fs.chmodSync(path.join(appDir, 'Contents/MacOS/AgentSwitcher'), 0o755);
     fs.writeFileSync(path.join(appDir, 'Contents/Info.plist'), plistFor(ver));
-    await asar.createPackage(src, path.join(appDir, 'Contents/Resources/app.asar'));
+    await asar.createPackage(src.replace(/\\/g, '/'), path.join(appDir, 'Contents/Resources/app.asar'));
     native.execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', appDir]);
   };
 
@@ -871,7 +871,7 @@ test('Windows incremental patch verifies embedded helper SHA-256 manifest, rejec
   const oldSrc = path.join(f.root, 'win-asar-old');
   fs.mkdirSync(oldSrc, { recursive: true });
   fs.writeFileSync(path.join(oldSrc, 'package.json'), JSON.stringify({ version: '1.0.0' }));
-  await asar.createPackage(oldSrc, path.join(appDir, 'resources/app.asar'));
+  await asar.createPackage(oldSrc.replace(/\\/g, '/'), path.join(appDir, 'resources/app.asar'));
 
   // Build v1.2.0 unpacked output and patch zip.
   const releaseDir = path.join(f.root, 'release');
@@ -881,7 +881,7 @@ test('Windows incremental patch verifies embedded helper SHA-256 manifest, rejec
   fs.writeFileSync(path.join(newSrc, 'package.json'), JSON.stringify({ version: '1.2.0' }));
   fs.writeFileSync(path.join(newSrc, 'dist/windows-helpers/sha256.json'), JSON.stringify(shaManifest));
   fs.mkdirSync(path.join(unpacked, 'resources/app.asar.unpacked/dist/windows-helpers'), { recursive: true });
-  await asar.createPackage(newSrc, path.join(unpacked, 'resources/app.asar'));
+  await asar.createPackage(newSrc.replace(/\\/g, '/'), path.join(unpacked, 'resources/app.asar'));
   for (const [name, content] of Object.entries(helpers)) {
     fs.writeFileSync(path.join(unpacked, 'resources/app.asar.unpacked/dist/windows-helpers', `${name}.exe`), content);
   }
