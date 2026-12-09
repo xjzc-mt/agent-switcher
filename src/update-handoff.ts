@@ -20,7 +20,9 @@ export class InvalidMacBundle extends Error {
   constructor() { super(InvalidMacBundle.messageForUser); }
 }
 export class InvalidPatchBundle extends Error {
-  constructor(message = '增量更新包校验未通过，已切换为完整安装包') { super(message); }
+  constructor(cause?: unknown, message = '增量更新包校验未通过，已切换为完整安装包') {
+    super(message, cause !== undefined ? { cause } : undefined);
+  }
 }
 export interface UpdateHandoff { launch(): Promise<void>; dispose(): Promise<void> }
 export interface InstallEnvironment {
@@ -139,7 +141,13 @@ async function extractVerifiedPatch(image: string, payloadDir: string, platform:
     ? new Set(['bundle.bin', 'Info.plist'])
     : new Set(['bundle.bin', ...WIN_HELPERS.map(name => `helpers/${name}.exe`)]);
   let zip: unzipper.CentralDirectory;
-  try { zip = await unzipper.Open.file(image); } catch { throw new InvalidPatchBundle(); }
+  try {
+    const stat = await rawFs.promises.lstat(image);
+    if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_PATCH_BYTES) throw new InvalidPatchBundle('patch-stat');
+    zip = await unzipper.Open.buffer(await rawFs.promises.readFile(image));
+  } catch (error) {
+    throw error instanceof InvalidPatchBundle ? error : new InvalidPatchBundle(error);
+  }
   if (zip.files.length > 16) throw new InvalidPatchBundle();
   const extracted = new Map<string, Buffer>();
   let total = 0;

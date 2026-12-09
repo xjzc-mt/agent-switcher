@@ -858,6 +858,10 @@ test('Windows incremental patch verifies embedded helper SHA-256 manifest, rejec
   const { buildUpdatePatch } = require('../scripts/build-update-patch.cjs');
   const { patchSigningBytes, releasePatchAssetName } = require('../dist/release-manifest');
 
+  const packWinAsar = async (srcDir, destFile, relPaths) => {
+    const out = await asar.createPackageFromFiles(srcDir, destFile, relPaths.map(rel => path.join(srcDir, rel)));
+    if (out && !out.closed) await EventEmitter.once(out, 'close');
+  };
   const f = fixture();
   const runtimeId = 'f'.repeat(64);
   const helpers = { AgySandbox: 'sandbox-v2', AntigravityCredential: 'cred-v2', DesktopWindows: 'desk-v2' };
@@ -871,7 +875,7 @@ test('Windows incremental patch verifies embedded helper SHA-256 manifest, rejec
   const oldSrc = path.join(f.root, 'win-asar-old');
   fs.mkdirSync(oldSrc, { recursive: true });
   fs.writeFileSync(path.join(oldSrc, 'package.json'), JSON.stringify({ version: '1.0.0' }));
-  await asar.createPackage(oldSrc.replace(/\\/g, '/'), path.join(appDir, 'resources/app.asar'));
+  await packWinAsar(oldSrc, path.join(appDir, 'resources/app.asar'), ['package.json']);
 
   // Build v1.2.0 unpacked output and patch zip.
   const releaseDir = path.join(f.root, 'release');
@@ -881,7 +885,9 @@ test('Windows incremental patch verifies embedded helper SHA-256 manifest, rejec
   fs.writeFileSync(path.join(newSrc, 'package.json'), JSON.stringify({ version: '1.2.0' }));
   fs.writeFileSync(path.join(newSrc, 'dist/windows-helpers/sha256.json'), JSON.stringify(shaManifest));
   fs.mkdirSync(path.join(unpacked, 'resources/app.asar.unpacked/dist/windows-helpers'), { recursive: true });
-  await asar.createPackage(newSrc.replace(/\\/g, '/'), path.join(unpacked, 'resources/app.asar'));
+  await packWinAsar(newSrc, path.join(unpacked, 'resources/app.asar'), [
+    'dist', 'dist/windows-helpers', 'dist/windows-helpers/sha256.json', 'package.json',
+  ]);
   for (const [name, content] of Object.entries(helpers)) {
     fs.writeFileSync(path.join(unpacked, 'resources/app.asar.unpacked/dist/windows-helpers', `${name}.exe`), content);
   }
