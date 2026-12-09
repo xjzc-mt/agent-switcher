@@ -44,7 +44,7 @@ module.exports = suite(
     await evaluate('window.testApi.clearInjection(); loadStatus()');
     await evaluate('document.getElementById("toastBox").replaceChildren()');
     await evaluate('window.testApi.setImportMode("encrypted")');
-    await openAdd('backup'); await click('#btnChooseBackup');
+    await openAdd('session'); await click('#btnChooseSessionFile');
     assert.equal(await evaluate('document.querySelector("#backupPasswordField").hidden'),false);
     assert.equal(await evaluate('document.querySelector("#backupFileName").textContent'),'test-backup.ags');
     assert.equal(await evaluate('document.querySelectorAll("dialog[open]").length'),1);

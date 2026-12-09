@@ -65,7 +65,10 @@ contextBridge.exposeInMainWorld('providerTestApi', {
     Object.assign(data[1].status, { fetchedAt: activeSnapshotAt, checkedAt: activeSnapshotAt });
   },
   cli: (state, version) => { Object.assign(data[1].management, {
-    cliStatus:{state,version}, quota:state==='ready', isolatedLogin:state==='ready',
+    cliStatus:{state,version},
+    cliGuide: state === 'missing' ? { shell: '终端', command: 'curl -fsSL https://antigravity.google/cli/install.sh | bash' }
+      : state === 'outdated' ? { shell: '终端', command: 'agy update' } : undefined,
+    quota:state==='ready', isolatedLogin:state==='ready',
     loginLabel:state==='ready'?undefined:'打开 Antigravity 登录',
   }); },
   desktopLogin: email => {
@@ -145,7 +148,7 @@ contextBridge.exposeInMainWorld('api', {
  setSidebarLayout:async(collapsed,width)=>process.argv.includes('--test-window-layout')?ipcRenderer.invoke('test-window-layout',collapsed,width):contextBridge.executeInMainWorld({func:sidebarWidth=>({minWidth:AccountLayout.minimumWidth(sidebarWidth),minHeight:620}),args:[collapsed?56:width]}),
  getStatus:fixtureDashboard,
  recheckAntigravityCli:async()=>{calls.push({method:'recheck-agy'});return fixtureDashboard();},
- openAntigravityInstall:async()=>{calls.push({method:'open-agy-install'});},
+ copyAntigravityCli:async(mode)=>{calls.push({method:'copy-agy-cli',mode});return {ok:true};},
  getSettings:async()=>settings,
  saveSettings:async(value)=>{
    if(failNextSettings){failNextSettings=false;throw new Error('模拟设置保存失败');}
@@ -160,10 +163,23 @@ contextBridge.exposeInMainWorld('api', {
  installAppUpdate: async () => recordAppUpdate('install'),
  setAutoUpdateCheck: async enabled => recordAppUpdate('auto', { autoCheck: enabled }),
  openProjectPage: async () => recordAppUpdate('project'),
- previewImport:async(kind,agent)=>{
+ previewDroppedImport: async (file, agent) => {
+   calls.push({ method:'drop-import', file: file.name, agent });
+   return { id:'encrypted', needsPassword:true, fileName:file.name };
+ },
+ importRefreshTokens: async (_text,id) => {
+   calls.push({ method:'import-tokens', id });
+   return { imported:[id+'/test-token'], skipped:[] };
+ },
+ previewImport:async(kind,agent,profile)=>{
+   if (profile) {
+     calls.push({method:'preview-update',id:agent,name:profile,source:'file'});
+     pendingCredentialUpdate={id:agent,name:profile};
+     return {id:'update-preview',updating:true,profile,items:[{key:`${agent}/${profile}`,agent,profile}]};
+   }
    calls.push({method:'preview-import',kind,agent});
    if(importMode==='canceled')return {canceled:true};
-   if(kind==='credentials'){
+   if(kind==='credentials'||importMode.startsWith('batch')){
      const initial=importItems.map((item,i)=>({...item,profile:['个人备用','工作备用'][i],state:'ready',fileName:'账号合集.json',sourceIndex:i+1}));
      if(importMode==='batch'||importMode==='batch-update'||importMode==='batch-update-busy')initial.push({key:'duplicate',agent:'codex',profile:'duplicate',email:'saved@example.test',fileName:'账号合集.json',sourceIndex:3,state:'duplicate',duplicate:{key:'codex/个人主力',profile:'个人主力',source:'pool'}},{key:'broken',profile:'',fileName:'账号合集.json',sourceIndex:4,state:'error',error:'格式无法识别'});
      if(importMode==='batch-update'||importMode==='batch-update-busy')Object.assign(initial[0],{profile:data[0].profiles[1].name,email:data[0].profiles[1].meta.email,state:'update'});

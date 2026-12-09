@@ -5,7 +5,7 @@ import path from 'path';
 import fs from 'fs';
 import { startCodexProcess } from '../codex-process';
 import { findWindowsCodexBinary, missingWindowsCodexRuntime } from '../windows-codex';
-import { windowsCodexFileIssue } from '../codex-file-auth';
+import { codexFileIssue } from '../codex-file-auth';
 import { codexRpcSteps, stepDiagnostic } from '../diagnostics';
 import { BaseAgent, StatusResult, QuotaDetail, QuotaWindow, Identity, CredentialFiles, CredentialQuery, QueryOptions } from './base';
 import { atomicWrite, readBuffer, readJsonFile, parseJsonBytes, jwtInfo, fingerprint, differentEmail, validCalendarDate } from '../utils';
@@ -217,16 +217,8 @@ export class CodexAgent extends BaseAgent {
     }
     try {
       if (fs.lstatSync(this.homeDir).isSymbolicLink()) return '登录目录是符号链接，请在官方客户端退出';
-      const config = fs.readFileSync(path.join(this.homeDir, 'config.toml'), 'utf8');
-      // Accept only an explicit, unambiguous root-level file backend. Never guess
-      // the precedence of keyring/auto, multiline TOML, or managed requirements.
-      const root = config.split(/^\s*\[/m)[0];
-      if (/["']{3}/.test(config) || (config.match(/^\s*cli_auth_credentials_store\s*=/gm) || []).length !== 1 ||
-          !/^\s*cli_auth_credentials_store\s*=\s*["']file["']\s*(?:#.*)?$/m.test(root) ||
-          fs.existsSync(path.join(this.homeDir, 'requirements.toml')) ||
-          fs.existsSync('/etc/codex/requirements.toml') || fs.existsSync('/etc/codex/managed_config.toml')) {
-        return '未确认 Codex 使用单一文件认证，请在官方客户端退出';
-      }
+      const issue = codexFileIssue(this.homeDir);
+      if (issue) return issue;
       const auth = readJsonFile<Record<string, unknown>>(path.join(this.homeDir, 'auth.json'));
       if (!auth || Object.keys(auth).some(key => !['auth_mode', 'OPENAI_API_KEY', 'tokens', 'last_refresh'].includes(key))) {
         return 'Codex 凭据结构尚未验证，请在官方客户端退出';
@@ -235,13 +227,13 @@ export class CodexAgent extends BaseAgent {
     } catch { return '无法确认 Codex 文件认证，请在官方客户端退出'; }
   }
   switchSupport(): string | undefined {
-    return process.platform === 'win32' ? windowsCodexFileIssue(this.homeDir) : undefined;
+    return process.platform === 'win32' ? codexFileIssue(this.homeDir) : undefined;
   }
   get usesCredentialRevisions() { return true; }
   management() {
     const defaults = { quota: true, storage: 'file' as const, canSaveCurrent: true, isolatedLogin: true }, notice = this.switchSupport();
     return notice ? { ...defaults, storage: 'unknown' as const, canSaveCurrent: false,
-      isolatedLogin: !windowsCodexFileIssue(this.homeDir, true), notice } : defaults;
+      isolatedLogin: !codexFileIssue(this.homeDir, true), notice } : defaults;
   }
   readCredentials(dir = this.homeDir) {
     if (dir === this.homeDir && this.switchSupport()) return { 'auth.json': null };
@@ -339,7 +331,7 @@ export class CodexAgent extends BaseAgent {
   }
 
   // Protocol: https://developers.openai.com/codex/app-server#initialization
-  queryLiveRpc(home: string, allowRefresh = true, forceRefresh = false): Promise<{ account?: Account | null; rates?: RateResponse }> {
+  queryLiveRpc(home: string, allowRefresh = true, forceRefresh = false, accountOnly = false): Promise<{ account?: Account | null; rates?: RateResponse }> {
     const bin = this.findCodexBinary();
     if (!bin) return Promise.reject(new Error(this.missingRuntimeMessage('未找到 Codex CLI')));
     return new Promise((resolve, reject) => {
@@ -410,7 +402,7 @@ export class CodexAgent extends BaseAgent {
             if (!account) {
               if (!refreshLogin()) finish(new CodexQueryError('未读取到登录状态，请刷新重试', 'account-unavailable'));
             }
-            else if (account.type === 'apiKey') finish();
+            else if (accountOnly || account.type === 'apiKey') finish();
             else {
               refreshFailure = undefined;
               stderrTail = '';
@@ -422,6 +414,27 @@ export class CodexAgent extends BaseAgent {
       const timer = setTimeout(() => finish(new CodexQueryError(networkGuidance)), 20000);
       server.send({ method: 'initialize', id: 0, params: { clientInfo: { name: 'agent-switcher', version: require('../../package.json').version } } });
     });
+  }
+
+  async completeImportedLogin(home: string, token: string) {
+    const file = path.join(home, 'auth.json');
+    // Codex expects an account_id field even before this private file has an identity.
+    // Only the CLI's resulting credentials may supply the actual account ID.
+    atomicWrite(file, JSON.stringify({ auth_mode: 'chatgpt', last_refresh: new Date().toISOString(), tokens: {
+      account_id: '', id_token: minimalIdToken({}), access_token: '', refresh_token: token,
+    } }));
+    let plan: string | undefined, failure: unknown;
+    try { plan = (await this.queryLiveRpc(home, true, true, true)).account?.planType; }
+    catch (error) { failure = error; }
+    const output = parseJsonBytes<CodexAuth>(readBuffer(file));
+    const claims = codexAuthClaims(output);
+    // Workspace discovery can fail after the CLI already persisted the renewed login.
+    if (output?.tokens?.access_token && claims.jwtAccountId && !claims.accountId && !claims.conflict) {
+      output.tokens.account_id = claims.jwtAccountId;
+      atomicWrite(file, JSON.stringify(output));
+    }
+    if (failure && !output?.tokens?.access_token) throw failure;
+    return plan || this.subscriptionBilling(readBuffer(file))?.plan;
   }
 
   // The RPC receives only a private copy. The caller commits a rotation under the store lock.

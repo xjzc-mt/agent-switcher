@@ -98,7 +98,7 @@ test('fresh access uses a read-only nonpending copy and rechecks the login befor
 });
 
 test('Windows file login honors effective storage and keeps unidentified live credentials separate from saved accounts', async t => {
-  const {windowsCodexFileIssue} = require('../dist/codex-file-auth');
+  const {codexFileIssue} = require('../dist/codex-file-auth');
   const agent = fixtureAgent('windows-policy');
   const envKeys = ['ProgramData','OPENAI_API_KEY','CODEX_API_KEY','CODEX_ACCESS_TOKEN','OPENAI_FEDERATION_RULE_ID','OPENAI_IDENTITY_TOKEN_FILE'];
   const previous = envKeys.map(k => process.env[k]);
@@ -106,8 +106,11 @@ test('Windows file login honors effective storage and keeps unidentified live cr
   envKeys.forEach(k => delete process.env[k]);
   process.env.ProgramData = path.join(root,'ProgramData');
   process.env.OPENAI_API_KEY = 'sdk-fixture';
-  if (process.platform !== 'win32') t.mock.method(agent,'switchSupport',() => windowsCodexFileIssue(agent.homeDir));
   const system = path.join(process.env.ProgramData,'OpenAI','Codex');
+  if (process.platform !== 'win32') {
+    t.mock.method(agent,'switchSupport',() => codexFileIssue(agent.homeDir, false, system));
+    t.mock.method(require('../dist/codex-file-auth'),'codexFileIssue',(home,isolated) => codexFileIssue(home,isolated,system));
+  }
   fs.mkdirSync(system,{recursive:true}); fs.mkdirSync(agent.homeDir);
   const userConfig = path.join(agent.homeDir,'config.toml'), requirements = path.join(system,'requirements.toml');
   assert.equal(agent.switchSupport(),undefined);

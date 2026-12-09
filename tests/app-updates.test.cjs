@@ -581,3 +581,54 @@ test('releases without a matching signed installer keep available status and Git
     upgraded.stop();
   }
 });
+
+test('Windows install staging resolves redirected LOCALAPPDATA, locks AGS-Temp, and wraps helper failures cleanly', async t => {
+  const winName = 'AgentSwitcher-Setup-1.2.0-x64.exe';
+  const f = fixture({ platform: 'win32', arch: 'x64' });
+  f.network.responses.push(response(release('1.2.0', true, [winName])));
+  f.network.manifestResponse = response(signedManifest('1.2.0', { name: winName }));
+  await f.updates.check();
+  await completed(f);
+
+  const realLocal = path.join(f.root, 'real-local'), linkLocal = path.join(f.root, 'junction-local');
+  fs.mkdirSync(realLocal, { recursive: true });
+  fs.symlinkSync(realLocal, linkLocal, 'dir');
+  const prevDescriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+  const prevLocal = process.env.LOCALAPPDATA;
+  Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+  process.env.LOCALAPPDATA = linkLocal;
+  t.after(() => {
+    if (prevDescriptor) Object.defineProperty(process, 'platform', prevDescriptor);
+    if (prevLocal === undefined) delete process.env.LOCALAPPDATA; else process.env.LOCALAPPDATA = prevLocal;
+  });
+
+  const helperMod = require('../dist/windows-helper'), cp = require('node:child_process');
+  t.mock.method(helperMod, 'windowsHelper', () => 'C:\\Program Files\\AGS\\AntigravityCredential.exe');
+  let mode = 'acl-fail', inputs = [];
+  t.mock.method(cp, 'execFileSync', (_cmd, args, opts) => {
+    assert.deepEqual(args, ['directory']);
+    if (mode === 'missing') throw Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' });
+    if (mode === 'acl-fail') throw new Error('Command failed: C:\\Program Files\\AGS\\AntigravityCredential.exe directory');
+    const decoded = String(opts.input).trim().split('\n').map(line => Buffer.from(line, 'base64').toString('utf8'));
+    inputs = decoded;
+    for (const dir of [...decoded.slice(1), decoded[0]]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return '';
+  });
+
+  await assert.rejects(f.updates.prepareInstall(), err => {
+    assert.match(err.message, /无法建立当前 Windows 用户专用的安装暂存目录.*下载目录/);
+    assert.doesNotMatch(err.message, /AntigravityCredential\.exe|Command failed/);
+    return true;
+  });
+  assert.equal(f.updates.getState().status, 'downloaded');
+
+  mode = 'missing';
+  await assert.rejects(f.updates.prepareInstall(), /Windows 辅助组件缺失或被安全软件拦截/);
+
+  mode = 'ok';
+  const handoff = await f.updates.prepareInstall();
+  assert.equal(inputs.length, 2);
+  assert.equal(inputs[1], path.join(fs.realpathSync(linkLocal), 'AGS-Temp'));
+  assert.equal(path.dirname(inputs[0]), inputs[1]);
+  await handoff.dispose();
+});

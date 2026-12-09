@@ -2,7 +2,7 @@ import { hasPendingAntigravitySwitch } from '../antigravity-switch-recovery';
 import { recoverAntigravityQuota } from '../antigravity-quota-recovery';
 import { agentMetadata } from './metadata';
 import os from 'os';
-import { matchesQuotaIdentity, queryAccessTokenUsage, queryIsolatedUsage, querySharedUsage, AntigravityAccessRejected, AntigravityLoginRequired, antigravityCliStatus, resolveAntigravityCli } from '../antigravity-cli';
+import { matchesQuotaIdentity, queryAccessTokenUsage, queryIsolatedUsage, querySharedUsage, AntigravityAccessRejected, AntigravityLoginRequired, antigravityCliGuide, antigravityCliStatus, resolveAntigravityCli } from '../antigravity-cli';
 import { runningClients } from '../clients';
 import { windowsAntigravityVersion } from '../windows-desktop';
 import { hasWindowsAntigravityCredential } from '../antigravity-windows';
@@ -260,9 +260,10 @@ export class AntigravityAgent extends BaseAgent {
   }
   management(): AccountManagement {
     if (this.nativeEnabled) {
-      const cliStatus = this.cliStatus();
+      const cliStatus = this.cliStatus(), guide = antigravityCliGuide(cliStatus);
       const quota = cliStatus.state === 'ready', isolatedLogin = quota && process.platform !== 'win32';
       return { quota, storage: 'keychain', canSaveCurrent: true, isolatedLogin, cliStatus,
+        ...(guide && { cliGuide: { shell: guide.shell, command: guide.command } }),
         notice: '支持个人 Google 账号。切换前请结束共用认证的终端或 IDE 会话。',
         ...(!isolatedLogin && { loginLabel: '打开 Antigravity 登录', loginHint: '在官方桌面登录后，返回 AGS 保存当前账号。' }) };
     }

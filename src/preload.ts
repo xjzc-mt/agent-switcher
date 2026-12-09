@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { WindowCommand, TraySnapshot } from './tray-menu';
 contextBridge.exposeInMainWorld('api', {
   windowChrome: process.platform === 'win32' ? 'win32-overlay' : 'default',
@@ -35,7 +35,7 @@ contextBridge.exposeInMainWorld('api', {
     return () => ipcRenderer.removeListener('app-quit-state', listener);
   },
   getStatus: () => ipcRenderer.invoke('get-status'),
-  openAntigravityInstall: () => ipcRenderer.invoke('open-antigravity-install'),
+  copyAntigravityCli: (mode: 'command' | 'prompt') => ipcRenderer.invoke('copy-antigravity-cli', mode),
   recheckAntigravityCli: () => ipcRenderer.invoke('recheck-antigravity-cli'),
   setSidebarLayout: (collapsed: boolean, width: number) => ipcRenderer.invoke('set-sidebar-layout', collapsed, width),
   refreshAccount: (id: string, name?: string, force = false, source?: string) => ipcRenderer.invoke('refresh-account', id, name, force, source),
@@ -49,7 +49,10 @@ contextBridge.exposeInMainWorld('api', {
   renameProfile: (id: string, oldName: string, newName: string) => ipcRenderer.invoke('rename-profile', id, oldName, newName),
   setProfileSubscription: (id: string, name: string, subscription: unknown) => ipcRenderer.invoke('set-profile-subscription', id, name, subscription),
   exportProfiles: (items: Array<{ agent: string; profile: string }>, password: string) => ipcRenderer.invoke('export-profiles', items, password),
-  previewImport: (kind: string, agent?: string) => ipcRenderer.invoke('preview-import', kind, agent),
+  previewImport: (kind: string, agent?: string, profile?: string) => ipcRenderer.invoke('preview-import', kind, agent, undefined, profile),
+  previewDroppedImport: (file: File, agent: string, profile?: string) =>
+    ipcRenderer.invoke('preview-import', 'auto', agent, webUtils.getPathForFile(file), profile),
+  importRefreshTokens: (text: string, id: string, profile?: string) => ipcRenderer.invoke('import-refresh-tokens', text, id, profile),
   unlockImport: (id: string, password: string) => ipcRenderer.invoke('unlock-import', id, password),
   previewCredentials: (text: string, id: string) => ipcRenderer.invoke('preview-credentials', text, id),
   commitImport: (id: string, keys: string[], names?: Record<string, string>) => ipcRenderer.invoke('commit-import', id, keys, names),

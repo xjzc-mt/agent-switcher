@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { windowsHelper } from './windows-helper';
+import { checkWindowsHelperError, windowsHelper } from './windows-helper';
 import { randomUUID } from 'node:crypto';
 
 export function readRegularFile(file: string): Buffer | null {
@@ -42,8 +42,18 @@ export function hasUnsafeParent(file: string, root: string, requireOwner = false
 }
 
 /** Atomically create a directory whose protected inheritable ACL grants only the current user access. */
-export function createPrivateWindowsDirectory(directory: string): void {
-  execFileSync(windowsHelper('AntigravityCredential'), ['directory'], {
-    input: Buffer.from(directory).toString('base64') + '\n', timeout: 6000, windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'],
-  });
+export function createPrivateWindowsDirectory(
+  directory: string,
+  managedParents: string[] = [],
+  detail = '私有暂存目录，请检查本地应用数据目录权限',
+): void {
+  try {
+    const input = [directory, ...managedParents].map(item => Buffer.from(item).toString('base64')).join('\n') + '\n';
+    execFileSync(windowsHelper('AntigravityCredential'), ['directory'], {
+      input, timeout: 6000, windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'],
+    });
+  } catch (error) {
+    checkWindowsHelperError(error);
+    throw new Error(`无法建立当前 Windows 用户专用的${detail}`);
+  }
 }

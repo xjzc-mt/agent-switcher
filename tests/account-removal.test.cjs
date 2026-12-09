@@ -83,6 +83,14 @@ test('preview cannot delete a renamed account or a recreated directory with iden
   assert.equal(fs.existsSync(file(old)), true);
 });
 
+test('ordinary system view files do not block deletion of a card', async () => {
+  put(dir('A'), 'personal');
+  for (const file of ['.DS_Store', 'Thumbs.db', 'desktop.ini']) fs.writeFileSync(path.join(dir('A'), file), 'fixture');
+  const preview = await accounts.previewRemoveAccount(agent, 'A');
+  await accounts.removeAccount(agent, 'A', { preview });
+  assert.equal(fs.existsSync(dir('A')), false);
+});
+
 test('unknown files appearing after preview preserve the selected card and its aliases', async () => {
   put(dir('A'), 'personal');
   const preview = await accounts.previewRemoveAccount(agent, 'A');

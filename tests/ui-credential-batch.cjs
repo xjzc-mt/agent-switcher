@@ -5,15 +5,41 @@ module.exports = suite(
   { width: 880, height: 700 },
   async ({ window: w, run, load, pause, capture }) => {
     await load();
-    await run(`localStorage.clear();openSaveModal('codex');selectAddTab('session')`);
-    const entry=await run(`(()=>{const text=$('sessionCredentials').getBoundingClientRect(),button=$('btnChooseSessionFile').getBoundingClientRect();return {below:button.top>text.bottom,fullWidth:Math.abs(text.width-button.width)<1};})()`);
-    assert.deepEqual(entry,{below:true,fullWidth:true});
+    await run(`localStorage.clear();openSaveModal('codex')`);
+    assert.deepEqual(await run(`[...document.querySelectorAll('[data-add-tab]')].map(tab => tab.textContent)`), ['本地登录','导入']);
+    await run(`const transfer = new DataTransfer(); transfer.items.add(new File(['test'], 'drop.ags'));
+      $('saveModalOverlay').dispatchEvent(new DragEvent('drop', { bubbles:true, dataTransfer:transfer }));`);
+    await pause(45);
+    assert.equal(await run("activeDialog.tab"), 'session');
+    assert.equal(await run("$('backupPasswordField').hidden"), false);
+    assert.equal(await run("$('backupFileName').textContent"), 'drop.ags');
+    assert.equal(await run("$('backupFileBar').hidden"), false);
+    await run("resetAddImport()");
+    assert.equal(await run("$('btnConfirmSave').textContent"), '导入');
+    assert.equal(await run("$('btnConfirmSave').disabled"), true);
+    await run(`$('sessionCredentials').value='备用 rt_synthetic'; $('sessionCredentials').dispatchEvent(new Event('input'));`);
+    assert.equal(await run("$('btnConfirmSave').textContent"), '导入 1 个账号');
+    assert.equal(await run("$('btnConfirmSave').disabled"), false);
+    assert.equal(await run("testApi.calls().some(c=>c.method==='import-tokens')"), false);
+    await run(`$('sessionCredentials').value='["rt.1.synthetic_dot_one", "rt_synthetic_two"]'; $('sessionCredentials').dispatchEvent(new Event('input'));`);
+    assert.equal(await run("$('tokenImportCount').textContent"), '已识别 2 个 Token');
+    assert.equal(await run("$('btnConfirmSave').textContent"), '导入 2 个账号');
+    await run(`$('sessionCredentials').value='"access_token": "ya29.a0SyntheticShortLivedToken123456",'; $('sessionCredentials').dispatchEvent(new Event('input'));`);
+    assert.equal(await run("$('tokenImportCount').hidden"), true);
+    await run("submitAddAccount({preventDefault(){}})");
+    assert.match(await run("$('addAccountError').textContent"), /短期 Access Token.*1\/\/ 开头的 refresh_token/);
+    await run(`$('addAccountError').textContent=''; $('sessionCredentials').value='备用 rt_synthetic'; $('sessionCredentials').dispatchEvent(new Event('input'));`);
+    await run("submitAddAccount({preventDefault(){}})");
+    assert.equal(await run("testApi.calls().some(c=>c.method==='import-tokens')"), true);
+    await run("openSaveModal('codex');selectAddTab('session')");
+    const entry=await run(`(()=>{const text=$('sessionCredentials').getBoundingClientRect(),button=$('btnChooseSessionFile').getBoundingClientRect(),toggle=$('btnToggleExtract').getBoundingClientRect();return {below:button.top>=text.bottom,compact:button.width<text.width/2,sameRow:Math.abs(button.top+button.height/2-(toggle.top+toggle.height/2))<6};})()`);
+    assert.deepEqual(entry,{below:true,compact:true,sameRow:true});
     await capture('credential-import-entry.png');
     // Native form validation must not intercept choosing files with an empty textarea.
     await run(`window.testApi.setImportMode('canceled');$('btnChooseSessionFile').click()`);await pause(30);
     assert.equal(await run(`!!activeDialog.preview`),false);
     await run(`window.testApi.setImportMode('batch');$('btnChooseSessionFile').click()`);await pause(60);
-    await run(`window.testApi.setImportMode('canceled'); chooseImportFile('credentials')`);
+    await run(`window.testApi.setImportMode('canceled'); chooseImportFile()`);
     assert.equal(await run(`activeDialog.preview.kind`),'credentials', 'Canceling a picker must keep the open preview');
     assert.equal(await run(`$('sessionCredentials').required`),false);
     assert.equal(await run(`document.querySelectorAll('.credential-import-row').length`),4);
@@ -78,7 +104,8 @@ module.exports = suite(
     await run(`showAddPreview({id:'older-preview',kind:'credentials',items:[{key:'codex/older',agent:'codex',profile:'老备份',email:'old@example.test',state:'duplicate',duplicate:{key:'codex/个人主力',profile:'个人主力',source:'pool',reason:'older'}}]})`);
     assert.match(await run(`document.querySelector('[data-state="duplicate"] .credential-import-state').textContent`),/本机较新 · 个人主力/);
     await run(`showAddPreview({id:'ags-note',items:[{key:'codex/a',agent:'codex',profile:'工作账号',email:'account-2@example.test',state:'update'},{key:'codex/c',agent:'codex',profile:'工作账号',sourceProfile:'backup-1',email:'account-2@example.test',state:'update'},{key:'codex/b',agent:'codex',profile:'老备份',email:'old@example.test',state:'duplicate',duplicate:{key:'codex/个人主力',profile:'个人主力',source:'pool',reason:'older'}}]})`);
-    assert.match(await run(`$('addImportPreview').textContent`),/同一账号凭据较新或本机已失效时自动更新，较旧或相同时跳过/);
+    assert.equal(await run(`document.querySelector('.add-account-tabs').hidden`),true);
+    assert.match(await run(`$('archiveImportSummary').textContent`),/2 个更新 · 1 个重复/);
     assert.match(await run(`document.querySelectorAll('[data-state="update"]')[0].textContent`),/更新 · 工作账号/);
     assert.match(await run(`document.querySelectorAll('[data-state="update"]')[1].textContent`),/更新 · 工作账号（backup-1）/);
     assert.match(await run(`document.querySelector('[data-state="duplicate"]').textContent`),/本机较新 · 个人主力/);

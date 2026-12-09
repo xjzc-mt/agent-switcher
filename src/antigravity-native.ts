@@ -577,7 +577,8 @@ export function nativeLogoutSupport(primaryBytes?: Buffer | null): string | unde
   }
   const previous = usingRealRead() ? readKeychainEntry() : undefined;
   const [desktop, cli] = readFallbacks(paths, previous && decodeKeychain(previous.raw));
-  const conflict = fallbackLogoutConflict(desktop, cli, paths.desktopMarker, paths.cliMarker, primary, previous?.raw)
+  const conflict = (previous && decodeKeychain(previous.raw).kind === 'corrupt' ? 'Antigravity 钥匙串登录格式无法确认' : undefined)
+    || fallbackLogoutConflict(desktop, cli, paths.desktopMarker, paths.cliMarker, primary, previous?.raw)
     || (previous && keychainWriteIssue(null, previous));
   return conflict ? `${conflict}，请在官方客户端退出` : undefined;
 }
@@ -916,6 +917,7 @@ export function writeNativeToken(
   const clearMode = options.clearFallbacks || 'same';
 
   if (!target) {
+    if (keychain.kind === 'corrupt') throw keychain.error;
     const conflict = fallbackLogoutConflict(desktop, cli, paths.desktopMarker, paths.cliMarker,
       resolvePrimary(keychain, desktop, cli, desktopMarker.active), previous);
     if (conflict) throw new Error(`${conflict}，无法自动退出`);
@@ -987,17 +989,22 @@ export function writeNativeToken(
       verifyPreparedFallbacks(destinations.map(entry => confirmed.get(entry.path)!), target.bytes);
       return;
     }
-    journal.keychainOp = { before: previous, target: encodedTarget };
     if (!target) {
-      writeRawKeychain(null, previousEntry);
-      if (readRawKeychain() !== null) throw new Error('无法还原 Antigravity 未登录状态');
-    } else {
-      writeRawKeychain(encodedTarget, previousEntry);
-      const written = readRawKeychain();
-      if (!written || !written.startsWith(KEYRING_PREFIX) ||
-          !Buffer.from(written.slice(KEYRING_PREFIX.length), 'base64').equals(target.bytes)) {
-        throw new Error('Antigravity Keychain 写入未完成');
+      const retirement = process.platform === 'darwin' && previous !== null ? prepareRetirement() : undefined;
+      if (retirement !== undefined && (previousEntry.sharedRevision && previousEntry.sharedRevision !== retirement || readRawKeychain() !== previous)) {
+        throw new Error('退出期间 Antigravity 钥匙串已变化，请重新核对');
       }
+      for (const file of filesToRemove) removeRecordedFile(confirmed.get(file)!, journal);
+      if (retirement !== undefined) retireKeychain(previousEntry, retirement);
+      else if (previous !== null) retireKeychain(previousEntry, '');
+      return;
+    }
+    journal.keychainOp = { before: previous, target: encodedTarget };
+    writeRawKeychain(encodedTarget, previousEntry);
+    const written = readRawKeychain();
+    if (!written || !written.startsWith(KEYRING_PREFIX) ||
+        !Buffer.from(written.slice(KEYRING_PREFIX.length), 'base64').equals(target.bytes)) {
+      throw new Error('Antigravity Keychain 写入未完成');
     }
     for (const file of filesToRemove) removeRecordedFile(confirmed.get(file)!, journal);
   } catch (error) {

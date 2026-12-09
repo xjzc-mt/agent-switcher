@@ -84,6 +84,10 @@ rl.on('line',line=>{
  if(mode==='unchanged-usage-failure')return send({id:msg.id,result:{}});
  if(fs.existsSync(file)&&mode!=='login-after-authenticate') {
   const auth=JSON.parse(fs.readFileSync(file));auth.token.access_token='fixture-rotated';auth.token.expiry='2027-01-01T00:00:00Z';
+  if(mode==='import-token') {
+    if(auth.auth_method!=='consumer'||auth.token.refresh_token!=='1//test-import')process.exit(29);
+    auth.id_token_email='token-import@example.test';auth.token.refresh_token='1//fixture-new';
+  }
   if(mode.startsWith('cli-file-')) {delete auth.id_token_email;auth.token.token_type='Bearer';auth.token.expiry=new Date(Date.now()+3600000).toISOString();}
   if(mode==='cli-file-unbound')auth.token.refresh_token='independent-output';
   fs.writeFileSync(file,JSON.stringify(auth));return send({id:msg.id,result:{_meta:{antigravity:{tier:{name:'Google AI Pro'}}}}});
@@ -113,6 +117,45 @@ async function until(fn) {
   throw new Error('Timed out');
 }
 
+test('paste import uses isolated official Antigravity CLI and saves its complete output', { skip: process.platform !== 'darwin' }, async () => {
+  fs.writeFileSync(behaviorFile, 'import-token');
+  try {
+    const { importRefreshTokens } = require('../dist/credential-import');
+    const outcome = await importRefreshTokens('Fixture agy 1//test-import', 'agy');
+    assert.deepEqual(outcome.imported, ['agy/Fixture agy'], JSON.stringify(outcome));
+    const file = path.join(profileDir('agy','Fixture agy'), native.NATIVE_TOKEN_FILE);
+    assert.equal(JSON.parse(readCredentialFile(file)).token.refresh_token, '1//fixture-new');
+    assert.match(fs.readFileSync(file).toString(), /^AGS-CREDENTIALS-1/);
+    assert.equal(native.parseNativeToken(live).id_token_email, 'a@example.test');
+  } finally {
+    fs.rmSync(profileDir('agy', 'Fixture agy'), { recursive: true, force: true });
+    fs.writeFileSync(behaviorFile, 'normal');
+  }
+});
+
+test('an unconfirmed agy version retries after cooldown and manual retry bypasses it', { skip: process.platform !== 'darwin' }, t => {
+  let now = Date.now(), confirmed = false;
+  fs.utimesSync(binary, new Date(now - 60000), new Date(now - 60000));
+  const timeouts = [];
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(require('node:child_process'), 'spawnSync', (_exe, _args, opts) => {
+    timeouts.push(opts.timeout);
+    if (!confirmed) throw new Error('probe interrupted');
+    return { status: 0, stdout: 'agy 1.5.9', stderr: '' };
+  });
+  const { antigravityCliStatus: status } = require('../dist/antigravity-cli');
+  assert.equal(status().state, 'unverified');
+  assert.equal(status(true).state, 'unverified');
+  confirmed = true;
+  now += 4999;
+  assert.equal(status().state, 'unverified');
+  assert.deepEqual(timeouts, [5000, 10000]);
+  now++;
+  assert.equal(status().state, 'ready');
+  assert.equal(status().state, 'ready');
+  assert.deepEqual(timeouts, [5000, 10000, 5000]);
+});
+
 test('agy version follows the installed binary and an explicit recheck', { skip: process.platform !== 'darwin' }, t => {
   let reply = 'agy version v1.5.8';
   const probe = t.mock.method(require('node:child_process'), 'spawnSync', (exe, args, opts) => {
@@ -127,6 +170,27 @@ test('agy version follows the installed binary and an explicit recheck', { skip:
   reply = 'unexpected output'; assert.deepEqual(status(true), { state: 'unverified' });
   assert.equal(probe.mock.callCount(), 3);
   probe.mock.restore(); assert.equal(status(true).state, 'ready');
+});
+
+test('antigravityCliGuide emits platform-specific commands and resilient self-healing Agent prompts', () => {
+  const { antigravityCliGuide } = cli;
+  assert.equal(antigravityCliGuide({ state: 'ready', version: '1.5.9' }, 'win32'), undefined);
+  assert.equal(antigravityCliGuide({ state: 'unverified' }, 'darwin'), undefined);
+
+  const winMissing = antigravityCliGuide({ state: 'missing' }, 'win32');
+  assert.equal(winMissing.shell, 'PowerShell');
+  assert.equal(winMissing.command, 'irm https://antigravity.google/cli/install.ps1 | iex');
+  assert.match(winMissing.prompt, /%LOCALAPPDATA%\\agy\\bin\\agy\.exe/);
+  assert.match(winMissing.prompt, /getting-started\.md.*llms\.txt/s);
+  assert.match(winMissing.prompt, /代理/);
+  assert.match(winMissing.prompt, /不要退出、删除或修改.*登录凭据/);
+
+  const macOutdated = antigravityCliGuide({ state: 'outdated', version: '1.5.8' }, 'darwin');
+  assert.equal(macOutdated.shell, '终端');
+  assert.equal(macOutdated.command, 'agy update');
+  assert.match(macOutdated.prompt, /当前 v1\.5\.8/);
+  assert.match(macOutdated.prompt, /install\.sh/);
+  assert.match(macOutdated.prompt, /getting-started\.md/);
 });
 
 test('unsupported ACP and quota arguments stop a stalled CLI without consuming the grant', {

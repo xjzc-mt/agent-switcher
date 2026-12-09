@@ -4,13 +4,14 @@ import fs from 'fs';
 import { pathToFileURL } from 'url';
 import { ALL_AGENTS, resolveAgent, dashboard, saveAccount, useAccount, prepareSwitchTarget, previewTraySwitch, removeAccount, previewRemoveAccount, switchBackupNotice, clientSwitchRevision, setCriticalCommitTracker, renameAccount, setAccountSubscription, refreshAccount, prepareLogin, loginStatus, cancelLogin, RemovalPreview } from './accounts';
 import { antigravityLogin } from './antigravity-login';
+import { antigravityCliGuide } from './antigravity-cli';
 import { antigravityAgent } from './agents/antigravity';
 import { withDashboardNativeSnapshot, withNativeReadSnapshot } from './antigravity-native';
 import { withStoreLock } from './store';
 import { codexLogin } from './codex-login';
 import { runningClients, quitClients, openClients } from './clients';
 import { exportBackup, parseBackup, parseCredentials, isEncryptedBackup, installBackup, ParsedBackup, BackupItem, previewCredentialUpdate, installCredentialUpdate } from './backup';
-import { CredentialBatch, classifyBackup, editableBackup, parseCredentialBatch, installCredentialBatch } from './credential-import';
+import { CredentialBatch, classifyBackup, editableBackup, parseCredentialBatch, installCredentialBatch, importRefreshTokens, extractRefreshTokenFileText } from './credential-import';
 import type { CredentialUpdateTarget } from './accounts';
 import { atomicWrite } from './utils';
 import { readSettings, saveSettings } from './settings';
@@ -294,7 +295,7 @@ app.on('will-quit', () => { quitGuard.markWillQuit(); appUpdates?.stop(); });
 // IPC validates its sender once; domain logic is shared with the CLI.
 const accountOperations = new Set([
   'save-profile', 'update-from-login', 'delete-profile', 'rename-profile', 'set-profile-subscription', 'use-profile',
-  'export-profiles', 'commit-import', 'commit-credential-update', 'launch-login',
+  'export-profiles', 'import-refresh-tokens', 'commit-import', 'commit-credential-update', 'launch-login',
   'save-settings', 'restart-client',
 ]);
 function handle(channel: string, callback: (...args: any[]) => unknown) {
@@ -318,6 +319,7 @@ function handle(channel: string, callback: (...args: any[]) => unknown) {
         case 'update-from-login': return await runDiagnostic('update', args[0], 'manual', args[1], execute);
         case 'commit-credential-update': return await runDiagnostic('update', pendingImport?.target?.agent, 'manual', pendingImport?.target?.profile, execute);
         case 'launch-login': return await runDiagnostic('login', args[0], 'manual', undefined, execute);
+        case 'import-refresh-tokens':
         case 'commit-import': return await runDiagnostic('import', undefined, 'manual', undefined, execute);
         case 'export-profiles': return await runDiagnostic('export', undefined, 'manual', undefined, execute);
         case 'delete-profile': return await runDiagnostic('remove', args[0], 'manual', args[1], execute);
@@ -379,7 +381,12 @@ handle('save-settings', saveSettings);
 handle('copy-cleanup-prompt', () => { clipboard.writeText(CODEX_CLEANUP_PROMPT); return { ok: true }; });
 const getDashboard = () => withDashboardNativeSnapshot(!!resolveAgent('agy').sharedQuotaLogin, dashboard);
 handle('get-status', getDashboard);
-handle('open-antigravity-install', () => shell.openExternal('https://antigravity.google/docs/install'));
+handle('copy-antigravity-cli', (mode: 'command' | 'prompt') => {
+  const guide = antigravityCliGuide(antigravityAgent.management().cliStatus ?? { state: 'missing' });
+  if (!guide) throw new Error('当前无需安装或更新 agy CLI');
+  clipboard.writeText(mode === 'prompt' ? guide.prompt : guide.command);
+  return { ok: true };
+});
 handle('recheck-antigravity-cli', () => {
   antigravityAgent.recheckCapabilities();
   return getDashboard();
@@ -626,48 +633,52 @@ function batchPreview(batch: CredentialBatch) {
   pendingImport = { id: randomUUID(), batch };
   return { id: pendingImport.id, kind: 'credentials', items: batch.items, skippedProfiles: batch.parsed.skippedProfiles };
 }
-function importPreview(parsed: ParsedBackup, current: () => boolean) {
+function importPreview(parsed: ParsedBackup, current: () => boolean, editable = false) {
   if (!current()) return { canceled: true };
-  const batch = editableBackup(parsed);
+  const batch = editableBackup(parsed, editable);
   if (batch) return batchPreview(batch);
   const archiveBatch = classifyBackup(parsed);
   pendingImport = { id: randomUUID(), parsed, archiveBatch };
   return { id: pendingImport.id, items: archiveBatch.items, skippedProfiles: parsed.skippedProfiles };
 }
-handle('preview-import', async (kind = 'backup', agent?: string) => {
-  if (kind === 'credentials') {
-    if (agent) resolveAgent(agent);
-    const current = beginImportPreview();
-    const { filePaths, canceled } = await dialog.showOpenDialog(mainWindow!, {
-      title: '选择账号凭据', properties: ['openFile'],
-      filters: [{ name: '客户端凭据', extensions: ['json', 'jsonl', 'ndjson', 'jsonc'] }, { name: '所有文件', extensions: ['*'] }],
-    });
-    if (!current()) return { canceled: true };
-    if (canceled || !filePaths.length) return { canceled: true };
-    if (filePaths.length !== 1) throw new Error('请选择一个凭据文件，文件中可以包含多个账号');
-    const file = filePaths[0], stat = await fs.promises.stat(file);
-    if (!stat.isFile()) throw new Error('请选择凭据文件');
-    if (stat.size > 32 * 1024 * 1024) throw new Error('凭据文件超过 32 MB');
-    const batch = await parseCredentialBatch(await fs.promises.readFile(file), agent, path.basename(file));
-    if (!current()) return { canceled: true };
-    return batchPreview(batch);
-  }
+handle('preview-import', async (kind = 'backup', agent?: string, dropped?: string, profile?: string) => {
+  if (agent) resolveAgent(agent);
   const current = beginImportPreview();
-  const { filePaths, canceled } = await dialog.showOpenDialog(mainWindow!, {
-    title: '导入账号或备份', properties: ['openFile'],
-    filters: [{ name: '账号备份', extensions: ['ags', 'zip'] }],
-  });
-  if (!current() || canceled || !filePaths[0]) return { canceled: true };
-  if ((await fs.promises.stat(filePaths[0])).size > 32 * 1024 * 1024) throw new Error('文件过大');
-  const data = await fs.promises.readFile(filePaths[0]);
-  if (!current()) return { canceled: true };
-  if (isEncryptedBackup(data)) {
-    pendingImport = {id:randomUUID(),encrypted:data};
-    return {id:pendingImport.id,needsPassword:true,fileName:path.basename(filePaths[0])};
+  const extensions = kind === 'credentials' ? ['json', 'jsonl', 'ndjson', 'jsonc', 'txt', 'csv'] : ['ags', 'zip', 'json', 'jsonl', 'ndjson', 'jsonc', 'txt', 'csv'];
+  let file: string;
+  if (dropped !== undefined) {
+    if (kind !== 'auto' || typeof dropped !== 'string' || !path.isAbsolute(dropped)) throw new Error('请拖入一个账号文件');
+    file = dropped;
+  } else {
+    const selection = await dialog.showOpenDialog(mainWindow!, {
+      title: '选择账号文件', properties: ['openFile'], filters: [{ name: '账号文件', extensions }],
+    });
+    if (!current() || selection.canceled || !selection.filePaths[0]) return { canceled: true };
+    if (selection.filePaths.length !== 1) throw new Error('请选择一个账号文件');
+    file = selection.filePaths[0];
   }
-  const parsed = data.subarray(0, 2).toString() === 'PK' ? await parseBackup(data) : await parseCredentials(data);
-  return importPreview(parsed, current);
+  const stat = await fs.promises.stat(file);
+  if (!stat.isFile()) throw new Error('请选择账号文件');
+  if (stat.size > (profile ? 1024 * 1024 : 32 * 1024 * 1024)) throw new Error('账号文件过大');
+  const data = await fs.promises.readFile(file);
+  if (!current()) return { canceled: true };
+  const encrypted = isEncryptedBackup(data), zip = data.subarray(0, 2).toString() === 'PK';
+  const tokenText = !encrypted && !zip && kind !== 'backup' ? extractRefreshTokenFileText(data, profile !== undefined) : undefined;
+  if (tokenText !== undefined) return current() ? { tokenText, fileName: path.basename(file) } : { canceled: true };
+  if (profile !== undefined && agent) {
+    if (encrypted || zip) throw new Error('更新凭据只接受单账号 JSON 或一个 Token');
+    return credentialUpdatePreview(data, agent, profile, current);
+  }
+  if (kind !== 'credentials' && encrypted) {
+    pendingImport = { id: randomUUID(), encrypted: data };
+    return { id: pendingImport.id, needsPassword: true, fileName: path.basename(file) };
+  }
+  if (kind !== 'credentials' && zip) return importPreview(await parseBackup(data), current, kind === 'auto');
+  if (kind === 'backup') return importPreview(await parseCredentials(data), current);
+  const batch = await parseCredentialBatch(data, agent, path.basename(file));
+  return current() ? batchPreview(batch) : { canceled: true };
 });
+handle('import-refresh-tokens', (text: unknown, id: string, name?: string) => importRefreshTokens(text, id, name));
 handle('unlock-import', async (id: string, password: string) => {
   if (!pendingImport?.encrypted || pendingImport.id !== id) throw new Error('请重新选择备份文件');
   const current = beginImportPreview();
@@ -715,11 +726,14 @@ handle('preview-credential-update', async (id: string, name: string, text?: stri
     data = Buffer.from(text);
   }
   if (!current()) return { canceled: true };
+  return credentialUpdatePreview(data, id, name, current);
+});
+async function credentialUpdatePreview(data: Buffer, id: string, name: string, current: () => boolean) {
   const { parsed, target } = await previewCredentialUpdate(data, id, name);
   if (!current()) return { canceled: true };
   pendingImport = { id: randomUUID(), parsed, target };
   return { id: pendingImport.id, items: parsed.items, updating: true, profile: target.profile };
-});
+}
 handle('commit-credential-update', async (id: string) => {
   if (!pendingImport?.parsed || !pendingImport.target || pendingImport.id !== id) throw new Error('请重新选择更新凭据');
   const pending = pendingImport;

@@ -33,8 +33,8 @@
     if (agent === 'agy') {
       const ultra = /^google ai ultra (5×|20×)$/.exec(raw);
       if (ultra) return { key:raw, label:`Ultra ${ultra[1]}`, tier:'' };
-      const labels = { pro:'Pro', ultra:'Ultra', free:'Free', team:'Team', enterprise:'Enterprise' };
-      const display = raw.replace(/^google ai (pro|ultra)$/, '$1');
+      const labels = { pro:'Pro', ultra:'Ultra', plus:'Plus', free:'Free', 'antigravity starter quota':'Starter', team:'Team', enterprise:'Enterprise' };
+      const display = raw.replace(/^google ai (pro|ultra|plus)$/, '$1');
       return { key, label:labels[display] || (['unknown','未识别套餐'].includes(raw) ? '已保存账号' : (status?.plan || status?.quota?.plan || raw)), tier:'' };
     }
     // Official plan IDs distinguish Pro 100 (prolite), 200 (pro), and 500 (promax).
@@ -45,6 +45,15 @@
     }
     const labels = { plus:'Plus', go:'Go', free:'Free', team:'Team', business:'Business', enterprise:'Enterprise', edu:'Edu', '未识别套餐':'套餐未知', unknown:'套餐未知' };
     return { key, label:labels[raw] || raw, tier:'' };
+  }
+  function defaultPlanRank(info, agent) {
+    if (['unknown', '未识别套餐'].includes(info.key)) return 8;
+    const groups = agent === 'agy'
+      ? [['google ai ultra 20×'], ['google ai ultra 5×'], ['google ai ultra', 'ultra'], ['google ai pro', 'pro'],
+        ['google ai plus', 'plus'], ['antigravity starter quota', 'free']]
+      : [['pro'], ['plus'], ['go'], ['free']];
+    const index = groups.findIndex(keys => keys.includes(info.key));
+    return index < 0 ? 7 : index;
   }
   function columns(status) {
     const ws = windows(status).sort((a, b) => (a.windowMins || 0) - (b.windowMins || 0));
@@ -121,7 +130,8 @@
   }
   const PAID_CODEX_PLANS = new Set(['plus', 'pro', 'go', 'team', 'business', 'enterprise', 'edu']);
   function isFreePlan(status, agent = 'codex') {
-    return Boolean(status?.plan || status?.quota?.plan) && planInfo(status, agent).key === 'free';
+    const key = planInfo(status, agent).key;
+    return key === 'free' || (agent === 'agy' && key === 'antigravity starter quota');
   }
   function isPaidCodexPlan(status) {
     return Boolean(status?.plan || status?.quota?.plan) && PAID_CODEX_PLANS.has(planInfo(status, 'codex').key);
@@ -207,7 +217,7 @@
     return { mode: manualDate ? 'date' : 'auto', days, detailDate: effDate, detailTag: tag, cardBadge: days <= 7 ? tag : undefined,
       defaultExpiresAt, hasManual: !!manualDate };
   }
-  const policy = { windows, resetText, modelBucket, plan, planInfo, isFreePlan, isPaidCodexPlan, confirmedPaidAt, latestPaidAt, columns, quotaSlots, queryInvalidated, quotaWindowView, invalidated, stale, resetExpiryDays, validCalendarDate, savedAtTime, subscriptionInfo, needsCredentialUpdate, quotaConfirmed, compare };
+  const policy = { windows, resetText, modelBucket, plan, planInfo, defaultPlanRank, isFreePlan, isPaidCodexPlan, confirmedPaidAt, latestPaidAt, columns, quotaSlots, queryInvalidated, quotaWindowView, invalidated, stale, resetExpiryDays, validCalendarDate, savedAtTime, subscriptionInfo, needsCredentialUpdate, quotaConfirmed, compare };
   if (typeof module !== 'undefined' && module.exports) module.exports = policy;
   else root.AccountPolicy = policy;
 })(typeof globalThis === 'undefined' ? this : globalThis);

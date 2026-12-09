@@ -33,18 +33,19 @@ export function installMode(environment: InstallEnvironment): 'open' | 'restart'
 
 export function privateInstallStage(): string {
   const local = process.platform === 'win32' && process.env.LOCALAPPDATA;
-  const tempRoot = fs.realpathSync(os.tmpdir());
-  const base = local && path.isAbsolute(local) && fs.existsSync(local)
-    ? path.join(fs.realpathSync(local), 'AGS-Temp') : tempRoot;
-  if (base !== tempRoot) fs.mkdirSync(base, { recursive: true, mode: 0o700 });
-  const dir = path.join(base, 'ags-install-' + randomUUID());
-  if (process.platform === 'win32') createPrivateWindowsDirectory(dir);
-  else {
-    const parent = fs.statSync(base);
-    if ((parent.uid !== process.getuid!() && parent.uid !== 0) || ((parent.mode & 0o022) && !(parent.mode & 0o1000)))
-      throw new Error('暂存目录权限不安全，无法准备安装');
-    fs.mkdirSync(dir, { mode: 0o700 });
+  const root = local && path.isAbsolute(local) && fs.existsSync(local)
+    ? fs.realpathSync(local) : fs.realpathSync(os.tmpdir());
+  if (process.platform === 'win32') {
+    const base = path.join(root, 'AGS-Temp');
+    const dir = path.join(base, 'ags-install-' + randomUUID());
+    createPrivateWindowsDirectory(dir, [base], '安装暂存目录，请检查本地应用数据目录权限，或从下载目录手动运行安装包');
+    return dir;
   }
+  const dir = path.join(root, 'ags-install-' + randomUUID());
+  const parent = fs.statSync(root);
+  if ((parent.uid !== process.getuid!() && parent.uid !== 0) || ((parent.mode & 0o022) && !(parent.mode & 0o1000)))
+    throw new Error('暂存目录权限不安全，无法准备安装');
+  fs.mkdirSync(dir, { mode: 0o700 });
   return dir;
 }
 

@@ -44,7 +44,7 @@ export function resolveAntigravityCli(): string | undefined {
   }
 }
 
-let versionProbe: { fingerprint: string; status: AntigravityCliStatus; unsupportedSyntax?: boolean } | undefined;
+let versionProbe: { fingerprint: string; status: AntigravityCliStatus; unsupportedSyntax?: boolean; retryAt?: number } | undefined;
 
 function cliFingerprint(file: string) {
   const stat = fs.statSync(file, { bigint: true });
@@ -54,22 +54,57 @@ function cliFingerprint(file: string) {
 export function antigravityCliStatus(recheck = false): AntigravityCliStatus {
   const file = resolveAntigravityCli();
   if (!file) { versionProbe = undefined; return { state: 'missing' }; }
+  let fingerprint: string;
+  try { fingerprint = cliFingerprint(file); }
+  catch { return { state: 'unverified' }; }
+  const cached = versionProbe?.fingerprint === fingerprint ? versionProbe : undefined;
+  if (!recheck && cached && (cached.retryAt === undefined || Date.now() < cached.retryAt)) return cached.status;
+  let status: AntigravityCliStatus = { state: 'unverified' };
+  const unsupportedSyntax = cached?.unsupportedSyntax;
   try {
-    const fingerprint = cliFingerprint(file);
-    if (!recheck && versionProbe?.fingerprint === fingerprint) return versionProbe.status;
     const probe = spawnSync(file, ['--version'], { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 2000, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 });
+      timeout: recheck ? 10000 : 5000, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 });
     const match = probe.status === 0 && /^(?:(?:agy|antigravity(?: cli)?) +)?(?:version[: ]+)?v?(\d{1,6})\.(\d{1,6})\.(\d{1,6})(-[\w.-]+)?(?:\+[\w.-]+)?$/im.exec(probe.stdout + '\n' + probe.stderr);
-    const unsupportedSyntax = fingerprint === versionProbe?.fingerprint && versionProbe.unsupportedSyntax;
-    let status: AntigravityCliStatus = { state: 'unverified' };
     if (match) {
       const [major, minor, patch] = match.slice(1, 4).map(Number);
       const supported = major > 1 || (major === 1 && (minor > 5 || (minor === 5 && (patch > 9 || (patch === 9 && !match[4])))));
       status = { state: supported && !unsupportedSyntax ? 'ready' : 'outdated', version: match.slice(1, 4).join('.') + (match[4] || '') };
     }
-    versionProbe = { fingerprint, status, unsupportedSyntax };
-    return status;
-  } catch { return { state: 'unverified' }; }
+  } catch { /* Temporary probe errors can be retried after the cooldown. */ }
+  versionProbe = { fingerprint, status, unsupportedSyntax, retryAt: status.state === 'unverified' ? Date.now() + 5000 : undefined };
+  return status;
+}
+
+export interface AntigravityCliGuide { shell: string; command: string; prompt: string }
+
+export function antigravityCliGuide(cli?: AntigravityCliStatus, platform = process.platform): AntigravityCliGuide | undefined {
+  if (!cli || (cli.state !== 'missing' && cli.state !== 'outdated')) return undefined;
+  const win = platform === 'win32';
+  const shell = win ? 'PowerShell' : '终端';
+  const installCommand = win
+    ? 'irm https://antigravity.google/cli/install.ps1 | iex'
+    : 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
+  const command = cli.state === 'outdated' ? 'agy update' : installCommand;
+  const location = win
+    ? '%LOCALAPPDATA%\\agy\\bin\\agy.exe（或 %USERPROFILE%\\.gemini\\bin\\agy.exe）'
+    : '~/.local/bin/agy（或 /opt/homebrew/bin/agy、/usr/local/bin/agy）';
+  const verify = win ? '& "$env:LOCALAPPDATA\\agy\\bin\\agy.exe" --version' : '~/.local/bin/agy --version';
+  const docs = 'https://antigravity.google/docs/getting-started.md（或查阅 https://antigravity.google/llms.txt 与 https://antigravity.google/docs/install）';
+  const prompt = cli.state === 'missing'
+    ? [
+        `请帮我在当前${win ? ' Windows' : ''}系统安装 Google 官方 Antigravity CLI（agy，需 v1.5.9 或更高版本）：`,
+        `1. 先检查本机 ${location} 是否已存在且版本 >= 1.5.9；若尚未安装，优先在${shell}执行当前官方安装命令：${installCommand}`,
+        `2. 若上述脚本地址变更、404 或执行报错，请直接访问 Google 官方最新文档 ${docs} 按当前系统最新的官方方式完成安装；若下载超时，请复用本机现有的终端或系统代理重试。`,
+        `3. 安装后确认可执行文件位于上述官方默认路径，并运行 ${verify}（或实际安装路径 --version）确认输出版本号 >= 1.5.9。`,
+        `注意：仅安装 CLI 程序，不要退出、删除或修改我本机现有的 Antigravity 登录凭据与会话数据。完成后告诉我版本号，以便我回到 AgentSwitcher 点击「重新检测」。`,
+      ].join('\n')
+    : [
+        `请帮我将本机的 Google 官方 Antigravity CLI（agy${cli.version ? `，当前 v${cli.version}` : ''}）更新到最新版本（需 >= v1.5.9）：`,
+        `1. 先尝试执行 agy update；若当前版本不支持该子命令、更新失败或命令已变更，请执行官方安装命令覆盖更新（${installCommand}），或访问官方最新文档 ${docs} 按最新官方方式完成更新；若下载超时，请复用本机现有的终端或系统代理重试。`,
+        `2. 更新后确认可执行文件位于 ${location}，并运行 ${verify}（或实际安装路径 --version）确认输出版本号 >= 1.5.9。`,
+        `注意：仅更新 CLI 程序，不要退出、删除或修改我本机现有的 Antigravity 登录凭据与会话数据。完成后告诉我新版本号，以便我回到 AgentSwitcher 点击「重新检测」。`,
+      ].join('\n');
+  return { shell, command, prompt };
 }
 
 // Keep only a short suffix between pipe chunks. Raw diagnostics may contain account data.
@@ -83,6 +118,7 @@ function watchUnsupportedSyntax(stderr: NodeJS.ReadableStream, launched: string,
       if (probe && probe.fingerprint === launched) {
         probe.unsupportedSyntax = true;
         probe.status = { state: 'outdated', version };
+        probe.retryAt = undefined;
       }
       fail(`本机 agy CLI${version ? '（当前 v' + version + '）' : ''}不支持此命令，请运行 agy update 更新后重试`);
     }
@@ -327,6 +363,14 @@ export function matchesQuotaIdentity(expected: string, input: NativeToken, outpu
   if (to === expected) return from === expected || !tokenEmail(input);
   return from === expected && input.token.refresh_token === output.token.refresh_token &&
     (!tokenEmail(input) || !tokenEmail(output));
+}
+
+export async function completeAntigravityImport(directory: string, token: string) {
+  if (antigravityCliStatus().state !== 'ready') throw new Error('请安装或更新官方 agy CLI，或使用完整凭据 JSON。');
+  atomicWrite(cliTokenPath(directory), JSON.stringify({
+    auth_method: 'consumer', token: { refresh_token: token },
+  }));
+  return (await startAcpLogin(directory, false).complete).plan;
 }
 
 export async function queryIsolatedUsage(original: Buffer, identity: string, refreshToken?: string) {

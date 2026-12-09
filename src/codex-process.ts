@@ -2,7 +2,7 @@ import { spawn } from 'child_process';
 import { createInterface } from 'readline';
 import path from 'node:path';
 import os from 'node:os';
-import { windowsCodexFileIssue } from './codex-file-auth';
+import { codexFileIssue } from './codex-file-auth';
 import { confirmWindowsQuotaExit, drainTemporaryProcessGroup, hasTemporaryOwner, stopTemporaryProcess, withTemporaryProcess } from './temporary-credentials';
 import { windowsHelper } from './windows-helper';
 import { stopWindowsQuota } from './windows-usage';
@@ -13,7 +13,7 @@ export { findWindowsCodexBinary } from './windows-codex';
 
 const isolatedVariables = new Set([
   'CODEX_HOME', 'OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN', 'CODEX_SQLITE_HOME',
-  'CODEX_REFRESH_TOKEN_URL_OVERRIDE', 'CODEX_APP_SERVER_CHATGPT_BASE_URL', 'OPENAI_BASE_URL',
+  'CODEX_REFRESH_TOKEN_URL_OVERRIDE', 'CODEX_APP_SERVER_LOGIN_CLIENT_ID', 'CODEX_APP_SERVER_CHATGPT_BASE_URL', 'OPENAI_BASE_URL',
   'OPENAI_FEDERATION_RULE_ID', 'OPENAI_IDENTITY_TOKEN_FILE', 'OPENAI_WORKLOAD_IDENTITY_CONTEXT',
 ]);
 
@@ -28,7 +28,7 @@ interface Handlers {
 // Only transport and process lifetime are shared; each caller owns its protocol.
 export function startCodexProcess(binary: string, home: string, handlers: Handlers) {
   if (process.platform === 'win32') {
-    const issue = windowsCodexFileIssue(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), true);
+    const issue = codexFileIssue(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), true);
     if (issue) throw new Error(issue);
   }
   const env: NodeJS.ProcessEnv = { ...process.env };

@@ -11,9 +11,9 @@ const root = createTestHome('ags-client-logout-', { mockKeychain: false });
 process.env.CODEX_HOME = path.join(root, 'codex');
 const authEnvironment = ['OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN'];
 const priorEnvironment = Object.fromEntries(authEnvironment.map(key => [key, process.env[key]]));
-const originalExecFile = cp.execFile, originalExists = fs.existsSync;
+const originalExecFile = cp.execFile;
 let allowedProbes = new Set();
-let processes = '', desktops = [], keychain, keychainWrites = [], managedConfig = false;
+let processes = '', desktops = [], keychain, keychainWrites = [];
 cp.execFile = (command, args, options, callback) => {
   const done = typeof options === 'function' ? options : callback;
   if (command === '/usr/sbin/lsof') {
@@ -29,8 +29,6 @@ cp.execFile = (command, args, options, callback) => {
 cp.execFile[promisify.custom] = (...args) => new Promise((resolve, reject) => {
   cp.execFile(...args, (error, stdout, stderr) => error ? reject(error) : resolve({ stdout, stderr }));
 });
-fs.existsSync = file => ['/etc/codex/requirements.toml', '/etc/codex/managed_config.toml'].includes(file)
-  ? managedConfig : originalExists(file);
 const native = require('../dist/antigravity-native');
 const { readNativeToken: realReadNative, writeNativeToken: realWriteNative } = native;
 installMockKeychain();
@@ -59,36 +57,38 @@ beforeEach(() => {
   for (const key of authEnvironment) delete process.env[key];
   fs.rmSync(path.join(root, 'codex'), { recursive: true, force: true });
   Object.defineProperty(codex, 'homeDir', { value: path.join(root, 'codex'), configurable: true });
-  desktops = []; processes = '100 100 /usr/bin/node\n'; keychain = nativeAuth(); keychainWrites = []; managedConfig = false;
+  desktops = []; processes = '100 100 /usr/bin/node\n'; keychain = nativeAuth(); keychainWrites = [];
   put('A'); config('cli_auth_credentials_store = "file"\n');
 });
 after(() => {
-  cp.execFile = originalExecFile; fs.existsSync = originalExists;
+  cp.execFile = originalExecFile;
   for (const [key, value] of Object.entries(priorEnvironment)) {
     if (value === undefined) delete process.env[key]; else process.env[key] = value;
   }
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-macTest('missing, alternative, ambiguous and multiline credential backend configuration disables automatic logout', () => {
-  const bytes = fs.readFileSync(path.join(codex.homeDir, 'auth.json'));
-  for (const text of ['', 'cli_auth_credentials_store="auto"', 'cli_auth_credentials_store="keyring"',
-    '[profiles.personal]\ncli_auth_credentials_store="file"',
-    'cli_auth_credentials_store="file"\ncli_auth_credentials_store="keyring"',
-    'cli_auth_credentials_store="file"\n[profiles.personal]\ncli_auth_credentials_store="keyring"',
-    'cli_auth_credentials_store="file"\nprompt="""some text"""']) {
+macTest('effective file credentials allow logout with default settings and unrelated multiline TOML', () => {
+  for (const text of ['', 'prompt="""some text"""',
+    'cli_auth_credentials_store="file"\n[profiles.personal]\ncli_auth_credentials_store="keyring"']) {
     config(text);
-    assert.equal(typeof logoutSupport(codex), 'string', text);
-    assert.deepEqual(fs.readFileSync(path.join(codex.homeDir, 'auth.json')), bytes);
+    assert.equal(logoutSupport(codex), undefined, text);
   }
   fs.unlinkSync(path.join(codex.homeDir, 'config.toml'));
-  assert.equal(typeof logoutSupport(codex), 'string');
+  assert.equal(logoutSupport(codex), undefined);
+  for (const text of ['cli_auth_credentials_store="auto"', 'cli_auth_credentials_store="keyring"',
+    'cli_auth_credentials_store="file"\ncli_auth_credentials_store="keyring"',
+    'profile="personal"\n[profiles.personal]\ncli_auth_credentials_store="keyring"']) {
+    config(text);
+    assert.equal(typeof logoutSupport(codex), 'string', text);
+  }
 });
 
 macTest('managed requirements, unknown credential shape and authentication environment overrides stay intact', () => {
-  managedConfig = true; assert.equal(typeof logoutSupport(codex), 'string'); managedConfig = false;
   const requirements = path.join(codex.homeDir, 'requirements.toml');
-  fs.writeFileSync(requirements, ''); assert.equal(typeof logoutSupport(codex), 'string'); fs.unlinkSync(requirements);
+  fs.writeFileSync(requirements, 'allowed_chatgpt_workspaces=["restricted"]');
+  assert.equal(typeof logoutSupport(codex), 'string');
+  fs.unlinkSync(requirements);
   atomicWrite(path.join(codex.homeDir, 'auth.json'), JSON.stringify({ ...JSON.parse(auth()), accounts: ['unknown-schema'] }));
   assert.equal(typeof logoutSupport(codex), 'string'); put('A');
   for (const key of authEnvironment) {
@@ -251,10 +251,20 @@ macTest('native Antigravity logout cleans compatible fallbacks and refuses other
     }
 
     // Same-identity fallback + stub + markers are cleared together with Keychain.
+    const long = JSON.parse(nativeAuth('A'));
+    long.token.access_token = 'A'.repeat(4100);
+    keychainFixture.state.stored = keychainFixture.encode(Buffer.from(JSON.stringify(long)));
+    keychainFixture.state.nativeReadable = true;
     writeFile(cliFile, nativeAuth('A'));
     writeFile(desktopFile, '{}');
     writeFile(cliMarker, '1');
     assert.equal(logoutSupport(nativeAgent), undefined);
+    keychainFixture.state.failDelete = true;
+    assert.throws(() => clearClientCredentials(nativeAgent, nativeAgent.identity().id, credentialState(nativeAgent).revision));
+    assert.ok(keychainFixture.state.stored);
+    assert.ok(fs.existsSync(cliFile) && fs.existsSync(desktopFile) && fs.existsSync(cliMarker));
+    keychainFixture.state.failDelete = false;
+    keychainFixture.state.onDelete = () => assert.ok([cliFile, desktopFile, cliMarker].every(file => !fs.existsSync(file)));
     clearClientCredentials(nativeAgent, nativeAgent.identity().id, credentialState(nativeAgent).revision);
     assert.equal(keychainFixture.state.stored, null);
     assert.equal(fs.existsSync(cliFile), false);

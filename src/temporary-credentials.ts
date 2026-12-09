@@ -197,8 +197,10 @@ export function createTemporaryCredentials(purpose: Purpose, options: { store?: 
   if (!directoryIsOwned(parent)) throw new Error('临时凭据目录不安全');
   fs.chmodSync(parent, 0o700);
   const directory = path.join(parent, `${options.store ? '.import' : `ags-${purpose}`}-${randomUUID()}`);
-  if (process.platform === 'win32' && (purpose === 'agy-quota' || (purpose === 'quota' && typeof process.getuid !== 'function')))
-    createPrivateWindowsQuotaDirectory(directory);
+  if (process.platform === 'win32' && (purpose === 'agy-quota' || (purpose === 'quota' && typeof process.getuid !== 'function'))) {
+    const managed = path.basename(path.dirname(parent)) === 'AGS-Temp' ? [path.dirname(parent), parent] : [parent];
+    createPrivateWindowsQuotaDirectory(directory, managed);
+  }
   else fs.mkdirSync(directory, { mode: 0o700 });
   const owner: Owner = { version: 1, pid: process.pid, nonce: randomUUID(), launching: false, processes: [], windowsBoot: boot };
   try { writeOwner(directory, owner); }

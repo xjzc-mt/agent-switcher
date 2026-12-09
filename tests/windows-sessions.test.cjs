@@ -67,8 +67,11 @@ test('Windows Antigravity guards shared sessions and only reopens the desktop it
   await clients.quitClients(['Antigravity']); assert.deepEqual(await clients.runningClients('agy'), []);
   await clients.openClients(['Antigravity']);
   running = [agy]; await clients.quitClients(['Antigravity']); fs.appendFileSync(desktop, 'updated');
-  await assert.rejects(clients.openClients(['Antigravity']), /已变更/);
-  assert.equal(launch.mock.callCount(), 1);
+  await clients.openClients(['Antigravity']);
+  running = [agy]; await clients.quitClients(['Antigravity']); fs.appendFileSync(desktop, 'untrusted');
+  publisher = 'Unrelated company';
+  await assert.rejects(clients.openClients(['Antigravity']), /发布者/);
+  assert.equal(launch.mock.callCount(), 2);
 });
 
 test('Windows restarts the registered Codex desktop and waits for its backend while preserving independent terminals', async t => {

@@ -188,8 +188,9 @@ function check(result) {
 }
 function agentEnabled(id) { return DEFAULT_AGENTS.some(agent => agent.id === id); }
 function platformOptions(list, selected) {
-  return list.filter(a => agentEnabled(a.id)).map(a => `<option value="${escapeHTML(a.id)}" ${a.id === selected ? 'selected' : ''}>${escapeHTML(a.label)}</option>`).join('');
+  return list.filter(a => agentEnabled(a.id)).map(a => `<label><input type="radio" name="addPlatform" value="${escapeHTML(a.id)}" ${a.id === selected ? 'checked' : ''}><span>${escapeHTML(a.label)}</span></label>`).join('');
 }
+function selectedAddPlatform() { return $('modalPlatformSelect')?.querySelector('input:checked')?.value; }
 function pendingAppUpdate(state = appUpdateState) {
   if (state?.status === 'downloaded') return 'downloaded';
   return ['available', 'downloading', 'verifying'].includes(state?.status) ? 'available' : '';
@@ -230,6 +231,9 @@ function selectTab(id, _profile, trigger) {
       $('appUpdatePanel').scrollIntoView({ block: 'end', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
     }
   }
+  if (changed && id === 'agy' && agentsData.find(agent => agent.id === id)?.management?.cliStatus?.state === 'unverified') {
+    void loadStatus(true);
+  }
   syncTray();
 }
 function profileStatus(agent, profile) { return profile?.isActive || profile?.unsaved ? agent.status : profile?.meta?.snapshot; }
@@ -253,13 +257,12 @@ const profileKey = (id, name) => `${id}/${name}`;
 function providerNotice(management) {
   const cli = management?.cliStatus;
   if (!cli || cli.state === 'ready') return management?.notice ? `<p class="provider-notice">${escapeHTML(management.notice)}</p>` : '';
-  const missing = cli.state === 'missing';
-  const message = missing ? '查看额度需安装官方 agy CLI。' : cli.state === 'outdated'
-    ? `本机 agy CLI 版本过旧${cli.version ? `（当前 v${cli.version}）` : ''}，请运行 agy update 更新后查看额度。`
+  const missing = cli.state === 'missing', guide = management?.cliGuide;
+  const message = missing ? '查看额度需安装官方 agy CLI' : cli.state === 'outdated'
+    ? `本机 agy CLI 版本过旧${cli.version ? `（当前 v${cli.version}）` : ''}，更新后可查看额度`
     : '未能确认本机 agy CLI 版本，请检查安装后重新检测。';
-  return `<div class="provider-notice cli-notice"><span>${escapeHTML(message)}</span>
-    ${missing ? button('openAntigravityInstall','查看官方安装说明','agy',undefined,'app-update-link') : ''}
-    ${button('recheckAntigravityCli','重新检测','agy',undefined,'app-update-link')}</div>`;
+  const bar = guide ? `<div class="session-guide-row cli-command-row"><span class="session-os-badge">${escapeHTML(guide.shell)}</span><code class="session-guide-code" data-action="copyAntigravityCli" data-copy-mode="command" title="点击复制命令">${escapeHTML(guide.command)}</code><button type="button" class="btn btn-xs btn-copy-cmd" data-action="copyAntigravityCli" data-copy-mode="command">复制命令</button><button type="button" class="btn btn-xs btn-copy-cmd" data-action="copyAntigravityCli" data-copy-mode="prompt" data-tooltip-instant data-tooltip="粘贴到 Antigravity 或 Codex 对话框自动安装">复制 Agent 指令</button></div>` : '';
+  return `<div class="provider-notice cli-notice"><div class="cli-notice-head"><span>${escapeHTML(message)}</span>${button('recheckAntigravityCli','重新检测','agy',undefined,'app-update-link')}</div>${bar}</div>`;
 }
 function expiryPill(badge, date) {
   if (!badge) return '';
@@ -323,7 +326,7 @@ function renderWorkbench() {
   $('btnRefresh').hidden = !hasQuota(agent) && !!agent.management?.cliStatus;
   $('btnRefresh').title = hasQuota(agent)?`刷新全部 ${agent.label} 账号额度；右键账号可在详情中单独刷新`:'刷新账号列表';
   if (hasQuota(agent) && !agent.profiles.length && !status.available && status.state !== 'ok' && !(status.state === 'error' && status.extra)) {
-    container.innerHTML = `<div class="platform-empty"><div class="empty-icon-wrap">${agentLogo(agent.id, 'current')}</div><h2>尚未添加该智能体的账号凭据</h2><p>通过本地登录、Session 凭据或加密备份添加 ${escapeHTML(agent.label)} 账号。</p>${button('openSaveModal', '+ 添加账号', agent.id, undefined, 'btn btn-primary')}</div>`;
+    container.innerHTML = `<div class="platform-empty"><div class="empty-icon-wrap">${agentLogo(agent.id, 'current')}</div><h2>尚未添加该智能体的账号凭据</h2><p>通过本地登录或导入添加 ${escapeHTML(agent.label)} 账号。</p>${button('openSaveModal', '+ 添加账号', agent.id, undefined, 'btn btn-primary')}</div>`;
     syncRefreshUi();
     return;
   }
@@ -355,11 +358,13 @@ function sortedProfiles(agent) {
   const now = Date.now();
   const pool = agent.profiles.filter(p => !p.isActive);
   if (!hasQuota(agent)) return pool.sort((a,b) => a.name.localeCompare(b.name,'zh-CN'));
-  const order = [...new Set([...readAccountGroups(agent.id).order, 'pro', 'plus', 'go', 'free'])];
-  const rank = key => order.includes(key) ? order.indexOf(key) : order.length;
+  const order = readAccountGroups(agent.id).order;
+  const rank = info => order.includes(info.key) ? order.indexOf(info.key) : order.length + AccountPolicy.defaultPlanRank(info, agent.id);
   return pool.sort((a,b) => {
     const left = profileStatus(agent,a), right = profileStatus(agent,b);
-    return rank(AccountPolicy.planInfo(left,agent.id).key) - rank(AccountPolicy.planInfo(right,agent.id).key)
+    const aPlan = AccountPolicy.planInfo(left, agent.id), bPlan = AccountPolicy.planInfo(right, agent.id);
+    return rank(aPlan) - rank(bPlan)
+      || (agent.id === 'agy' ? aPlan.label.localeCompare(bPlan.label, 'zh-CN') : 0)
       || AccountPolicy.compare({ name:a.name, status:left }, { name:b.name, status:right }, now, agent.id);
   });
 }
@@ -926,9 +931,8 @@ async function loadStatus(silent = false, readDashboard = window.api.getStatus) 
     agentsData.forEach(a => { $(`badge-count-${a.id}`).textContent = a.profiles.length; $(`logo-nav-${a.id}`).innerHTML = agentLogo(a.id, 'sidebar'); });
     syncSidebarLabels();
     if ($('saveModalOverlay')?.open) {
-      const currentSelected = $('modalPlatformSelect').value || activeDialog.agent || currentTab;
+      const currentSelected = selectedAddPlatform() || activeDialog.agent || currentTab;
       $('modalPlatformSelect').innerHTML = platformOptions(agentsData, currentSelected);
-      $('modalPlatformSelect').value = currentSelected;
       if (!activeDialog.agent) { activeDialog.agent = currentSelected; pollLocalAccount(); }
     }
     renderWorkbench();
@@ -1266,19 +1270,27 @@ async function handleOfficialLogin(id) {
 function showAddError(error) { $('addAccountError').textContent = error?.message || error || ''; }
 const SESSION_INSTRUCTIONS = {
   codex: {
-    label: 'Codex',
     file: '~/.codex/auth.json',
     mac: 'cat ~/.codex/auth.json | pbcopy',
-    win: 'Get-Content ~\\.codex\\auth.json | Set-Clipboard',
+    win: 'Get-Content -Raw ~\\.codex\\auth.json | Set-Clipboard',
     linux: 'cat ~/.codex/auth.json',
   },
   agy: {
-    label: 'Antigravity',
     file: '个人 Google 账号凭据 JSON',
-    mac: null, win: null, linux: null,
-    hint: '导入后账号会加入账号池，点击「切换」可在本机使用。',
+    mac: "security find-generic-password -s gemini -a antigravity -w | sed 's/^go-keyring-base64://' | base64 -d | pbcopy",
+    win: null,
+    linux: 'cat ~/.gemini/antigravity-cli/antigravity-oauth-token',
   },
 };
+
+function syncExtractToggle(hasCommands = Boolean($('sessionCmdMac') && !$('sessionCmdMac').closest('.session-guide-row').hidden)) {
+  const details = $('sessionExtractDetails'), toggle = $('btnToggleExtract');
+  if (!details || !toggle) return;
+  if (!hasCommands || activeDialog.encryptedImportId) details.open = false;
+  toggle.hidden = !hasCommands || !$('tokenImportCount').hidden;
+  toggle.textContent = `${details.open ? '▾' : '▸'} 提取指令`;
+  toggle.setAttribute('aria-expanded', String(details.open));
+}
 
 function updateSessionGuide() {
   const agentId = activeDialog.agent || 'codex';
@@ -1288,10 +1300,13 @@ function updateSessionGuide() {
   if ($('sessionCmdWin')) $('sessionCmdWin').textContent = info.win;
   if ($('sessionCmdLinux')) $('sessionCmdLinux').textContent = info.linux;
   for(const [id,command] of [['sessionCmdMac',info.mac],['sessionCmdWin',info.win],['sessionCmdLinux',info.linux]]) $(id).closest('.session-guide-row').hidden=!command;
-  document.querySelector('.session-extract-summary-title').textContent=agentId==='codex'?'对方机器如何提取凭据？查看终端指令':'凭据格式与来源';
-  document.querySelector('.session-guide-hint').textContent=info.hint||'在对应系统终端运行后，复制凭据并粘贴到上方输入框即可。';
-  $('sessionImportHint').hidden=agentId==='codex';
-  $('sessionImportHint').textContent=agentId==='agy'?(canSaveLocal(agentsData.find(a=>a.id==='agy'))?'支持个人 Google 账号凭据；也可从「本地登录」保存账号。':'仅导入旧版文件凭据作为备份。'):'';
+  const hasCommands = Boolean(info.mac || info.win || info.linux);
+  if (!hasCommands) $('sessionExtractDetails').open = false;
+  syncExtractToggle(hasCommands);
+}
+
+function tokenImportCount() {
+  return window.TokenImport.countRefreshTokens($('sessionCredentials').value);
 }
 
 function updateAddAction() {
@@ -1301,13 +1316,18 @@ function updateAddAction() {
   const officialOnly=activeDialog.tab==='local'&&!canSaveLocal(agent)&&!isolatedLocal&&!hasPreview;
   const batch = hasPreview && activeDialog.preview.kind === 'credentials' && !activeDialog.updateTarget;
   const count = $('addImportPreview').querySelectorAll('[name="account"]:checked').length;
-  $('modalProfileInput').required = activeDialog.tab === 'local' && !hasPreview && !officialOnly && !activeDialog.updateTarget;
+  const canSaveDetected = (!!activeDialog.login.ready && (!activeDialog.login.existingProfile || !!activeDialog.login.updatable)) || !!activeDialog.login.unsavedHint;
+  const savedLogin = !officialOnly && !activeDialog.updateTarget && !activeDialog.login.isolated && !canSaveDetected;
+  const hideName = officialOnly || savedLogin || !!activeDialog.updateTarget;
+  const rawImport = $('sessionCredentials').value.trim();
+  const tokens = !hasPreview && !activeDialog.encryptedImportId && activeDialog.tab === 'session' ? tokenImportCount() : 0;
+  $('tokenImportCount').hidden = !tokens;
+  $('tokenImportCount').textContent = tokens ? `已识别 ${tokens} 个 Token` : '';
+  $('modalProfileInput').required = activeDialog.tab === 'local' && !hideName;
   $('modalProfileInput').readOnly = activeDialog.login.updatable;
-  $('modalProfileInput').hidden=officialOnly||!!activeDialog.updateTarget;
-  document.querySelector('[for="modalProfileInput"]').hidden=officialOnly||!!activeDialog.updateTarget;
-  $('localLoginHint').hidden=!agent?.management?.loginHint;
-  $('localLoginHint').textContent=agent?.management?.loginHint||'';
-  $('btnModalLaunch').textContent=activeDialog.updateTarget?'重新登录':agent?.management?.loginLabel||'登录其他账号';
+  $('modalProfileInput').hidden = hideName;
+  $('addPanel-local').classList.toggle('saved-login', savedLogin);
+  $('btnModalLaunch').textContent=activeDialog.updateTarget?'重新登录':agent?.management?.loginLabel || (savedLogin ? '登录新账号' : '登录其他账号');
   $('btnModalLaunch').disabled = activeDialog.busy;
   $('btnCopyLoginLink').hidden = !isolatedLocal;
   $('btnCopyLoginLink').disabled = activeDialog.busy;
@@ -1316,38 +1336,46 @@ function updateAddAction() {
   $('btnDetectLogin').disabled = activeDialog.busy || activeDialog.login.betweenAccounts || (!!activeDialog.updateTarget && !activeDialog.login.isolated);
   $('addMoreOption').hidden = !isolatedLocal || !!activeDialog.updateTarget;
   $('keepAdding').disabled = activeDialog.busy;
-  $('btnConfirmSave').hidden=officialOnly;
-  $('sessionCredentials').required = activeDialog.tab === 'session' && !hasPreview;
-  $('backupPassword').required = activeDialog.tab === 'backup' && !!activeDialog.encryptedImportId;
+  $('btnConfirmSave').hidden = officialOnly;
+  $('sessionCredentials').required = activeDialog.tab === 'session' && !hasPreview && !activeDialog.encryptedImportId;
+  $('sessionCredentials').hidden = !!activeDialog.encryptedImportId;
+  $('importEntryBar').hidden = !!activeDialog.encryptedImportId;
+  $('backupFileBar').hidden = !activeDialog.encryptedImportId;
+  $('backupPassword').required = activeDialog.tab === 'session' && !!activeDialog.encryptedImportId;
   $('backupPasswordField').hidden = !activeDialog.encryptedImportId;
-  $('addPlatformField').hidden = !!activeDialog.updateTarget || activeDialog.tab === 'backup' || hasPreview;
+  $('addPlatformField').hidden = !!activeDialog.updateTarget || !!activeDialog.encryptedImportId || hasPreview;
   $('addAccountTitle').textContent = activeDialog.updateTarget ? '更新凭据' : '添加账号';
   $('saveModalOverlay').classList.toggle('credential-update-dialog',!!activeDialog.updateTarget);
-  document.querySelector('.add-account-tabs').setAttribute('aria-label',activeDialog.updateTarget?'更新凭据方式':'添加账号方式');
+  const tabBar = document.querySelector('.add-account-tabs');
+  tabBar.hidden = hasPreview && !activeDialog.updateTarget;
+  tabBar.setAttribute('aria-label',activeDialog.updateTarget?'更新凭据方式':'添加账号方式');
   document.querySelector('.add-dialog-header [data-action="closeSaveModal"]').setAttribute('aria-label',activeDialog.updateTarget?'关闭更新凭据':'关闭添加账号');
   $('addTab-local').hidden = !!activeDialog.updateTarget && !hasIsolatedLogin(activeDialog.agent);
   $('addTab-local').textContent=activeDialog.updateTarget?'重新登录':'本地登录';
-  $('addTab-session').textContent=activeDialog.updateTarget?'Session 更新':'Session 导入';
-  $('addTab-backup').hidden=!!activeDialog.updateTarget;
-  document.querySelector('.add-local-account .input-label').textContent=activeDialog.updateTarget?'登录状态':'检测到的账号';
+  const localCaption = document.querySelector('.add-local-account .input-label');
+  localCaption.hidden = savedLogin;
+  localCaption.textContent = activeDialog.updateTarget ? '登录状态' : activeDialog.login.isolated ? '新登录账号' : activeDialog.login.updatable ? '可更新账号' : (activeDialog.login.ready || activeDialog.login.unsavedHint) ? '当前未保存账号' : '检测到的账号';
   $('credentialUpdateTarget').hidden = !activeDialog.updateTarget;
   $('credentialUpdateTarget').textContent = activeDialog.updateTarget ? `${activeDialog.updateTarget.profile}${activeDialog.updateTarget.email?' · '+activeDialog.updateTarget.email:''}` : '';
   $('saveModalOverlay').classList.toggle('credential-import-dialog',!!batch);
-  $('sessionCredentials').placeholder = activeDialog.updateTarget ? '粘贴完整的客户端凭据 JSON' : '粘贴客户端凭据 JSON（单个 / 多个账号）';
-  $('btnAddBack').textContent = batch ? '重新选择' : activeDialog.login.betweenAccounts ? '完成' : '取消';
-  $('btnAddBack').dataset.action = batch ? 'resetAddImport' : 'closeSaveModal';
+  const tokenPrefix = activeDialog.agent === 'agy' ? '1//...' : 'rt_ / rt.';
+  $('sessionCredentials').placeholder = activeDialog.updateTarget
+    ? `粘贴凭据 JSON 或一个 Refresh Token (${tokenPrefix})，或直接拖入 JSON 文件`
+    : `粘贴凭据 JSON 或 Refresh Token (${tokenPrefix})，或直接拖入 .ags / .zip / .json 文件`;
+  $('btnAddBack').textContent = hasPreview ? '重新选择' : activeDialog.login.betweenAccounts ? '完成' : '取消';
+  $('btnAddBack').dataset.action = hasPreview ? 'resetAddImport' : 'closeSaveModal';
   document.querySelectorAll('[data-add-tab]').forEach(el => { el.disabled = activeDialog.busy; el.setAttribute('aria-selected', el.dataset.addTab === activeDialog.tab); el.tabIndex = el.dataset.addTab === activeDialog.tab ? 0 : -1; });
-  for (const tab of ['local', 'session', 'backup']) $(`addPanel-${tab}`).hidden = tab !== activeDialog.tab || hasPreview;
+  for (const tab of ['local', 'session']) $(`addPanel-${tab}`).hidden = tab !== activeDialog.tab || hasPreview;
   $('addImportPreview').hidden = !hasPreview;
 
   const currentInputName = $('modalProfileInput')?.value.trim();
-  const isDuplicateName = !activeDialog.updateTarget && !activeDialog.login.updatable && activeDialog.tab === 'local' && activeDialog.login.existingProfile && currentInputName && currentInputName !== activeDialog.login.existingProfile;
-  const isUpdatingExisting = activeDialog.tab === 'local' && activeDialog.login.existingProfile && currentInputName === activeDialog.login.existingProfile;
+  const isDuplicateName = !activeDialog.updateTarget && !activeDialog.login.updatable && activeDialog.tab === 'local' && !savedLogin && activeDialog.login.existingProfile && currentInputName && currentInputName !== activeDialog.login.existingProfile;
+  const isUpdatingExisting = activeDialog.tab === 'local' && !savedLogin && activeDialog.login.existingProfile && currentInputName === activeDialog.login.existingProfile;
 
   let confirmText = '保存账号';
   if (activeDialog.updateTarget) {
-    const canCommit = hasPreview || activeDialog.tab === 'local';
-    confirmText = activeDialog.busy ? (canCommit?'处理中…':'校验中…') : canCommit?'更新凭据':'校验凭据';
+    const canCommit = hasPreview || activeDialog.tab === 'local' || tokens > 0;
+    confirmText = activeDialog.busy ? (canCommit?'处理中…':'校验中…') : (canCommit || !rawImport)?'更新凭据':'校验凭据';
   }
   else if (hasPreview) {
     const selectable = activeDialog.preview.items.some(item=>!item.state || ['ready','update'].includes(item.state));
@@ -1355,30 +1383,32 @@ function updateAddAction() {
     confirmText = !selectable ? '完成' : count && selectedUpdates === count ? `更新 ${count} 个账号` : `导入 ${count} 个账号`;
   }
   else if (activeDialog.tab === 'local') confirmText = isUpdatingExisting ? '更新账号凭据' : '保存账号';
-  else if (activeDialog.tab === 'session') confirmText = '解析凭据';
-  else if (activeDialog.encryptedImportId) confirmText = '解锁备份';
-  else confirmText = '选择备份';
+  else if (activeDialog.encryptedImportId) confirmText = '解锁';
+  else confirmText = tokens ? `导入 ${tokens} 个账号` : rawImport ? '解析凭据' : '导入';
   if (isolatedLocal && !activeDialog.updateTarget && $('keepAdding').checked) confirmText = isUpdatingExisting ? '更新并继续' : '保存并继续';
   $('btnConfirmSave').textContent = confirmText;
 
   let saveDisabled = activeDialog.busy;
   if (hasPreview) saveDisabled = saveDisabled || (!activeDialog.updateTarget && !count && activeDialog.preview.items.some(item=>!item.state || ['ready','update'].includes(item.state)));
-  else if (activeDialog.tab === 'local') saveDisabled = saveDisabled || !activeDialog.login.ready || !!isDuplicateName;
+  else if (activeDialog.tab === 'local') saveDisabled = saveDisabled || savedLogin || !activeDialog.login.ready || !!isDuplicateName;
+  else if (!activeDialog.encryptedImportId) saveDisabled = saveDisabled || !rawImport;
   $('btnConfirmSave').disabled = saveDisabled;
-  $('modalPlatformSelect').disabled = activeDialog.busy;
-  $('btnChooseBackup').disabled = activeDialog.busy;
+  $('modalPlatformSelect').querySelectorAll('input').forEach(input => { input.disabled = activeDialog.busy; });
   $('btnChooseSessionFile').disabled = activeDialog.busy;
+  $('btnReplaceBackupFile').disabled = activeDialog.busy;
   $('addImportPreview').querySelectorAll('button,input[type="checkbox"]').forEach(el=>{el.disabled=activeDialog.busy||el.hasAttribute('data-unavailable');});
   if (batch) {
     const invalid = updateCredentialImportSummary();
     $('btnConfirmSave').disabled = saveDisabled || !!invalid;
+  } else if (hasPreview && !activeDialog.updateTarget) {
+    updateArchiveImportSummary();
   }
   if (activeDialog.tab === 'session') updateSessionGuide();
 }
 function clearAddImport() {
   activeDialog.preview = undefined; activeDialog.encryptedImportId = undefined;
   $('addImportPreview').replaceChildren(); $('backupPassword').value = '';
-  $('backupFileName').textContent = '支持 .ags 加密备份和 .zip 备份';
+  $('backupFileName').textContent = '';
   if ($('sessionExtractDetails')) $('sessionExtractDetails').open = false;
 }
 function pollLocalAccount() {
@@ -1393,15 +1423,37 @@ function resetLocalDraft(label) {
   $('modalProfileInput').value = '';
   $('modalAccountEmail').textContent = label;
 }
+function seedLocalDraft(id) {
+  const agent = agentsData.find(a => a.id === id);
+  const active = agent?.profiles.find(p => p.isActive || p.name === agent.active);
+  const updatable = !!(active && canUpdateCredentials(active, agent?.status));
+  if (active && !updatable) {
+    const email = active.meta?.email || agent?.status?.account || active.name;
+    activeDialog.login = { ready: false, existingProfile: active.name, updatable: false };
+    $('modalProfileInput').value = '';
+    $('modalAccountEmail').textContent = `当前客户端：${email}（已保存）`;
+    return;
+  }
+  if (!active && agent?.status?.available && canSaveLocal(agent)) {
+    const email = agent.status.account || '已检测到凭据';
+    const suggestedName = email.includes('@') ? email.replace(/[@.]/g, '-') : '';
+    activeDialog.login = { ready: false, unsavedHint: true, suggestedName };
+    $('modalProfileInput').value = suggestedName;
+    $('modalAccountEmail').textContent = email;
+    return;
+  }
+  const signedOut = agent?.status?.state === 'signed-out' || (agent?.status && !agent.status.available && !active);
+  resetLocalDraft(signedOut ? '当前客户端：未登录' : '当前客户端：检测中…');
+}
 async function selectAddTab(tab) {
-  if (activeDialog.busy || tab === activeDialog.tab || !['local','session','backup'].includes(tab) || $(`addTab-${tab}`).hidden) return;
+  if (activeDialog.busy || tab === activeDialog.tab || !['local','session'].includes(tab) || $(`addTab-${tab}`).hidden) return;
   const session = ++activeDialog.generation;
   activeDialog.busy = true;
   clearInterval(activeDialog.pollTimer);
   const cleanup = activeDialog.tab === 'local' && hasIsolatedLogin(activeDialog.agent) ? window.api.cancelLogin(activeDialog.agent) : undefined;
   const clearPreview = activeDialog.preview || activeDialog.encryptedImportId ? window.api.cancelImport() : undefined;
   clearAddImport(); showAddError(''); activeDialog.tab = tab;
-  resetLocalDraft(activeDialog.updateTarget?'等待重新登录':'检测中…');
+  if (activeDialog.updateTarget) resetLocalDraft('等待重新登录'); else seedLocalDraft(activeDialog.agent);
   updateAddAction();
   try {
     await Promise.all([cleanup,clearPreview].filter(Boolean).map(p=>p.then(check)));
@@ -1416,16 +1468,15 @@ function openSaveModal(id, updateTarget) {
   const list = agentsData.length ? agentsData : DEFAULT_AGENTS;
   activeDialog.agent = list.some(a => a.id === id) ? id : (list.some(a => a.id === lastAgentTab) ? lastAgentTab : list[0].id);
   $('modalPlatformSelect').innerHTML = platformOptions(list, activeDialog.agent);
-  $('modalPlatformSelect').value = activeDialog.agent;
-  resetLocalDraft('检测中…'); $('sessionCredentials').value = '';
+  $('sessionCredentials').value = '';
   $('keepAdding').checked = false;
   activeDialog.updateTarget = updateTarget;
-  if (activeDialog.updateTarget) $('modalAccountEmail').textContent='等待重新登录';
+  if (activeDialog.updateTarget) resetLocalDraft('等待重新登录'); else seedLocalDraft(activeDialog.agent);
   clearAddImport(); showAddError('');
   const local = hasIsolatedLogin(activeDialog.agent) || (!updateTarget && canSaveLocal(list.find(a=>a.id===activeDialog.agent)));
   activeDialog.tab = local ? 'local' : 'session';
   $('saveModalOverlay').showModal(); updateAddAction(); pollLocalAccount();
-  $(activeDialog.tab==='session'?'sessionCredentials':activeDialog.updateTarget?'btnModalLaunch':'modalProfileInput').focus();
+  $(activeDialog.tab==='session'?'sessionCredentials':$('modalProfileInput').hidden?'btnModalLaunch':'modalProfileInput').focus();
 }
 async function openCredentialUpdate(id,name,target) {
   const {p,status}=detailAccount(id,name);
@@ -1453,6 +1504,8 @@ async function handleModalDetect() {
       updateAddAction();
       return;
     }
+    const wasHidden = $('modalProfileInput').hidden;
+    delete activeDialog.login.unsavedHint;
     activeDialog.login.ready = status.ready;
     activeDialog.login.existingProfile = status.existingProfile;
     activeDialog.login.updatable = !!status.existingProfileUpdatable;
@@ -1473,22 +1526,32 @@ async function handleModalDetect() {
 
     if (status.existingProfile) {
       const emailText = status.account || '已检测到凭据';
-      $('modalAccountEmail').innerHTML = `${escapeHTML(emailText)} <span class="pill-badge pill-standby">${activeDialog.login.updatable?'将更新':'已添加为'}「${escapeHTML(status.existingProfile)}」</span>`;
+      const saved = !activeDialog.login.isolated && !activeDialog.login.updatable;
+      $('modalAccountEmail').textContent = saved ? `当前客户端：${emailText}（已保存）`
+        : activeDialog.login.updatable ? `${emailText} · 将更新「${status.existingProfile}」` : emailText;
+      if (saved && document.activeElement === input) $('btnModalLaunch').focus();
       const currentName = $('modalProfileInput').value.trim();
-      if (!activeDialog.login.updatable && currentName !== status.existingProfile) {
-        showAddError(`该账号已存在于「${status.existingProfile}」，不能重复添加。可在「本地登录」中登录其他账号。`);
+      if (!saved && !activeDialog.login.updatable && currentName !== status.existingProfile) {
+        showAddError(`该账号已存在于「${status.existingProfile}」，不能重复添加。`);
       } else if ($('addAccountError').textContent.includes('已存在于')) {
         showAddError('');
       }
     } else {
-      $('modalAccountEmail').textContent = status.account || '等待登录';
+      const agent = agentsData.find(a => a.id === id);
+      const officialOnly = !canSaveLocal(agent) && !hasIsolatedLogin(id);
+      $('modalAccountEmail').textContent = !status.ready && !activeDialog.login.isolated && !officialOnly
+        ? `当前客户端：${status.account || '未登录'}` : status.account || '等待登录';
       if ($('addAccountError').textContent.includes('已存在于')) showAddError('');
       if (status.errorMessage) showAddError(status.errorMessage);
     }
+    updateAddAction();
+    if (wasHidden && !input.hidden && document.activeElement === $('btnModalLaunch')) input.focus();
+    return;
   } catch (err) {
     if (session === activeDialog.generation && !activeDialog.busy && !activeDialog.login.betweenAccounts) {
+      delete activeDialog.login.unsavedHint;
       activeDialog.login.ready = false;
-      $('modalAccountEmail').textContent = '等待登录';
+      $('modalAccountEmail').textContent = activeDialog.login.isolated ? '等待登录' : '当前客户端：未登录';
       showAddError(err);
     }
   }
@@ -1601,13 +1664,23 @@ function credentialImportContent(preview, drafts) {
   return `<div class="credential-import-heading"><span>${recognized?`已识别 ${recognized} 个账号`:'未识别到账号'}</span>${fileName?`<span class="credential-import-source" title="${escapeHTML(fileName)}">${escapeHTML(fileName)}</span>`:''}</div>
     <div class="credential-import-list"><div class="credential-import-head"><input type="checkbox" id="importSelectAll" aria-label="选择全部可导入账号"><span>账号</span><span>名称</span></div>${rows}</div><p id="credentialImportSummary" class="credential-import-summary" aria-live="polite"></p>`;
 }
+function updateArchiveImportSummary() {
+  const summary = $('archiveImportSummary');
+  if (!summary || !activeDialog.preview) return;
+  const count = $('addImportPreview').querySelectorAll('[name="account"]:checked').length;
+  const updating = $('addImportPreview').querySelectorAll('[data-state="update"] [name="account"]:checked').length;
+  const skipped = activeDialog.preview.items.filter(item => item.state === 'duplicate').length;
+  const parts = updating ? [count - updating ? `${count - updating} 个新增` : null, `${updating} 个更新`] : [`${count} 个待导入`];
+  if (skipped) parts.push(`${skipped} 个重复`);
+  summary.textContent = parts.filter(Boolean).join(' · ');
+}
 function showAddPreview(preview, drafts = new Map()) {
   if (!preview || preview.canceled) return;
   if (!$('saveModalOverlay').open) { window.api.cancelImport(); return; }
   activeDialog.encryptedImportId = undefined; activeDialog.preview = preview;
   $('backupPassword').value = ''; $('sessionCredentials').value = '';
   $('addImportPreview').innerHTML = activeDialog.updateTarget
-    ? `<p class="detail-note">账号身份一致，将替换凭据并保留原账号信息。</p><button class="btn btn-sm" type="button" data-action="resetAddImport">重新选择</button>`
+    ? `<p class="detail-note">账号身份一致，将替换凭据并保留原账号信息。</p>`
     : preview.kind==='credentials' ? credentialImportContent(preview,drafts)
     : (() => {
       const selectable = preview.items.some(item => !item.state || ['ready', 'update'].includes(item.state));
@@ -1618,7 +1691,7 @@ function showAddPreview(preview, drafts = new Map()) {
           : itemState === 'duplicate' ? `${item.duplicate?.reason === 'older' ? '本机较新' : '已存在'} · ${item.duplicate?.profile || item.profile}`
           : item.profile;
         return `<label class="import-row" data-state="${escapeHTML(itemState)}"><input type="checkbox" name="account" value="${i}" ${canSelect ? 'checked' : 'disabled data-unavailable'}><span><strong>${escapeHTML(title)}</strong><small>${escapeHTML(agentsData.find(a => a.id === item.agent)?.label || item.agent)}${item.email ? ' · ' + escapeHTML(item.email) : ''}</small></span></label>`;
-      }).join('')}</div><p class="detail-note">同一账号凭据较新或本机已失效时自动更新，较旧或相同时跳过；仅名称相同的新账号另存。</p><button class="btn btn-sm" type="button" data-action="resetAddImport">重新选择</button>`;
+      }).join('')}</div><p id="archiveImportSummary" class="credential-import-summary" aria-live="polite"></p>`;
     })();
   if (preview.skippedProfiles > 0) {
     const note = document.createElement('p');
@@ -1628,18 +1701,23 @@ function showAddPreview(preview, drafts = new Map()) {
   }
   updateAddAction();
 }
-async function chooseImportFile(kind = activeDialog.tab === 'session' ? 'credentials' : 'backup') {
+async function chooseImportFile(file) {
   if(activeDialog.busy)return;
   const session=activeDialog.generation;
   showAddError(''); activeDialog.busy = true; updateAddAction();
   try {
-    const preview = check(await (activeDialog.updateTarget ? window.api.previewCredentialUpdate(activeDialog.agent,activeDialog.updateTarget.profile) : window.api.previewImport(kind,kind==='credentials'?activeDialog.agent:undefined)));
+    const profile = activeDialog.updateTarget?.profile;
+    const preview = check(await (file ? window.api.previewDroppedImport(file, activeDialog.agent, profile)
+      : window.api.previewImport('auto', activeDialog.agent, profile)));
     if(session!==activeDialog.generation)return;
     if (preview.canceled) return;
     if (!$('saveModalOverlay').open) { await window.api.cancelImport(); return; }
     clearAddImport();
-    if (preview.needsPassword) {
-      activeDialog.tab = 'backup'; activeDialog.encryptedImportId = preview.id;
+    if (preview.tokenText) {
+      $('sessionCredentials').value = preview.tokenText;
+      showToast(`已载入 ${preview.fileName || 'Token 文件'}，确认后点击导入`);
+    } else if (preview.needsPassword) {
+      activeDialog.encryptedImportId = preview.id;
       $('backupFileName').textContent = preview.fileName || '已选择加密备份';
       $('backupPassword').value = '';
     } else showAddPreview(preview);
@@ -1674,14 +1752,19 @@ async function submitAddAccount(event) {
         if(status.state==='ok')showToast(status.extra || '凭据已更新，额度已刷新',status.extra?'warn':'ok');
         else showToast(credentialsExpired(status)?'已替换凭据，但验证仍未通过，请使用最新的凭据':`凭据已更新；${status.extra||'暂未取得额度'}`,'warn');
       } catch (error) { showToast(error.message || '暂未取得验证结果，请刷新账号状态','warn'); }
-    } else if (activeDialog.preview) {
+    } else if (activeDialog.preview || (activeDialog.tab === 'session' && !activeDialog.encryptedImportId && tokenImportCount())) {
       const keys = [...$('addImportPreview').querySelectorAll('[name="account"]:checked')].map(c => activeDialog.preview.items[Number(c.value)].key);
-      const names=activeDialog.preview.kind==='credentials'?Object.fromEntries([...credentialImportDrafts()].filter(([key,draft])=>keys.includes(key)).map(([key,draft])=>[key,draft.name.trim()])):undefined;
-      if(activeDialog.preview.kind==='credentials'&&updateCredentialImportSummary())return;
-      const result = check(await window.api.commitImport(activeDialog.preview.id, keys, names));
+      const names=activeDialog.preview?.kind==='credentials'?Object.fromEntries([...credentialImportDrafts()].filter(([key,draft])=>keys.includes(key)).map(([key,draft])=>[key,draft.name.trim()])):undefined;
+      if(activeDialog.preview?.kind==='credentials'&&updateCredentialImportSummary())return;
+      const result = check(await (activeDialog.preview ? window.api.commitImport(activeDialog.preview.id, keys, names)
+        : window.api.importRefreshTokens($('sessionCredentials').value, activeDialog.agent, activeDialog.updateTarget?.profile)));
+      if (result.failed?.length && !result.imported.length && !result.updated?.length && !result.skipped?.length && !activeDialog.preview) {
+        throw new Error(result.failed.map(row => `第 ${row.sourceIndex} 行：${row.error}`).join('\n'));
+      }
       if (session === activeDialog.generation) await closeSaveModal();
       const summary = `导入完成：新增 ${result.imported.length} 个${result.updated?.length?`，更新 ${result.updated.length} 个`:''}，跳过重复 ${result.skipped?.length||0} 个${result.failed?.length?`，无法导入 ${result.failed.length} 个`:''}`;
-      const warningText = result.warnings?.length ? `；${result.warnings.join(' ')}` : '';
+      const notes = [...(result.warnings || []), ...(result.failed || []).map(row => row.error)];
+      const warningText = notes.length ? `。 ${[...new Set(notes)].join(' ')}` : '';
       showToast(summary + warningText, result.failed?.length || result.warnings?.length ? 'warn' : 'ok'); await loadStatus();
       const updatedSet = new Set(result.updated || []);
       const changed = [...new Set([...result.imported,...updatedSet])].filter(key=>{
@@ -1690,18 +1773,43 @@ async function submitAddAccount(event) {
       });
       await Promise.allSettled(changed.map(key=>requestRefresh(key.split('/')[0],key.slice(key.indexOf('/')+1),true,1,updatedSet.has(key)?'manual':'automatic')));
     } else if (activeDialog.tab === 'local') await confirmSaveProfile();
-    else if (activeDialog.tab === 'session' || activeDialog.encryptedImportId) {
-      const preview = check(await (activeDialog.tab === 'backup'
+    else {
+      if (!activeDialog.encryptedImportId) {
+        const parsedTokens = window.TokenImport.parseRefreshTokenInput($('sessionCredentials').value);
+        if (parsedTokens && !parsedTokens.tokens.length && parsedTokens.errors.length) {
+          throw new Error(parsedTokens.errors[0].error);
+        }
+      }
+      const preview = check(await (activeDialog.encryptedImportId
         ? window.api.unlockImport(activeDialog.encryptedImportId, $('backupPassword').value)
         : activeDialog.updateTarget
           ? window.api.previewCredentialUpdate(activeDialog.agent,activeDialog.updateTarget.profile,$('sessionCredentials').value)
           : window.api.previewCredentials($('sessionCredentials').value, activeDialog.agent)));
       if (session === activeDialog.generation) showAddPreview(preview);
     }
-    else { activeDialog.busy = false; await chooseImportFile('backup'); }
   } catch (error) { if (session === activeDialog.generation) showAddError(error); }
   finally { if (session === activeDialog.generation) { activeDialog.busy = false; updateAddAction(); } }
 }
+$('sessionCredentials').addEventListener('paste', event => {
+  const pasted = event.clipboardData?.getData('text') || '';
+  if (/^\s*(?:[{\["`~]|go-keyring-base64:|(?:eyJ|ew|W3|Wy)[A-Za-z0-9+/=_-]{20,}\s*$)/.test(pasted) && !window.TokenImport.parseRefreshTokenInput(pasted)) {
+    setTimeout(() => $('addAccountForm').requestSubmit(), 0);
+  }
+});
+$('sessionCredentials').addEventListener('input', updateAddAction);
+$('sessionExtractDetails').addEventListener('toggle', () => syncExtractToggle());
+$('saveModalOverlay').addEventListener('dragover', event => {
+  if (!activeDialog.busy && event.dataTransfer?.types?.includes('Files')) event.preventDefault();
+});
+$('saveModalOverlay').addEventListener('drop', async event => {
+  if (!event.dataTransfer?.files?.length && !event.dataTransfer?.types?.includes('Files')) return;
+  event.preventDefault();
+  if (activeDialog.busy) return;
+  const files = event.dataTransfer.files;
+  if (files.length !== 1) return showAddError('请拖入一个账号文件');
+  if (activeDialog.tab !== 'session') await selectAddTab('session');
+  chooseImportFile(files[0]).catch(showAddError);
+});
 $('addAccountForm').addEventListener('submit', submitAddAccount);
 $('saveModalOverlay').addEventListener('cancel', event => { event.preventDefault(); closeSaveModal().catch(error => showToast(error.message, 'error')); });
 document.querySelector('.add-account-tabs').addEventListener('click', event => {
@@ -1717,17 +1825,18 @@ document.querySelector('.add-account-tabs').addEventListener('keydown', event =>
 });
 $('keepAdding').addEventListener('change', updateAddAction);
 $('modalPlatformSelect').addEventListener('change', () => {
-  if (!agentEnabled($('modalPlatformSelect').value)) { $('modalPlatformSelect').value = activeDialog.agent; return; }
+  const nextPlatform = selectedAddPlatform();
+  if (!agentEnabled(nextPlatform)) { $('modalPlatformSelect').innerHTML = platformOptions(agentsData.length ? agentsData : DEFAULT_AGENTS, activeDialog.agent); return; }
   if (hasIsolatedLogin(activeDialog.agent) && activeDialog.tab === 'local') window.api.cancelLogin(activeDialog.agent).then(check).catch(showAddError);
   activeDialog.generation++;
-  activeDialog.agent = $('modalPlatformSelect').value || 'codex';
-  resetLocalDraft('检测中…'); showAddError(''); updateAddAction(); pollLocalAccount();
+  activeDialog.agent = nextPlatform || 'codex';
+  seedLocalDraft(activeDialog.agent); showAddError(''); updateAddAction(); pollLocalAccount();
 });
 $('modalProfileInput').addEventListener('input', () => {
   if (activeDialog.login.existingProfile) {
     const val = $('modalProfileInput').value.trim();
     if (val && val !== activeDialog.login.existingProfile) {
-      showAddError(`该账号已存在于「${activeDialog.login.existingProfile}」，不能使用其他名称重复添加`);
+      showAddError(`该账号已存在于「${activeDialog.login.existingProfile}」，不能重复添加`);
     } else {
       showAddError('');
     }
@@ -1785,7 +1894,8 @@ const actions = {
   handleLaunchLogin: id => handleLaunchLogin(id), privateLogin: id => handleLaunchLogin(id, 'private'), handleOfficialLogin, reloginAccount,
   handleSwitchProfile, handleDeleteProfile, cancelDeleteProfile, confirmDeleteProfile, handleExportProfile, handleDeleteSelected, handleRestartClient,
   editProfileExpiry, cancelProfileExpiry, toggleExpiryPerpetual, saveProfileExpiry,
-  chooseImportFile: (_id, _profile, target) => chooseImportFile(target.dataset.kind), resetAddImport,
+  chooseImportFile: () => chooseImportFile(), resetAddImport,
+  toggleExtractGuide: () => { $('sessionExtractDetails').open = !$('sessionExtractDetails').open; syncExtractToggle(); },
   startSelection, endSelection, toggleExport, selectAllExport, exportSelected, toggleSidebar,
   setAccountLayout: (_id, _profile, target) => setAccountLayout(target.dataset.layout), toggleAccountGroup, moveAccountGroup, openResetCards,
   copyCleanupPrompt: async () => { check(await window.api.copyCleanupPrompt());showToast('清理指令已复制，尚未执行清理'); },
@@ -1794,11 +1904,30 @@ const actions = {
     if (!result.canceled) showToast('故障报告已保存，可发给维护者');
   },
   refreshSelected: (id,profile,target) => refreshSelected(id,profile,true,target),
-  openAntigravityInstall: () => window.api.openAntigravityInstall().then(check),
+  copyAntigravityCli: async (_id, _profile, target) => {
+    const mode = target.dataset.copyMode === 'prompt' ? 'prompt' : 'command';
+    check(await window.api.copyAntigravityCli(mode));
+    const copyBtn = target.tagName === 'BUTTON' ? target : target.parentElement?.querySelector('button[data-copy-mode="command"]');
+    if (copyBtn && !copyBtn.classList.contains('btn-copied')) {
+      const oldText = copyBtn.textContent;
+      copyBtn.textContent = '已复制';
+      copyBtn.classList.add('btn-copied');
+      setTimeout(() => { if (copyBtn.isConnected) { copyBtn.textContent = oldText; copyBtn.classList.remove('btn-copied'); } }, 1500);
+    }
+    showToast(mode === 'prompt' ? 'Agent 安装指令已复制，可粘贴给 AI 助手执行' : '命令已复制到剪贴板');
+  },
   recheckAntigravityCli: async (_id, _profile, target) => {
     target.disabled = true;
     if (loading) await loading;
-    try { await loadStatus(false, window.api.recheckAntigravityCli); }
+    try {
+      await loadStatus(false, window.api.recheckAntigravityCli);
+      if (statusRetryAt) return;
+      const cli = agentsData.find(agent => agent.id === 'agy')?.management?.cliStatus;
+      if (cli?.state === 'ready') showToast(`已识别 agy v${cli.version}`, 'ok');
+      else showToast(cli?.state === 'missing' ? '未找到 agy，请先安装官方 CLI。'
+        : cli?.state === 'outdated' ? '本机 agy CLI 版本过旧，请更新后重试。'
+        : '暂未确认 agy CLI 版本。如果刚完成更新，请稍等几秒再试。', 'warn');
+    }
     finally { target.disabled = false; }
   },
   loadStatus: () => hasQuota(agentsData.find(a=>a.id===currentTab))?refreshAll(true):loadStatus(),

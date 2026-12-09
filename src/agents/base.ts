@@ -68,6 +68,7 @@ export interface AntigravityCliStatus {
 }
 export interface AccountManagement {
   cliStatus?: AntigravityCliStatus;
+  cliGuide?: { shell: string; command: string };
   quota: boolean;
   storage: 'file' | 'keychain' | 'unified' | 'unknown';
   canSaveCurrent: boolean;

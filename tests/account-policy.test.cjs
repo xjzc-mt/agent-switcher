@@ -241,3 +241,16 @@ test('subscription expiry defaults edit date to savedAt+1m without false alarms 
     if (previousZone === undefined) delete process.env.TZ; else process.env.TZ = previousZone;
   }
 });
+
+test('Antigravity ranks named plans above unknown and keeps the Starter group key', () => {
+  const plans = ['Google AI Ultra 20×', 'Google AI Ultra 5×', 'Google AI Ultra', 'Google AI Pro',
+    'Google AI Plus', 'Antigravity Starter Quota', 'Enterprise', 'unknown'];
+  const info = plans.map(plan => policy.planInfo({ plan }, 'agy'));
+  for (let i = 1; i < info.length; i++) {
+    assert.ok(policy.defaultPlanRank(info[i-1], 'agy') < policy.defaultPlanRank(info[i], 'agy'));
+  }
+  assert.deepEqual(info[5], { key:'antigravity starter quota', label:'Starter', tier:'' });
+  assert.equal(info[4].label, 'Plus');
+  assert.equal(policy.isFreePlan({ plan:plans[5] }, 'agy'), true);
+  assert.equal(policy.isFreePlan({ plan:plans[4] }, 'agy'), false);
+});

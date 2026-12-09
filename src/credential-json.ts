@@ -110,9 +110,31 @@ function source(text: string): unknown {
   return sequence(clean);
 }
 
+function decodeBase64Json(raw: string): string | undefined {
+  const clean = raw.replace(/^["']|["'],?$/g, '').trim();
+  const payload = clean.startsWith('go-keyring-base64:') ? clean.slice(18).trim()
+    : /^(?:eyJ|ew|W3|Wy)[A-Za-z0-9+/=_-]{20,}$/.test(clean) ? clean : undefined;
+  if (!payload || payload.includes('.')) return undefined;
+  try {
+    const decoded = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(payload, 'base64')).trim();
+    return /^[\[{][\s\S]*[\]}]$/.test(decoded) ? decoded : undefined;
+  } catch { return undefined; }
+}
+
+function unwrapEncodedJson(text: string): string {
+  const single = decodeBase64Json(text);
+  if (single) return single;
+  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  if (lines.length > 1) {
+    const decoded = lines.map(decodeBase64Json);
+    if (decoded.every((item): item is string => Boolean(item))) return decoded.join('\n');
+  }
+  return text;
+}
+
 /** Standard JSON first, then only explicitly bounded text formats; never scavenge arbitrary prose. */
 export function parseCredentialJson(input: string): unknown {
-  const text = input.replace(/^\uFEFF/, '').trim();
+  const text = unwrapEncodedJson(input.replace(/^\uFEFF/, '').trim());
   if (!/^(?:```|~~~)/.test(text)) return source(text);
   const lines = text.split(/\r?\n/), blocks: unknown[] = [];
   for (let i = 0; i < lines.length; i++) {

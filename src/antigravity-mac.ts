@@ -207,7 +207,7 @@ export function fitsMacKeychain(raw: string): boolean {
 }
 
 export function macKeychainWriteIssue(encoded: string | null, previous: KeychainEntry): string | undefined {
-  if (previous.raw === encoded && !previous.nativeReadable) return;
+  if (encoded === null || previous.raw === encoded && !previous.nativeReadable) return;
   if (previous.nativeReadable || (previous.raw !== null && !fitsMacKeychain(previous.raw)) ||
       (encoded !== null && !fitsMacKeychain(encoded))) {
     return '本次写入无法保留官方客户端的钥匙串访问权限，已保留原登录';

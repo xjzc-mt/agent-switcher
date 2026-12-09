@@ -135,12 +135,44 @@ public static class AntigravityCredential {
         }
         return true;
     }
+    static DirectorySecurity PrivateDirectoryAcl(SecurityIdentifier sid) {
+        DirectorySecurity acl = new DirectorySecurity();
+        acl.SetOwner(sid);
+        acl.SetAccessRuleProtection(true, false);
+        acl.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl,
+            InheritanceFlags.ObjectInherit | InheritanceFlags.ContainerInherit, PropagationFlags.None, AccessControlType.Allow));
+        return acl;
+    }
+    static void CreatePrivateDirectoryNative(string path, SecurityIdentifier sid, bool allowExisting) {
+        DirectorySecurity acl = PrivateDirectoryAcl(sid);
+        GCHandle descriptor = GCHandle.Alloc(acl.GetSecurityDescriptorBinaryForm(), GCHandleType.Pinned);
+        try {
+            SecurityAttributes attributes = new SecurityAttributes { Size = Marshal.SizeOf(typeof(SecurityAttributes)),
+                Descriptor = descriptor.AddrOfPinnedObject() };
+            if (!CreateDirectoryW(path, ref attributes)) {
+                int error = Marshal.GetLastWin32Error();
+                if (!allowExisting || error != 183) throw new Win32Exception(error);
+            }
+        } finally { descriptor.Free(); }
+    }
+    static void EnsureManagedParent(string path, SecurityIdentifier sid) {
+        if (!Directory.Exists(path)) CreatePrivateDirectoryNative(path, sid, true);
+        DirectoryInfo dir = new DirectoryInfo(path);
+        if (!dir.Exists || (dir.Attributes & FileAttributes.ReparsePoint) != 0) throw new UnauthorizedAccessException();
+        DirectorySecurity current = dir.GetAccessControl();
+        string owner = current.GetOwner(typeof(SecurityIdentifier)).Value;
+        if (owner != sid.Value && owner != "S-1-5-18" && owner != "S-1-5-32-544") throw new UnauthorizedAccessException();
+        if (!current.AreAccessRulesProtected || !TrustedAcl(current, true)) {
+            dir.SetAccessControl(PrivateDirectoryAcl(sid));
+            dir.Refresh();
+            if (!TrustedAcl(dir.GetAccessControl(), true)) throw new UnauthorizedAccessException();
+        }
+    }
     static bool TrustedQuotaDirectory(DirectoryInfo directory, bool checkDirectory) {
         try {
             if (checkDirectory && ((directory.Attributes & FileAttributes.ReparsePoint) != 0 || !TrustedAcl(directory.GetAccessControl(), false))) return false;
-            foreach (var parent in new [] { directory.Parent, directory.Parent.Parent }) {
-                if ((parent.Attributes & FileAttributes.ReparsePoint) != 0 || !TrustedAcl(parent.GetAccessControl(), true)) return false;
-            }
+            DirectoryInfo parent = directory.Parent;
+            if (parent == null || (parent.Attributes & FileAttributes.ReparsePoint) != 0 || !TrustedAcl(parent.GetAccessControl(), true)) return false;
             return true;
         } catch (IOException) { return false; } catch (UnauthorizedAccessException) { return false; }
     }
@@ -157,19 +189,13 @@ public static class AntigravityCredential {
         return true;
     }
     static void NewPrivateDirectory(string path) {
-        if (!TrustedQuotaDirectory(new DirectoryInfo(path), false)) throw new UnauthorizedAccessException();
         SecurityIdentifier sid = WindowsIdentity.GetCurrent().User;
-        DirectorySecurity acl = new DirectorySecurity();
-        acl.SetOwner(sid);
-        acl.SetAccessRuleProtection(true, false);
-        acl.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl,
-            InheritanceFlags.ObjectInherit | InheritanceFlags.ContainerInherit, PropagationFlags.None, AccessControlType.Allow));
-        GCHandle descriptor = GCHandle.Alloc(acl.GetSecurityDescriptorBinaryForm(), GCHandleType.Pinned);
-        try {
-            SecurityAttributes attributes = new SecurityAttributes { Size = Marshal.SizeOf(typeof(SecurityAttributes)),
-                Descriptor = descriptor.AddrOfPinnedObject() };
-            if (!CreateDirectoryW(path, ref attributes)) throw new Win32Exception(Marshal.GetLastWin32Error());
-        } finally { descriptor.Free(); }
+        string line;
+        while ((line = Console.ReadLine()) != null && line.Length > 0) {
+            EnsureManagedParent(DecodePath(line), sid);
+        }
+        if (!TrustedQuotaDirectory(new DirectoryInfo(path), false)) throw new UnauthorizedAccessException();
+        CreatePrivateDirectoryNative(path, sid, false);
     }
     static void NewPrivateFile(string file, byte[] bytes) {
         SecurityIdentifier sid = WindowsIdentity.GetCurrent().User;
@@ -202,5 +228,6 @@ public static class AntigravityCredential {
         } catch (InvalidOperationException error) { return error.Message == "changed" ? 3 : 1; }
           catch { return 1; }
     }
-    static string ReadPath() { return Encoding.UTF8.GetString(Convert.FromBase64String(Console.ReadLine())); }
+    static string DecodePath(string encoded) { return Encoding.UTF8.GetString(Convert.FromBase64String(encoded)); }
+    static string ReadPath() { return DecodePath(Console.ReadLine()); }
 }

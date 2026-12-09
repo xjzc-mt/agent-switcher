@@ -2,7 +2,7 @@ const suite = require('./ui-support.cjs');
 const assert = require('node:assert/strict');
 
 module.exports = suite(
-  { width: 880, height: 700 },
+  { width: 880, height: 700, additionalArguments: ['--test-tray-menu'] },
   async ({ window: w, run, load, until, pause, capture }) => {
     await load();
     await run(`window.providerTestApi.setup();loadStatus();`);
@@ -26,8 +26,8 @@ module.exports = suite(
       agentsData.find(a=>a.id==='codex').management={canSaveCurrent:false,isolatedLogin:true,quota:true};openSaveModal('codex')`);
     assert.deepEqual(await run(`[activeDialog.tab,$('btnConfirmSave').hidden,$('btnCopyLoginLink').hidden]`),['local',false,false]);
     await run(`loadStatus()`);
-    assert.equal(await run(`document.querySelector('#modalPlatformSelect option[value=claude]')`),null);
-    assert.deepEqual(await run(`[...document.querySelector('#modalPlatformSelect').options].map(e=>e.value)`),['codex','agy']);
+    assert.equal(await run(`document.querySelector('#modalPlatformSelect input[value=claude]')`),null);
+    assert.deepEqual(await run(`[...document.querySelectorAll('#modalPlatformSelect input')].map(e=>e.value)`),['codex','agy']);
     await run(`closeSaveModal()`);
     await run(`selectTab('agy')`);
     w.setSize(760,700);
@@ -52,22 +52,25 @@ module.exports = suite(
     await run(`closeSaveModal();`);
     await run(`providerTestApi.native();providerTestApi.cli('missing');loadStatus()`);
     assert.deepEqual(await run(`[$('btnRefresh').hidden,document.querySelector('.current-plan').textContent,document.querySelector('.credential-card .plan-tier').textContent]`),[true,'Ultra','Pro']);
-    await run(`document.querySelector('[data-action=openAntigravityInstall]').click(); document.querySelector('.btn-switch').click()`);
+    await run(`document.querySelector('button[data-action=copyAntigravityCli][data-copy-mode=command]').click(); document.querySelector('button[data-action=copyAntigravityCli][data-copy-mode=prompt]').click(); document.querySelector('.btn-switch').click()`);
+    assert.equal(await run(`document.querySelector('.provider-session-card').scrollWidth > document.querySelector('.provider-session-card').clientWidth + 1`), false);
     await until("!switchingAccount && agentsData[1].active==='Google B'");
     await run("openSaveModal('agy')");
-    assert.deepEqual(await run("[activeDialog.tab,$('btnModalLaunch').textContent,$('btnCopyLoginLink').hidden,$('addTab-backup').hidden,$('addTab-session').hidden]"),['local','打开 Antigravity 登录',true,false,false]);
+    assert.deepEqual(await run("[activeDialog.tab,$('btnModalLaunch').textContent,$('btnCopyLoginLink').hidden,$('addTab-session').hidden]"),['local','打开 Antigravity 登录',true,false]);
     await run("handleLaunchLogin('agy')");
     await run("providerTestApi.desktopLogin('desktop@example.test')");
     await pause(2500);await until("$('modalAccountEmail').textContent.includes('desktop@example.test')");
     await run("$('modalProfileInput').value='Desktop';confirmSaveProfile()");
     assert.ok(await run("agentsData[1].profiles.some(p=>p.name==='Desktop' && p.meta.email==='desktop@example.test')"));
-    assert.ok(await run("testApi.calls().some(c=>c.method==='open-agy-install') && !testApi.calls().some(c=>c.method==='refresh' && c.id==='agy')"));
+    assert.ok(await run("testApi.calls().some(c=>c.method==='copy-agy-cli'&&c.mode==='command') && testApi.calls().some(c=>c.method==='copy-agy-cli'&&c.mode==='prompt') && !testApi.calls().some(c=>c.method==='refresh' && c.id==='agy')"));
     await run("providerTestApi.cli('outdated','1.5.8');document.querySelector('[data-action=recheckAntigravityCli]').click()");
-    await until("document.querySelector('.cli-notice')?.textContent.includes('本机 agy CLI 版本过旧（当前 v1.5.8），请运行 agy update 更新后查看额度')");
-    assert.equal(await run("document.querySelector('[data-action=openAntigravityInstall]')"),null);
+    await until("document.querySelector('.cli-notice')?.textContent.includes('本机 agy CLI 版本过旧（当前 v1.5.8），更新后可查看额度')");
+    assert.equal(await run("document.querySelector('.cli-command-row code')?.textContent"), 'agy update');
+    await until("document.body.innerText.includes('本机 agy CLI 版本过旧，请更新后重试。')");
     await run("providerTestApi.native();providerTestApi.cli('ready','1.5.9');document.querySelector('[data-action=recheckAntigravityCli]').click()");
     await until("!$('btnRefresh').hidden && !!document.querySelector('.current-quota')");
     assert.equal(await run("testApi.calls().filter(c=>c.method==='recheck-agy').length"),2);
+    await until("document.body.innerText.includes('已识别 agy v1.5.9')");
     assert.equal(await run(`document.querySelector('.current-plan').textContent`),'Ultra');
     const gradients=await run(`[...document.querySelectorAll('linearGradient')].map(g=>g.id)`);
     assert.ok(gradients.length>=2 && new Set(gradients).size===gradients.length);
@@ -82,7 +85,27 @@ module.exports = suite(
     assert.doesNotMatch(await run(`document.querySelector('[data-account-details]').textContent`),/Credits/);
     await run(`refreshSelected('agy','Google B',true)`);
     assert.equal(await run(`agentsData.find(a=>a.id==='agy').active`),'Google A');
-    await run(`document.querySelector('[data-account-details]').dismissAccountDialog(false);openSaveModal('agy')`);
+    await run(`document.querySelector('[data-account-details]').dismissAccountDialog(false)`);
+    const switchCheck = await run(`(() => {
+      openSaveModal('codex');
+      const codex = { h: Math.round($('saveModalOverlay').getBoundingClientRect().height), hidden: $('modalProfileInput').hidden, text: $('modalAccountEmail').textContent };
+      document.querySelector('#modalPlatformSelect input[value=agy]').click();
+      const agy = { h: Math.round($('saveModalOverlay').getBoundingClientRect().height), hidden: $('modalProfileInput').hidden, text: $('modalAccountEmail').textContent };
+      return { codex, agy };
+    })()`);
+    assert.equal(switchCheck.codex.hidden, true);
+    assert.equal(switchCheck.agy.hidden, true);
+    assert.equal(switchCheck.codex.h, switchCheck.agy.h);
+    assert.match(switchCheck.codex.text, /account-1@example\.test（已保存）/);
+    assert.match(switchCheck.agy.text, /google-0@example\.test（已保存）/);
+    await run(`selectAddTab('session')`);
+    assert.equal(await run(`$('btnToggleExtract').hidden`), false);
+    assert.match(await run(`$('sessionCmdMac').textContent`), /security find-generic-password -s gemini -a antigravity -w/);
+    assert.equal(await run(`$('sessionCmdWin').closest('.session-guide-row').hidden`), true);
+    assert.equal(await run(`$('sessionCmdLinux').textContent`), 'cat ~/.gemini/antigravity-cli/antigravity-oauth-token');
+    await run(`document.querySelector('#modalPlatformSelect input[value=codex]').click()`);
+    assert.equal(await run(`$('sessionCmdWin').textContent`), 'Get-Content -Raw ~\\.codex\\auth.json | Set-Clipboard');
+    await run(`document.querySelector('#modalPlatformSelect input[value=agy]').click();selectAddTab('local')`);
     assert.equal(await run(`document.querySelector('#btnCopyLoginLink').hidden`),false);
     await run(`handleLaunchLogin('agy','private')`);
     assert.equal(await run(`activeDialog.login.isolated`),true);
@@ -95,6 +118,22 @@ module.exports = suite(
     assert.equal(await run(`agentsData.find(a=>a.id==='agy').active`),'Google B');
     await run(`handleSwitchProfile('agy','Google A')`);
     assert.equal(await run(`agentsData.find(a=>a.id==='agy').active`),'Google A');
+    const groups = ['unknown', 'Antigravity Starter Quota', 'Google AI Plus', 'Google AI Ultra 5×', 'Google AI Ultra 20×', 'Google AI Ultra', 'Google AI Pro', 'Team'];
+    await run(`{
+      const a = agentsData.find(a => a.id === 'agy');
+      a.profiles = ${JSON.stringify(groups)}.map((plan, i) => ({ name:i === 1 ? '我' : plan, meta:{ snapshot:{ ...a.status, plan }} }));
+      renderWorkbench(); syncTray(true);
+    }`);
+    const expected = ['Ultra 20×','Ultra 5×','Ultra','Pro','Plus','Starter','Team','已保存账号'];
+    const groupNames = "[...document.querySelectorAll('.account-group-name')].map(node => node.textContent)";
+    assert.deepEqual(await run(groupNames), expected);
+    assert.ok(await run("document.querySelector('[data-profile=我] .account-main-name').getBoundingClientRect().width > 0"));
+    const orderedNames = "trayGroups.find(group => group.id === 'agy').alternates.map(card => card.name)";
+    assert.deepEqual(await run(orderedNames), [4,3,5,6,2,1,7,0].map(i => i === 1 ? '我' : groups[i]));
+    await run("writeLayout('accountGroups.agy', JSON.stringify({order:['antigravity starter quota'],collapsed:['antigravity starter quota']}));setAccountLayout('rows')");
+    assert.deepEqual(await run(groupNames), ['Starter', ...expected.filter(label => label !== 'Starter')]);
+    assert.ok(await run(`document.querySelector('[data-family="antigravity starter quota"].is-collapsed') !== null`));
+    await run("writeLayout('accountGroups.agy', '{}');setAccountLayout('cards')");
     await run(`{ const a=agentsData.find(a=>a.id==='agy'); a.status={available:false,state:'error',extra:'上次 Antigravity 切换中断，请从账号列表重新切换以核对并恢复登录'};
       a.profiles.forEach(p=>p.isActive=false); renderWorkbench(); }`);
     assert.match(await run(`document.querySelector('.unassigned-tip').textContent`), /切换中断/);

@@ -46,7 +46,7 @@ module.exports = suite(
     await run(`document.querySelector('[data-account-details] [data-action="openCredentialUpdate"]').click()`);
     await until(`!document.querySelector('[data-account-details]') && $('saveModalOverlay').open`);
     assert.equal(await run(`document.querySelector('#addAccountTitle').textContent`),'更新凭据');
-    assert.deepEqual(await run(`[...document.querySelectorAll('[data-add-tab]:not([hidden])')].map(el=>el.textContent)`),['重新登录','Session 更新']);
+    assert.deepEqual(await run(`[...document.querySelectorAll('[data-add-tab]:not([hidden])')].map(el=>el.textContent)`),['重新登录','导入']);
     assert.equal(await run(`activeDialog.tab`),'local');
     assert.equal(await run(`$('modalProfileInput').hidden`),true);
     assert.equal(await run(`$('btnConfirmSave').disabled`),true);
@@ -56,8 +56,6 @@ module.exports = suite(
     await run(`$('addTab-local').focus();$('addTab-local').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true,cancelable:true}))`);await pause(30);
     assert.equal(await run(`activeDialog.tab`),'session');
     assert.equal(await run(`document.activeElement.id`),'addTab-session');
-    await run(`selectAddTab('backup')`);
-    assert.equal(await run(`activeDialog.tab`),'session');
     await run(`$('sessionCredentials').value='{"tokens":{"account_id":"wrong"}}';submitAddAccount({preventDefault(){}})`);
     assert.match(await run(`$('addAccountError').textContent`),/不属于此账号/);
     assert.equal(await run(`window.testApi.calls().filter(c=>c.method==='update').length`),0);
@@ -75,7 +73,7 @@ module.exports = suite(
     assert.equal(await run(`document.querySelector('[data-profile="工作账号"].account-card [data-action="openCredentialUpdate"]')===null`),true);
     await run(`agentsData[0].profiles[1].meta.snapshot={...agentsData[0].profiles[1].meta.snapshot,state:'expired',authExpired:true};renderWorkbench();openCredentialUpdate('codex','工作账号')`);
     await run(`selectAddTab('session')`);
-    await run(`chooseImportFile('credentials')`);
+    await run(`chooseImportFile()`);
     assert.equal(await run(`!!activeDialog.preview`),true);
     assert.equal(await run(`window.testApi.calls().filter(c=>c.method==='preview-update').at(-1).source`),'file');
     await run(`closeSaveModal()`);
@@ -118,8 +116,8 @@ module.exports = suite(
     assert.equal(await run(`document.querySelector('[data-account-details] .detail-history-label')`),null);
     await run(`document.querySelector('[data-account-details]').dismissAccountDialog()`);
     const beforeDuplicates=await run(`window.testApi.calls().filter(c=>c.method==='refresh').length`);
-    await run(`window.testApi.setImportMode('duplicates');openSaveModal('codex');selectAddTab('backup')`);
-    await run(`chooseImportFile('backup')`);
+    await run(`window.testApi.setImportMode('duplicates');openSaveModal('codex');selectAddTab('session')`);
+    await run(`chooseImportFile()`);
     await run(`submitAddAccount({preventDefault(){}})`);
     assert.match(await run(`$('toastBox').querySelector('.toast-item.ok').textContent`),/新增 0 个，跳过重复 2 个/);
     assert.equal(await run(`window.testApi.calls().filter(c=>c.method==='refresh').length`),beforeDuplicates);

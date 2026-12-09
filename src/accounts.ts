@@ -750,7 +750,7 @@ function removalPreview(agent: BaseAgent, name: string): RemovalPreview {
   if (!profileExists(agent.id, name)) throw new Error('账号不存在');
   const dir = profileDir(agent.id, name), stat = fs.lstatSync(dir);
   if (!stat.isDirectory()) throw new Error('账号目录无效');
-  const allowed = [...agent.authFiles, legacyPendingFile(agent), '_meta.json', 'config.toml', 'settings.json', 'settings.local.json'];
+  const allowed = [...agent.authFiles, legacyPendingFile(agent), '_meta.json', 'config.toml', 'settings.json', 'settings.local.json', '.DS_Store', 'Thumbs.db', 'desktop.ini'];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (!allowed.includes(entry.name) || !entry.isFile()) throw new Error(`「${name}」含非账号管理文件，已保留，请先核对`);
   }

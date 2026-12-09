@@ -1,4 +1,4 @@
-const { createTestHome, readCredentialFile, jwt } = require('./helpers/test-env.cjs');
+const { createTestHome, readCredentialFile, jwt, accessToken } = require('./helpers/test-env.cjs');
 const {test,beforeEach}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
@@ -117,6 +117,31 @@ test('Antigravity credential fields survive extraction; selected platform is enf
   const agyConsumer=await parse(document({auth_method:'consumer',id_token_email:'consumer@example.test',token:{access_token:'a2',refresh_token:'r2'}}),undefined,'agy');
   assert.equal(agyConsumer.items[0].state,'ready');
   assert.equal(JSON.parse(agyConsumer.parsed.groups.get(agyConsumer.items[0].key).get('jetski-standalone-oauth-token')).id_token_email,'consumer@example.test');
+  const { parseNativeToken } = require('../dist/antigravity-native');
+  const wrappedFlat = await parse(document({
+    code: null, message: null,
+    data: {
+      task_id: '01a2550f-test', task_type: 'ANTIGRAVITY', status: 'SUCCEEDED',
+      auth: {
+        email: 'wrapped-flat@example.test', scope: 'openid email',
+        client_id: 'synthetic-client.apps.googleusercontent.com',
+        created_at: 1796723447, expires_in: 3599, token_type: 'Bearer',
+        access_token: 'ya29.a0SyntheticWrappedFlatAccessToken123456',
+        refresh_token: '1//0eSyntheticWrappedFlatRefreshToken123456',
+      },
+    },
+  }), undefined, 'agy');
+  assert.equal(wrappedFlat.items[0].state, 'ready');
+  assert.equal(wrappedFlat.items[0].email, 'wrapped-flat@example.test');
+  assert.equal(wrappedFlat.items[0].profile, 'wrapped-flat');
+  const normalizedAgy = parseNativeToken(wrappedFlat.parsed.groups.get(wrappedFlat.items[0].key).get('jetski-standalone-oauth-token'));
+  assert.equal(normalizedAgy.auth_method, 'consumer');
+  assert.equal(normalizedAgy.id_token_email, 'wrapped-flat@example.test');
+  assert.equal(normalizedAgy.token.refresh_token, '1//0eSyntheticWrappedFlatRefreshToken123456');
+  assert.equal(normalizedAgy.token.expiry, new Date((1796723447 + 3599) * 1000).toISOString());
+  const wrongTab = await parse(document({ data: { auth: { email: 'wrapped-flat@example.test', access_token: 'ya29.a0Synthetic', refresh_token: '1//0eSynthetic' } } }), undefined, 'codex');
+  assert.equal(wrongTab.items[0].state, 'error');
+  assert.match(wrongTab.items[0].error, /Antigravity.*切换平台/);
   const caseBatch=await parse([JSON.parse(auth('c1','Alice@example.test')),JSON.parse(auth('c2','alice@other.test'))]);
   assert.deepEqual(caseBatch.items.map(x=>x.profile),['Alice','alice (2)']);
   const retired = { data: { claudeAiOauth: { accessToken: 'a', refreshToken: 'r' } } };
@@ -169,4 +194,65 @@ test('large JSONC documents use the worker and retain installable bytes; malform
   await commit(batch);
   assert.equal(codexAgent.identity(store.profileDir('codex', 'valid')).email, 'large@example.test');
   await assert.rejects(parse(Buffer.from(' '.repeat(300 * 1024) + '{')), /JSON/);
+});
+
+test('third-party flat Codex tasks, AT-less Antigravity records, SDK timestamps, Base64 keyring wrappers, failed tasks and internal claim conflicts behave deterministically', async () => {
+  const { parseNativeToken } = require('../dist/antigravity-native');
+  // 1. Codex flat task JSON without id_token or top-level account_id backfills both from access_token JWT
+  const codexTask = await parse(document({
+    data: {
+      task_type: 'CODEX', status: 'SUCCEEDED',
+      auth: {
+        email: 'flat-codex@example.test',
+        access_token: accessToken('ws-team-9', 'user-sub-9', 'flat-codex@example.test', '08'),
+        refresh_token: 'rt.1.SyntheticCodexFlatTask--KeepDoubleDash_99',
+      },
+    },
+  }), undefined, 'codex');
+  assert.equal(codexTask.items[0].state, 'ready');
+  assert.equal(codexTask.items[0].email, 'flat-codex@example.test');
+  await commit(codexTask);
+  const savedCodex = JSON.parse(readCredentialFile(path.join(store.profileDir('codex', 'flat-codex'), 'auth.json')));
+  assert.equal(savedCodex.tokens.account_id, 'ws-team-9');
+  assert.equal(typeof savedCodex.tokens.id_token, 'string');
+  assert.equal(codexAgent.identity(store.profileDir('codex', 'flat-codex')).id, 'ws-team-9:user-sub-9');
+
+  // 2. Antigravity email + 1// without access_token + numeric SDK timestamps (expiry_date ms, expires_at sec) + go-keyring-base64
+  const expiryMs = 1796727046000;
+  const agyBatch = await parse(document([
+    { email: 'no-at@example.test', access_token: null, refresh_token: '1//0eSyntheticNoAtToken', expiry_date: expiryMs },
+    { id_token: jwt({ email: 'jwt-only@example.test', sub: 'g-1' }), refresh_token: '1//0eSyntheticJwtOnly', expires_at: 1796727046 },
+  ]), undefined, 'agy');
+  assert.deepEqual(agyBatch.items.map(x => [x.state, x.email]), [
+    ['ready', 'no-at@example.test'],
+    ['ready', 'jwt-only@example.test'],
+  ]);
+  const parsedFirst = parseNativeToken(agyBatch.parsed.groups.get(agyBatch.items[0].key).get('jetski-standalone-oauth-token'));
+  assert.equal(parsedFirst.token.access_token, undefined);
+  assert.equal(parsedFirst.token.expiry, new Date(expiryMs).toISOString());
+  const keyringPayload = 'go-keyring-base64:' + Buffer.from(JSON.stringify({
+    auth_method: 'consumer', id_token_email: 'keyring@example.test', token: { refresh_token: '1//0eKeyringWrap' },
+  })).toString('base64');
+  const keyringParsed = await parse(Buffer.from(keyringPayload), undefined, 'agy');
+  assert.equal(keyringParsed.items[0].state, 'ready');
+  assert.equal(keyringParsed.items[0].email, 'keyring@example.test');
+
+  // 3. Anti-splicing conflict checks & failed task wrapper diagnostics
+  const conflicts = await parse(document([
+    { email: 'spoof@example.test', access_token: accessToken('ws-1', 'sub-1', 'real@example.test', '01'), refresh_token: 'rt_conflict1' },
+    { account_id: 'ws-wrong', access_token: accessToken('ws-real', 'sub-2', 'two@example.test', '01'), refresh_token: 'rt_conflict2' },
+    { data: { status: 'FAILED', error_message: 'invalid_grant', auth: null } },
+    { refresh_token: 'rt.1.OnlyCodexRtInMixedBatch' },
+  ]), undefined, 'codex');
+  assert.deepEqual(conflicts.items.map(x => x.state), ['error', 'error', 'error', 'error']);
+  assert.match(conflicts.items[0].error, /邮箱或工作区声明冲突/);
+  assert.match(conflicts.items[1].error, /邮箱或工作区声明冲突/);
+  assert.match(conflicts.items[2].error, /FAILED.*invalid_grant/);
+  assert.match(conflicts.items[3].error, /仅含 Codex 续期 Token/);
+
+  const agyConflict = await parse(document({
+    email: 'wrong@example.test', id_token: jwt({ email: 'actual@example.test' }), refresh_token: '1//0eConflict',
+  }), undefined, 'agy');
+  assert.equal(agyConflict.items[0].state, 'error');
+  assert.match(agyConflict.items[0].error, /邮箱或身份声明冲突/);
 });

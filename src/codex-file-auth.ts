@@ -10,17 +10,18 @@ function config(dir: string, file: string) {
   }
 }
 
-/** Local Windows startup layers. The isolated app-server has its own home
+/** Local Codex startup layers. The isolated app-server has its own home
  * and file override; system requirements and managed defaults still apply. */
-export function windowsCodexFileIssue(home: string, isolated = false): string | undefined {
+export function codexFileIssue(home: string, isolated = false,
+  system = process.platform === 'win32' ? path.join(process.env.ProgramData || 'C:\\ProgramData', 'OpenAI', 'Codex') : '/etc/codex'): string | undefined {
   // The built-in stored-login loader reads CODEX_API_KEY, not the general SDK OPENAI_API_KEY.
   if (!isolated && (process.env.OPENAI_FEDERATION_RULE_ID !== undefined || process.env.OPENAI_IDENTITY_TOKEN_FILE !== undefined ||
       process.env.CODEX_ACCESS_TOKEN?.trim() || process.env.CODEX_API_KEY?.trim())) {
     return 'Codex 检测到环境变量认证，无法用本地文件确认或切换当前账号';
   }
-  const system = path.join(process.env.ProgramData || 'C:\\ProgramData', 'OpenAI', 'Codex');
   try {
-    const requirements = config(system, 'requirements.toml');
+    const systemRequirements = config(system, 'requirements.toml');
+    const requirements = { ...config(home, 'requirements.toml'), ...systemRequirements };
     const base = { ...config(system, 'config.toml'), ...(isolated ? {} : config(home, 'config.toml')) };
     const name = base.profile;
     let profile = {};
@@ -34,7 +35,7 @@ export function windowsCodexFileIssue(home: string, isolated = false): string | 
       profile = { ...profile, ...config(home, name + '.config.toml') };
     }
     const settings: Record<string, unknown> = { ...base, ...profile,
-      ...(isolated ? { cli_auth_credentials_store: 'file' } : {}), ...config(home, 'managed_config.toml') };
+      ...(isolated ? { cli_auth_credentials_store: 'file' } : {}), ...config(home, 'managed_config.toml'), ...config(system, 'managed_config.toml') };
     if (requirements.allowed_login_methods !== undefined || requirements.allowed_chatgpt_workspaces !== undefined ||
         settings.forced_login_method !== undefined || settings.forced_chatgpt_workspace_id !== undefined) {
       return 'Codex 配置限制了登录方式或工作区，请在官方客户端管理账号';

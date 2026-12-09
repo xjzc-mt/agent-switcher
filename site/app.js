@@ -100,7 +100,7 @@
     'f1.cap2': 'Gemini and Claude / GPT quotas are shown separately. If a refresh is delayed, account details show why and when the last refresh succeeded.',
     'f2.title': 'Add accounts without signing out',
     'f2.desc':
-      'Sign in through your browser and add accounts in succession while your current client stays signed in. Preview, rename, and deduplicate accounts before importing JSON or .ags backups — newer or expired credentials for an existing account update in place after local identity checks while keeping your nickname and subscription date.',
+      'Sign in through your browser and add accounts in succession while your current client stays signed in. Drag in .ags backups, .zip / .json files, or paste official Refresh Tokens to preview, rename, and deduplicate — newer or expired credentials for an existing account update in place while keeping your nickname and subscription date.',
     'f2.tab1': 'Isolated Browser Login',
     'f2.tab2': 'Batch Import Preview',
     'f2.cap1': 'For private sign-in, AGS can open a private window in a supported Mac browser. On Windows it copies the link for you to paste into a private window.',
@@ -137,7 +137,7 @@
       'Requires the official Codex CLI. Supports isolated sign-in, switching via auth.json, 5h and 7d quotas, and Credits. Keychain-only logins are unsupported. API keys have no subscription quota.',
     'support.agyDesc':
       'Save, import, and manually switch personal Google accounts on macOS and Windows with just the Antigravity 2.x desktop app. Model-group quotas and isolated sign-in require official agy 1.5.9 or later. Enterprise authentication is unverified.',
-    'support.foot': 'Both 0.1.3 Mac builds and the Windows x64 installer passed architecture-specific installation, launch, and automated checks, and both Microsoft Store Codex and Antigravity 2.x have been verified end-to-end on Windows 11. Two-account round trips under a clean macOS test user still await independent verification.',
+    'support.foot': 'Both 0.1.4 Mac builds and the Windows x64 installer passed architecture-specific installation, launch, and automated checks, and both Microsoft Store Codex and Antigravity 2.x have been verified end-to-end on Windows 11. Two-account round trips under a clean macOS test user still await independent verification.',
     'install.title': 'Download & quick install',
     'install.subtitle':
       'Mac requires macOS 13 or later. Use the one-line terminal command to auto-detect your chip and verify the install, or download an installer directly. Once installed, both macOS and Windows x64 support one-click updates in Settings → App & Updates.',

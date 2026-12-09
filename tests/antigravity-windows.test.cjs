@@ -71,6 +71,21 @@ test('Windows installs Mac personal credentials using exact bytes and rolls back
     fs.writeFileSync(login, first);
     assert.equal(windows.privateWindowsFile(login), true);
     assert.throws(() => windows.createPrivateWindowsQuotaDirectory(directory), /专用/);
+
+    const icacls = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'icacls.exe');
+    const outer = path.join(root, 'outer-local'), junction = path.join(root, 'local-junction');
+    fs.mkdirSync(outer);
+    require('node:child_process').execFileSync(icacls, [outer, '/grant', '*S-1-5-11:(OI)(CI)M']);
+    fs.symlinkSync(outer, junction, 'junction');
+    const agsTemp = path.join(junction, 'AGS-Temp'), quotaParent = path.join(agsTemp, '12345678');
+    fs.mkdirSync(agsTemp); // Pre-existing unprotected folder inheriting S-1-5-11 Modify
+    const stageDir = path.join(fs.realpathSync(agsTemp), 'ags-install-test');
+    require('../dist/private-files').createPrivateWindowsDirectory(stageDir, [fs.realpathSync(agsTemp)]);
+    const quotaDir = path.join(quotaParent, 'ags-agy-quota-test'), quotaFile = path.join(quotaDir, 'token');
+    windows.createPrivateWindowsQuotaDirectory(quotaDir, [agsTemp, quotaParent]);
+    fs.writeFileSync(quotaFile, first);
+    assert.equal(windows.trustedWindowsQuotaDirectory(quotaDir), true);
+    assert.equal(windows.privateWindowsFile(quotaFile), true);
   }
   native.writeNativeToken(first, { clearFallbacks: 'all' });
   assert.deepEqual(Buffer.from(windows.readWindowsCredential().data, 'base64'), first);

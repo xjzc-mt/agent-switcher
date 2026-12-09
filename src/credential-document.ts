@@ -80,9 +80,74 @@ function codexTokenMetadata(value: ObjectValue): ObjectValue {
   return { oauth_provenance: provenance, login_owner_id: stringField(value, ['login_owner_id', 'loginOwnerId']) };
 }
 
+function jwtClaims(token?: string) {
+  if (typeof token !== 'string' || token.split('.').length !== 3) return {};
+  try {
+    const info = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString());
+    if (!record(info)) return {};
+    const profile = record(info['https://api.openai.com/profile']) ? info['https://api.openai.com/profile'] : undefined;
+    const auth = record(info['https://api.openai.com/auth']) ? info['https://api.openai.com/auth'] : undefined;
+    const text = (v: unknown) => typeof v === 'string' && v.trim() ? v.trim() : undefined;
+    return {
+      sub: text(info.sub),
+      member: auth ? text(auth.user_id) || text(auth.chatgpt_user_id) : undefined,
+      email: text(info.email) || (profile ? text(profile.email) : undefined),
+      workspace: auth ? text(auth.chatgpt_account_id) : undefined,
+      plan: auth ? text(auth.chatgpt_plan_type)?.toLowerCase() : undefined,
+    };
+  } catch { return {}; }
+}
+
+function minimalIdToken(payload: ObjectValue): string {
+  const enc = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url');
+  return `${enc({ alg: 'none', typ: 'JWT' })}.${enc(payload)}.sig`;
+}
+
+const sameEmail = (a?: string, b?: string) => !a || !b || a.trim().toLowerCase() === b.trim().toLowerCase();
+
+function parseTimestampValue(raw: unknown): string | undefined {
+  if (typeof raw === 'number' || (typeof raw === 'string' && /^\d+(?:\.\d+)?$/.test(raw.trim()))) {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return undefined;
+    const d = new Date(n > 1e11 ? n : n * 1000);
+    return Number.isFinite(d.getTime()) ? d.toISOString() : undefined;
+  }
+  if (typeof raw === 'string' && raw.trim() && Number.isFinite(Date.parse(raw.trim()))) return raw.trim();
+  return undefined;
+}
+
+function resolveExpiry(source: ObjectValue, outer: ObjectValue): string | undefined {
+  for (const key of ['expiry', 'expiry_date', 'expiryDate', 'expires_at', 'expiresAt', 'expire_at', 'expireAt']) {
+    const direct = parseTimestampValue(source[key]);
+    if (direct) return direct;
+  }
+  const created = Number(source.created_at ?? source.createdAt ?? source.issued_at ?? source.issuedAt ??
+    outer.created_at ?? outer.createdAt ?? outer.issued_at ?? outer.issuedAt);
+  const ttl = Number(source.expires_in ?? source.expiresIn ?? outer.expires_in ?? outer.expiresIn);
+  if (Number.isFinite(created) && created > 0 && Number.isFinite(ttl) && ttl > 0) {
+    const d = new Date((created > 1e11 ? created : created * 1000) + ttl * 1000);
+    if (Number.isFinite(d.getTime())) return d.toISOString();
+  }
+  for (const key of ['expiry_date', 'expiryDate', 'expires_at', 'expiresAt', 'expire_at', 'expireAt']) {
+    const fallback = parseTimestampValue(outer[key]);
+    if (fallback) return fallback;
+  }
+}
+
+function taskWrapperError(value: ObjectValue): string | undefined {
+  const status = optionalText(value, ['status', 'state', 'task_status', 'taskStatus']);
+  const reason = optionalText(value, ['error_message', 'errorMessage', 'failure_reason', 'failureReason', 'err_msg']);
+  const failed = status && /^(?:failed|error|canceled|cancelled|timeout|expired|pending|running|queued|processing|rejected)$/i.test(status.trim());
+  const emptyAuth = ['auth', 'credentials', 'credential', 'oauth'].find(k => own(value, k) && (value[k] == null || value[k] === ''));
+  if (!failed && !reason && !emptyAuth) return undefined;
+  const cleanReason = reason ? reason.replace(/(?:ya29\.|1\/\/|rt(?:_|[.-][A-Za-z0-9]+[._-]))\S+/g, '…').slice(0, 60) : undefined;
+  const detail = [status, cleanReason].filter(Boolean).join(' · ') || (emptyAuth ? `${emptyAuth} 为空` : '');
+  return `该导出记录未包含可用凭据${detail ? `（${detail}）` : ''}`;
+}
+
 /** Project one self-contained credential onto fields understood by our clients. */
 function normalize(value: ObjectValue, selectedAgent?: string): { agent: AgentId; auth: ObjectValue } | undefined {
-  const hints = ['platform', 'provider', 'agent', 'type'].flatMap(key => typeof value[key] === 'string' ? [value[key].trim().toLowerCase()] : []);
+  const hints = ['platform', 'provider', 'agent', 'type', 'task_type', 'taskType'].flatMap(key => typeof value[key] === 'string' ? [value[key].trim().toLowerCase()] : []);
   // A retired provider's wrapper must not be walked as a generic access/refresh token pair.
   if (own(value, 'claudeAiOauth') || hints.some(hint => /^(?:claude(?:[ _-]?code)?|anthropic)$/.test(hint))) {
     throw new Error('该平台的账号凭据暂不支持导入');
@@ -94,14 +159,51 @@ function normalize(value: ObjectValue, selectedAgent?: string): { agent: AgentId
   const flat = [...accessKeys, ...refreshKeys].some(key => own(value, key));
   const token = own(value, 'token') && tokenContainer(value.token);
   if (!codexTokens && !apiKey && !flat && !token) return;
-  const detected = codexTokens || apiKey ? 'codex' : token ? 'agy' : selectedAgent;
-  if ((detected !== 'codex' && detected !== 'agy') || (selectedAgent && detected !== selectedAgent)) throw new Error('无法识别该平台的客户端凭据');
+  const flatRefresh = flat ? stringField(value, refreshKeys) : undefined;
+  const flatAccess = flat ? stringField(value, accessKeys) : undefined;
+  const flatAgent = flat
+    ? (flatRefresh?.startsWith('1//') || flatAccess?.startsWith('ya29.') || own(value, 'id_token_email') || own(value, 'idTokenEmail')
+        ? 'agy'
+        : flatRefresh && /^rt(?:_|[.-][A-Za-z0-9]+[._-])/.test(flatRefresh) ? 'codex' : undefined)
+    : undefined;
+  const detected = codexTokens || apiKey ? 'codex' : token ? 'agy' : flatAgent || selectedAgent;
+  if (detected !== 'codex' && detected !== 'agy') throw new Error('无法识别该平台的客户端凭据');
+  if (selectedAgent && detected !== selectedAgent) {
+    throw new Error(`凭据属于 ${detected === 'agy' ? 'Antigravity' : 'Codex'}，请切换平台后导入`);
+  }
   const platforms: Record<string, string> = { codex: 'codex', openai: 'codex', chatgpt: 'codex', agy: 'agy', antigravity: 'agy' };
   if (hints.some(hint => own(platforms, hint) && platforms[hint] !== detected)) throw new Error('凭据的平台标识与所选平台不一致');
   if (detected === 'codex') {
     if (apiKey) return { agent: detected, auth: { OPENAI_API_KEY: stringField(value, ['OPENAI_API_KEY'], true), auth_mode: codexMode(value, 'apikey') } };
     const tokenSource = codexTokens ? nestedObject(value.tokens) : value;
+    if (!stringField(tokenSource, accessKeys) && stringField(tokenSource, refreshKeys)) {
+      throw new Error('此项仅含 Codex 续期 Token（缺少 access_token），请直接粘贴到输入框联网导入');
+    }
     const tokens = { ...oauthFields(tokenSource, true), ...codexTokenMetadata(tokenSource) };
+    const outerEmail = codexTokens ? optionalText(value, ['email']) : undefined;
+    const innerEmail = tokens.email as string | undefined;
+    const id = jwtClaims(tokens.id_token as string | undefined), access = jwtClaims(tokens.access_token as string | undefined);
+    const jwtEmail = id.email || access.email, listedEmail = innerEmail || outerEmail;
+    const jwtWorkspace = access.workspace || id.workspace, accountId = tokens.account_id as string | undefined;
+    if (!sameEmail(outerEmail, innerEmail) || !sameEmail(id.email, access.email) || !sameEmail(jwtEmail, listedEmail) ||
+        (id.sub && access.sub && id.sub !== access.sub) || (id.member && access.member && id.member !== access.member) ||
+        (id.workspace && access.workspace && id.workspace !== access.workspace) ||
+        (accountId && jwtWorkspace && accountId !== jwtWorkspace)) {
+      throw new Error('同一凭据内的邮箱或工作区声明冲突，请检查后重新导入');
+    }
+    const sub = id.sub || access.sub || access.member || id.member, email = jwtEmail || listedEmail;
+    if (tokens.account_id === undefined && (jwtWorkspace || tokens.id_token === undefined)) tokens.account_id = jwtWorkspace ?? '';
+    if (tokens.id_token === undefined && (sub || email || jwtWorkspace)) {
+      tokens.id_token = minimalIdToken({
+        ...(sub ? { sub } : {}), ...(email ? { email } : {}),
+        ...(jwtWorkspace || access.plan ? {
+          'https://api.openai.com/auth': {
+            ...(jwtWorkspace ? { chatgpt_account_id: jwtWorkspace } : {}),
+            ...(access.plan ? { chatgpt_plan_type: access.plan } : {}),
+          },
+        } : {}),
+      });
+    }
     const lastRefresh = optionalText(value, ['last_refresh', 'lastRefresh']);
     const timestamp = lastRefresh && Number.isFinite(Date.parse(lastRefresh))
       ? /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.test(lastRefresh) ? lastRefresh : new Date(lastRefresh).toISOString()
@@ -109,15 +211,34 @@ function normalize(value: ObjectValue, selectedAgent?: string): { agent: AgentId
     return { agent: detected, auth: { tokens, auth_mode: codexMode(value, 'chatgpt'), last_refresh: timestamp } };
   }
   const source = token ? nestedObject(value.token) : value;
-  const fields = oauthFields(source);
-  if (!fields.access_token && !fields.refresh_token) throw new Error('凭据不完整，缺少登录所需的 Token');
-  const idTokenEmail = stringField(value, ['id_token_email', 'idTokenEmail']) || (token ? optionalText(value, ['email']) : undefined);
-  // Antigravity has a native outer id_token / id_token_email; it belongs to this same credential record.
-  return { agent: detected, auth: { ...(token ? { token: { ...fields, expiry: optionalText(source, ['expiry']) } } : fields),
-    ...(token ? { id_token: stringField(value, idKeys) } : {}),
-    ...(idTokenEmail ? { id_token_email: idTokenEmail } : {}),
-    expiry: optionalText(value, ['expiry']), auth_method: optionalText(value, ['auth_method']),
-  } };
+  const accessToken = stringField(source, accessKeys);
+  const refreshToken = stringField(source, refreshKeys);
+  if (!accessToken && !refreshToken) throw new Error('凭据不完整，缺少登录所需的 Token');
+  const idToken = stringField(value, idKeys) || (token ? stringField(source, idKeys) : undefined);
+  const explicitIdEmail = stringField(value, ['id_token_email', 'idTokenEmail']);
+  const outerEmail = optionalText(value, ['email']), innerEmail = token ? optionalText(source, ['email']) : undefined;
+  const jwtEmail = jwtClaims(idToken).email;
+  const emails = [explicitIdEmail, outerEmail, innerEmail, jwtEmail].filter((e): e is string => Boolean(e));
+  if (emails.some(e => !sameEmail(emails[0], e))) throw new Error('同一凭据内的邮箱或身份声明冲突，请检查后重新导入');
+  const idTokenEmail = explicitIdEmail || outerEmail || innerEmail || jwtEmail;
+  const tokenExpiry = resolveExpiry(source, value);
+  const outerExpiry = token ? parseTimestampValue(value.expiry) : undefined;
+  const authMethod = optionalText(value, ['auth_method', 'authMethod']) || (refreshToken ? 'consumer' : undefined);
+  // Antigravity 2.x requires the canonical { token: { ... }, id_token_email, auth_method } envelope.
+  return {
+    agent: detected,
+    auth: {
+      token: {
+        ...(accessToken ? { access_token: accessToken } : {}),
+        ...(refreshToken ? { refresh_token: refreshToken } : {}),
+        ...(tokenExpiry ? { expiry: tokenExpiry } : {}),
+      },
+      ...(idToken ? { id_token: idToken } : {}),
+      ...(idTokenEmail ? { id_token_email: idTokenEmail } : {}),
+      ...(outerExpiry ? { expiry: outerExpiry } : {}),
+      ...(authMethod ? { auth_method: authMethod } : {}),
+    },
+  };
 }
 
 /** Discover account records without joining fields from different nodes or traversing caches. */
@@ -129,15 +250,16 @@ export function parseCredentialDocument(data: Buffer, agent?: string): { entries
   catch { throw new Error('凭据文件编码损坏，请使用 UTF-8 或带 BOM 的 UTF-16 文件'); }
   const root = parseCredentialJson(text);
   const entries: CredentialEntry[] = [];
-  let nodes = 0, decodedBytes = 0, collection = false;
+  let nodes = 0, decodedBytes = 0, collection = false, lastTaskError: string | undefined;
   const add = (entry: CredentialEntry) => {
     if (entries.length >= 200) throw new Error('一次最多导入 200 个账号');
     entries.push(entry);
   };
   const visit = (input: unknown, depth: number, name?: string, required = false): void => {
     if (++nodes > 30000 || depth > 24) throw new Error('JSON 结构过于复杂，请精简后导入');
+    if (required) lastTaskError = undefined;
     let value = input;
-    if (typeof value === 'string' && /^[\s\uFEFF]*[\[{"`~]/.test(value)) {
+    if (typeof value === 'string' && /^[\s\uFEFF]*(?:[\[{"`~]|go-keyring-base64:)/.test(value)) {
       decodedBytes += Buffer.byteLength(value);
       if (decodedBytes > 64 * 1024 * 1024) throw new Error('嵌套 JSON 内容过大');
       try { value = parseCredentialJson(value); }
@@ -163,13 +285,20 @@ export function parseCredentialDocument(data: Buffer, agent?: string): { entries
       return; // Never descend into tokens or accidentally interpret one account twice.
     }
     const before = entries.length;
-    const children = Object.entries(value).filter(([key, child]) => !ignored.has(keyName(key)) && (record(child) || Array.isArray(child) || typeof child === 'string' && /^[\s\uFEFF]*[\[{"`~]/.test(child)));
+    const children = Object.entries(value).filter(([key, child]) => !ignored.has(keyName(key)) && (record(child) || Array.isArray(child) || typeof child === 'string' && /^[\s\uFEFF]*(?:[\[{"`~]|go-keyring-base64:)/.test(child)));
     for (const [key, child] of children) {
       const field = keyName(key);
       if (collections.has(field)) collection = true;
       visit(child, depth + 1, wrappers.has(field) || children.length === 1 && name ? name : safeName(key), collections.has(field));
     }
-    if (entries.length === before && required) add({ name, error: '未找到完整的客户端凭据；单段 Session / Cookie 不支持导入' });
+    if (entries.length === before) {
+      const taskError = taskWrapperError(value);
+      if (taskError) lastTaskError = taskError;
+      if (required) {
+        add({ name, error: taskError || lastTaskError || '未找到完整的客户端凭据；单段 Session / Cookie 不支持导入' });
+        lastTaskError = undefined;
+      }
+    }
   };
   visit(root, 0, undefined, true);
   if (!entries.length) throw new Error('未找到可导入的账号凭据');

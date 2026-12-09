@@ -45,6 +45,162 @@ const { codexAgent } = require('../dist/agents/codex');
 Object.defineProperty(codexAgent,'homeDir',{value:path.join(root,'live')});
 const { atomicWrite } = require('../dist/utils');
 
+test('dropped files preview offline and pasted renewal uses only the official adapter on commit', async t => {
+  const synth = (user, day, token) => ({ auth_mode:'chatgpt', last_refresh:`2026-12-${day}T00:00:00Z`,
+    tokens:{ account_id:user, access_token:accessToken(user, user, `${user}@example.test`, day),
+      refresh_token:token, id_token:jwt({ sub:user, email:`${user}@example.test` }) } });
+  let calls = 0;
+  t.mock.method(codexAgent, 'queryLiveRpc', async (directory, allow, force, accountOnly) => {
+    assert.ok(allow && force && accountOnly && directory !== codexAgent.homeDir);
+    const file = path.join(directory, 'auth.json'), seed = JSON.parse(fs.readFileSync(file));
+    calls++;
+    assert.equal(seed.tokens.account_id, '');
+    const token = seed.tokens.refresh_token;
+    if (token === 'rt_rejected') throw new Error('官方 CLI 未接受此 Token');
+    const name = token === 'rt_other' ? 'other-rt' : 'primary-rt';
+    atomicWrite(file, JSON.stringify(synth(name, '06', token+'-renewed')));
+    return { account:{ type:'chatgpt', email:`${name}@example.test`, planType:'plus' } };
+  });
+  const initialProfiles = new Set(store.listProfiles('codex'));
+  t.after(() => {
+    for (const name of store.listProfiles('codex')) {
+      if (!initialProfiles.has(name)) fs.rmSync(store.profileDir('codex',name), {recursive:true, force:true});
+    }
+  });
+  const file = path.join(root,'auth-rt.json');
+  fs.writeFileSync(file, JSON.stringify(synth('primary-rt','01','earlier-rt')));
+  const preview = await invoke('preview-import','auto','codex',file);
+  assert.equal(calls, 0);
+  assert.equal(preview.kind,'credentials');
+  const row = preview.items[0];
+  assert.deepEqual((await invoke('commit-import',preview.id,[row.key],{[row.key]:'RT original'})).imported,['codex/RT original']);
+  const original = path.join(store.profileDir('codex','RT original'),'auth.json');
+  store.writeProfileMeta('codex','RT original',{ email:'primary-rt@example.test', subscription:{ mode:'date', expiresAt:'2027-01-01' }, snapshot:{
+    state:'expired', available:false, authExpired:true,
+  } });
+  const previous = readCredentialFile(original);
+  const mismatch = await invoke('import-refresh-tokens','rt_other','codex','RT original');
+  assert.equal(calls,1);
+  assert.equal(mismatch.imported.length,1,JSON.stringify(mismatch));
+  const saved = mismatch.imported[0].slice('codex/'.length);
+  assert.match(saved,/^backup-/);
+  assert.deepEqual(readCredentialFile(original),previous);
+  assert.equal(JSON.parse(readCredentialFile(path.join(store.profileDir('codex',saved),'auth.json'))).tokens.refresh_token,'rt_other-renewed');
+  const imported = await invoke('import-refresh-tokens','备注 rt_primary\nrt_rejected\n# comment\n1//wrong-platform','codex');
+  assert.deepEqual(imported.updated,['codex/RT original'], JSON.stringify(imported));
+  assert.deepEqual(store.readProfileMeta('codex','RT original').subscription,{mode:'date',expiresAt:'2027-01-01'});
+  assert.equal(imported.failed.length,2);
+  assert.equal(JSON.parse(readCredentialFile(original)).tokens.refresh_token,'rt_primary-renewed');
+  assert.equal(calls,3);
+
+  const { parseRefreshTokenInput, countRefreshTokens } = require('../renderer/token-import.js');
+  // Dot-versioned OpenAI RT (rt.1....), comma/semicolon/space separation, JSON arrays/objects, and copied JSON field lines
+  const dotRt = 'rt.1.SyntheticDotToken_Abc123--Xyz_987';
+  assert.equal(countRefreshTokens(dotRt), 1);
+  assert.equal(parseRefreshTokenInput(dotRt).tokens[0].platform, 'codex');
+  assert.equal(countRefreshTokens(`"refresh_token": "${dotRt}",`), 1);
+  assert.equal(parseRefreshTokenInput(`"refresh_token": "${dotRt}",`).tokens[0].label, undefined);
+  assert.equal(countRefreshTokens(`${dotRt}, rt_second; "rt-0-third"`), 3);
+  assert.deepEqual(
+    parseRefreshTokenInput(JSON.stringify([dotRt, 'rt_second'])).tokens.map(item => item.token),
+    [dotRt, 'rt_second'],
+  );
+  const objParsed = parseRefreshTokenInput(JSON.stringify([
+    { name: '主力号', refresh_token: dotRt },
+    { email: 'team@example.test', tokens: { refreshToken: 'rt_second' } },
+  ]));
+  assert.deepEqual(objParsed.tokens.map(item => [item.label, item.token]), [['主力号', dotRt], ['team', 'rt_second']]);
+
+  // Full credential JSON (or broken full JSON with both access_token and refresh_token) stays in offline JSON mode
+  assert.equal(parseRefreshTokenInput(JSON.stringify({ tokens: { access_token: 'eyJ.a.b', refresh_token: dotRt } })), null);
+  assert.equal(parseRefreshTokenInput(`{"tokens":{"access_token":"eyJ.a.b","refresh_token":"${dotRt}"`), null);
+
+  // Short-lived Google ya29. access_token (bare or JSON field snippet) produces clear actionable guidance
+  const shortLived = await invoke('import-refresh-tokens', '"access_token": "ya29.a0SyntheticShortLivedAccessToken123456",', 'agy');
+  assert.equal(shortLived.ok, false);
+  assert.match(shortLived.error, /短期 Access Token.*1\/\/ 开头的 refresh_token/);
+  const dotImported = await invoke('import-refresh-tokens', JSON.stringify([{ name: 'DotRT', refresh_token: dotRt }]), 'codex');
+  assert.equal(dotImported.updated.includes('codex/RT original') || dotImported.imported.includes('codex/DotRT'), true);
+
+  // Wrapped flat Antigravity OAuth task export previews with real email and commits cleanly under 2.x native mode
+  const agyInitial = new Set(store.listProfiles('agy'));
+  t.after(() => {
+    for (const name of store.listProfiles('agy')) {
+      if (!agyInitial.has(name)) fs.rmSync(store.profileDir('agy', name), { recursive: true, force: true });
+    }
+  });
+  const agyPreview = await invoke('preview-credentials', JSON.stringify({
+    code: null, data: { task_type: 'ANTIGRAVITY', auth: {
+      email: 'task-export@example.test', created_at: 1796723447, expires_in: 3599,
+      access_token: 'ya29.a0SyntheticTaskExportToken123456', refresh_token: '1//0eSyntheticTaskExportRefresh123456',
+    } },
+  }), 'agy');
+  assert.equal(agyPreview.kind, 'credentials');
+  assert.equal(agyPreview.items[0].email, 'task-export@example.test');
+  assert.equal(agyPreview.items[0].profile, 'task-export');
+  const agyCommit = await invoke('commit-import', agyPreview.id, [agyPreview.items[0].key], { [agyPreview.items[0].key]: 'task-export' });
+  assert.deepEqual(agyCommit.imported, ['agy/task-export']);
+
+  // Multi-delimiter spliced formats (email----RT, email----pass----aux----2fa----RT, remark----email----pass----RT, RT----email, TSV/CSV/pipe/.env)
+  const realShapeCodexRt = 'rt.1.AADb1pPeSynthetic4L--bryMteDoubleDashPreserved_99';
+  const spliced = parseRefreshTokenInput([
+    `shop1@example.test----1//0eShopFirstToken==`,
+    `shop2@example.test----MySecretPass!----aux@mail.test----JBSWY3DPEHPK3PXP----${realShapeCodexRt}`,
+    `主力备注----shop3@example.test----Pass123----rt_shop_third`,
+    `04----1//0eTokenFirstColumn----shop4@example.test`,
+    `shop5@example.test\tPassTab\trt_tab_fifth`,
+    `shop6@example.test | PassPipe | rt.2.PipeSixth_Token`,
+    `export REFRESH_TOKEN="1//0eEnvSeventh=="`,
+  ].join('\n'));
+  assert.equal(spliced.errors.length, 0, JSON.stringify(spliced.errors));
+  assert.deepEqual(
+    spliced.tokens.map(x => [x.label, x.email, x.token]),
+    [
+      ['shop1', 'shop1@example.test', '1//0eShopFirstToken=='],
+      ['shop2', 'shop2@example.test', realShapeCodexRt],
+      ['主力备注', 'shop3@example.test', 'rt_shop_third'],
+      ['shop4', 'shop4@example.test', '1//0eTokenFirstColumn'],
+      ['shop5', 'shop5@example.test', 'rt_tab_fifth'],
+      ['shop6', 'shop6@example.test', 'rt.2.PipeSixth_Token'],
+      [undefined, undefined, '1//0eEnvSeventh=='],
+    ],
+  );
+
+  // Antigravity JSON with email + 1// RT (no access_token) routes directly to offline preview; keyring base64 also previews offline while 3-part JWT stays rejected
+  assert.equal(parseRefreshTokenInput(JSON.stringify({ email: 'offline-agy@example.test', refresh_token: '1//0eOfflineJson' })), null);
+  const offlineAgyPreview = await invoke('preview-credentials', JSON.stringify({
+    email: 'offline-agy@example.test', access_token: null, refresh_token: '1//0eOfflineJson',
+  }), 'agy');
+  assert.equal(offlineAgyPreview.items[0].email, 'offline-agy@example.test');
+  const keyringEncoded = 'go-keyring-base64:' + Buffer.from(JSON.stringify({
+    auth_method: 'consumer', id_token_email: 'kr-ipc@example.test', token: { refresh_token: '1//0eKrIpc' },
+  })).toString('base64');
+  assert.equal(parseRefreshTokenInput(keyringEncoded), null);
+  const krPreview = await invoke('preview-credentials', keyringEncoded, 'agy');
+  assert.equal(krPreview.items[0].email, 'kr-ipc@example.test');
+  const realShapeJwt = `${Buffer.from('{"alg":"RS256","typ":"JWT"}').toString('base64url')}.${Buffer.from('{"sub":"short-jwt"}').toString('base64url')}.signature123456`;
+  assert.match((await invoke('import-refresh-tokens', realShapeJwt, 'codex')).error, /短期 Access Token/);
+
+  // Dropping a .txt file of spliced email----RT loads tokenText offline without triggering any live RPC call
+  const txtFile = path.join(root, 'spliced-accounts.txt');
+  fs.writeFileSync(txtFile, `offline-drop@example.test----Pass!----1//0eDroppedTxtToken\n`);
+  const callsBeforeDrop = calls;
+  const droppedTxt = await invoke('preview-import', 'auto', 'agy', txtFile);
+  assert.equal(calls, callsBeforeDrop);
+  assert.equal(droppedTxt.fileName, 'spliced-accounts.txt');
+  assert.match(droppedTxt.tokenText, /offline-drop@example\.test/);
+
+  // Desktop-only Antigravity (agy CLI missing) still imports email----1//... lines offline without requiring agy CLI
+  const cliMod = require('../dist/antigravity-cli');
+  t.mock.method(cliMod, 'antigravityCliStatus', () => ({ state: 'missing' }));
+  const noCliBare = await invoke('import-refresh-tokens', '1//0eBareWithoutEmail', 'agy');
+  assert.equal(noCliBare.ok, false);
+  assert.match(noCliBare.error, /安装或更新官方 agy CLI/);
+  const noCliWithEmail = await invoke('import-refresh-tokens', 'win-no-cli@example.test----SecretPass----1//0eWinNoCliToken', 'agy');
+  assert.equal(noCliWithEmail.ok, true);
+  assert.deepEqual(noCliWithEmail.imported, ['agy/win-no-cli']);
+});
+
 test('unsupported account switching is rejected before inspecting or quitting running clients',async()=>{
   const agent=require('../dist/accounts').resolveAgent('agy');
   const clients=require('../dist/clients');

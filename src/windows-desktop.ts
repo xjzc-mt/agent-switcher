@@ -127,11 +127,11 @@ async function storeAppId(file: string): Promise<string> {
   return id;
 }
 
-async function launchTarget(name: Desktop, file: string): Promise<Launch> {
+async function launchTarget(name: Desktop, file: string, requirePublisher = false): Promise<Launch> {
   if (name === 'Codex' && isCodexStoreDesktop(file)) return { file, appId: await storeAppId(file) };
   const stamp = revision(file);
   if (name === 'Codex' && !hasDesktopResources(file)) throw new Error('无法确认 Codex 桌面安装文件，请手动打开');
-  if (!defaultFiles(name).some(known => equalsPath(known, file))) {
+  if (requirePublisher || !defaultFiles(name).some(known => equalsPath(known, file))) {
     // A relocated electron application must still be the observed vendor desktop, never a same-named CLI.
     const publisher = hasDesktopResources(file) && await desktopCommand(['publisher', file], 10000)
       .catch(error => { throw windowsProcessError(error, '无法核对桌面安装文件的发布者，请先手动退出客户端'); });
@@ -208,7 +208,7 @@ export async function quitWindowsDesktop(name: Desktop, confirmedNames: string[]
       if (code !== 3) throw windowsProcessError(error, `${name} 未能正常退出，请完成正在进行的任务后手动退出`);
     }
     if (!await windowsDesktop(name).then(list => list.length > 0, () => true)) {
-      try { await startTarget(target); } catch { throw new Error(`${name} 已关闭，子进程退出未确认，自动重开失败，请手动打开`); }
+      try { await startTarget(name, target); } catch { throw new Error(`${name} 已关闭，子进程退出未确认，自动重开失败，请手动打开`); }
     }
     if (acknowledged) throw error;
     throw new Error(`${name} 未能正常退出，请完成正在进行的任务后手动退出`);
@@ -216,8 +216,11 @@ export async function quitWindowsDesktop(name: Desktop, confirmedNames: string[]
   closed.set(name, target);
 }
 
-async function startTarget(target: Launch) {
-  if (!target.appId && revision(target.file) !== target.revision) throw new Error('桌面安装文件已变更，请手动打开');
+async function startTarget(name: Desktop, target: Launch) {
+  if (!target.appId && revision(target.file) !== target.revision) {
+    target = await launchTarget(name, target.file, true);
+    if (!target.appId && revision(target.file) !== target.revision) throw new Error('桌面安装文件仍在更新，请稍后手动打开');
+  }
   const executable = target.appId ? path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'explorer.exe') : target.file;
   const args = target.appId ? ['shell:AppsFolder\\' + target.appId] : [];
   await new Promise<void>((resolve, reject) => {
@@ -234,7 +237,7 @@ export async function openWindowsDesktop(name: Desktop): Promise<void> {
     if (!file) throw new Error(`无法确认 ${name} 桌面的安装位置，请手动打开`);
     target = await launchTarget(name, file);
   }
-  await startTarget(target);
+  await startTarget(name, target);
   if (target.appId) {
     // explorer accepts shell:AppsFolder even when activation fails. Confirm that the packaged desktop actually appeared.
     const deadline = Date.now() + 5000;

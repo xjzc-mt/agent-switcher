@@ -46,12 +46,8 @@ export function writePrivateWindowsFile(file: string, bytes: Buffer): void {
   run('create', [Buffer.from(file).toString('base64'), bytes.toString('base64')]);
 }
 
-export function createPrivateWindowsQuotaDirectory(directory: string): void {
-  try { createPrivateWindowsDirectory(directory); }
-  catch (error) {
-    if (error instanceof WindowsHelperError) throw error;
-    throw new Error('无法建立当前 Windows 用户专用的额度查询目录，请检查临时目录权限');
-  }
+export function createPrivateWindowsQuotaDirectory(directory: string, managedParents: string[] = []): void {
+  createPrivateWindowsDirectory(directory, managedParents, '额度查询目录，请检查临时目录权限');
 }
 
 export function trustedWindowsQuotaDirectory(directory: string, codex = false): boolean {
