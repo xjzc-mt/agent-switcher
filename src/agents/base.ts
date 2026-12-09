@@ -188,6 +188,10 @@ export abstract class BaseAgent {
   }
 
   async save(name: string, source = this.homeDir, captured?: CredentialFiles): Promise<SaveResult> {
+    return this.saveCredentials(name, source, captured);
+  }
+
+  saveCredentials(name: string, source: string, captured?: CredentialFiles): SaveResult {
     if (source === this.homeDir && !this.management().canSaveCurrent) throw new Error(this.switchSupport() || '当前客户端登录不能保存为文件凭据');
     const files = this.credentials(source, captured);
     this.writeCredentials(profileDir(this.id, name), files);

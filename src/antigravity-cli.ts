@@ -8,9 +8,9 @@ import type { AntigravityCliStatus } from './agents/base';
 import { createInterface } from 'readline';
 import { atomicWrite, ensureDir } from './utils';
 import { macUsageLaunch, prepareMacLoginLink } from './mac-usage';
-import { stopWindowsQuota, windowsUsageHome, windowsUsageLaunch } from './windows-usage';
+import { stopWindowsQuota, windowsUsageLaunch } from './windows-usage';
 import { resultDiagnostic, stepDiagnostic } from './diagnostics';
-import { confirmWindowsQuotaExit, createTemporaryCredentials, drainTemporaryProcessGroup, markTemporaryCredentialsPending, PendingQuotaConflict, recordAntigravityQuotaOutput, releaseTemporaryCredentials, stopTemporaryProcess, withTemporaryProcess } from './temporary-credentials';
+import { confirmWindowsQuotaExit, createTemporaryCredentials, drainTemporaryProcessGroup, markTemporaryCredentialsPending, PendingQuotaConflict, recordAntigravityQuotaOutput, readDrainedAntigravityQuota, antigravityQuotaTokenPath, releaseTemporaryCredentials, stopTemporaryProcess, withTemporaryProcess } from './temporary-credentials';
 
 export const isolatedCliPids = new Set<number>();
 export class AntigravityLoginRequired extends Error {
@@ -20,8 +20,7 @@ export class AntigravityAccessRejected extends QuotaBearerRejected {
   constructor() { super('Antigravity 未接受本次额度查询的访问令牌'); }
 }
 const isolatedLaunchFailed = () => new Error('Windows 未能启动隔离的 Antigravity CLI，请检查安装和目录权限后重试。');
-export const cliTokenPath = (directory: string) => path.join(process.platform === 'win32' ? windowsUsageHome(directory) : directory,
-  '.gemini/antigravity-cli/antigravity-oauth-token');
+export const cliTokenPath = antigravityQuotaTokenPath;
 
 export function antigravityPlan(tier?: { name?: unknown; id?: unknown } | null): string | undefined {
   const name = tier?.name;
@@ -147,7 +146,7 @@ export function isolatedCli(directory: string, args: string[], original?: Buffer
   return cliLaunch(binary, args, root, true, inheritedEnv);
 }
 
-export function startAcpLogin(directory: string, allowBrowser = true, onAuthenticate?: () => void) {
+export function startAcpLogin(directory: string, allowBrowser = true) {
   const windows = process.platform === 'win32';
   if (windows && allowBrowser) throw new Error('请在 Windows 官方客户端完成 Antigravity 登录后保存账号');
   const launch = isolatedCli(directory, ['acp']);
@@ -221,7 +220,6 @@ export function startAcpLogin(directory: string, allowBrowser = true, onAuthenti
     try { message = JSON.parse(line); } catch { return; }
     if (message.id === 1) {
       if (!message.result) return finish('此版本的 agy 不支持 ACP 登录，请更新官方 CLI');
-      if (child.stdin.writable) onAuthenticate?.();
       send({ id: 2, method: 'authenticate', params: { methodId: 'oauth-personal' } });
     } else if (message.id === 2) {
       if (message.error) return finish(/invalid_grant|refresh token.*(?:expired|revoked|invalid)/i.test(message.error.message || '')
@@ -383,28 +381,21 @@ export async function queryIsolatedUsage(original: Buffer, identity: string, ref
   }
   try {
     let data: UsageData | undefined, plan: string | undefined, error: Error | undefined;
-    let requestStarted = false;
     try {
       atomicWrite(cliTokenPath(directory), original);
-      const auth = startAcpLogin(directory, false, () => { requestStarted = true; });
+      const auth = startAcpLogin(directory, false);
       ({ plan } = await auth.complete);
     } catch (failure) { error = failure as Error; }
-    const file = cliTokenPath(directory);
-    // OAuth may rotate before /usage fails. Do not discard the new refresh token.
-    const output = fs.existsSync(file) ? fs.readFileSync(file) : null;
-    const changed = !!output && !original.equals(output);
+    const output = readDrainedAntigravityQuota(directory);
     const seed = parseNativeToken(original);
     let rotated = output ?? original;
-    if (changed) {
-      try { rotated = bindNativeTokenIdentity(rotated, seed); }
+    if (output && !output.equals(original)) {
+      try { rotated = bindNativeTokenIdentity(output, seed); }
       catch { /* Preserve unrecognized output for the existing identity and recovery checks. */ }
     }
-    if ((!changed || rotated.equals(original)) && requestStarted && error && !(error instanceof AntigravityLoginRequired)) {
-      // A lost reply is not proof the server left the input refresh token untouched.
-      throw new PendingQuotaConflict();
-    }
-    recordAntigravityQuotaOutput(directory, identity, output, rotated);
-    if (!changed) releaseTemporaryCredentials(directory);
+    const changed = !!output && !rotated.equals(original);
+    if (changed) recordAntigravityQuotaOutput(directory, output, rotated);
+    else releaseTemporaryCredentials(directory);
     if (!error) {
       try {
         const credential = parseNativeToken(rotated), email = tokenEmail(credential);

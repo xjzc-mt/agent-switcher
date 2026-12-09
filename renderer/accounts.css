@@ -422,6 +422,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-v
 .settings-icon-update { display:none; }
 .settings-update-badge { display:inline-flex; align-items:center; margin-left:auto; padding:0 6px; height:18px; line-height:18px; border-radius:999px; font-size:10px; font-weight:600; color:var(--brand-text); background:var(--brand-bg); box-shadow:inset 0 0 0 1px rgba(79,70,229,.22); flex-shrink:0; }
 .settings-update-badge[data-state="downloaded"] { color:#fff; background:var(--brand); box-shadow:none; }
+.settings-update-badge[data-state="error"] { color:var(--danger); background:#fef2f2; box-shadow:inset 0 0 0 1px rgba(220,38,38,.24); }
 .sidebar.collapsed .nav-name,.sidebar.collapsed .nav-badge,.sidebar.collapsed .menu-section-label,.sidebar.collapsed #settingsLabel,.sidebar.collapsed .settings-update-badge,.sidebar.collapsed .sidebar-resizer { display:none; }
 .sidebar.collapsed .sidebar-menu { padding:16px 10px; gap:6px; align-items:center; }
 .sidebar.collapsed .nav-item { justify-content:center; min-height:36px; width:36px; height:36px; padding:8px; border-radius:8px; }
@@ -432,6 +433,8 @@ button:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-v
 .sidebar.collapsed .sidebar-setting[data-update-state]:hover { background:#e0e7ff; }
 .sidebar.collapsed .sidebar-setting[data-update-state="downloaded"] { color:#fff; background:var(--brand); box-shadow:none; }
 .sidebar.collapsed .sidebar-setting[data-update-state="downloaded"]:hover { background:var(--brand-hover); }
+.sidebar.collapsed .sidebar-setting[data-update-state="error"] { color:var(--danger); background:#fef2f2; box-shadow:inset 0 0 0 1px rgba(220,38,38,.28); }
+.sidebar.collapsed .sidebar-setting[data-update-state="error"]:hover { background:#fee2e2; }
 .sidebar.collapsed .sidebar-setting[data-update-state] .settings-icon-default { display:none; }
 .sidebar.collapsed .sidebar-setting[data-update-state] .settings-icon-update { display:block; width:20px; height:20px; }
 /* Keep controls inside one drag region, with clearance for native traffic lights. */
@@ -776,6 +779,9 @@ button:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-v
 #appUpdatePanel[data-update-state] .app-update-footer,#appUpdatePanel[data-update-state] .app-update-notes { border-top-color:#dbe3f8; }
 #appUpdatePanel[data-update-state] #appUpdateStatus { color:var(--brand-text); font-weight:600; }
 #appUpdatePanel[data-update-state] .app-update-link { color:var(--brand); font-weight:500; }
+#appUpdatePanel[data-update-state="error"] h3,#appUpdatePanel[data-update-state="error"] #appUpdateStatus { color:var(--danger); }
+#appUpdatePanel[data-update-state="error"] h3::after,#appUpdatePanel[data-update-state="error"] .app-update-footer,#appUpdatePanel[data-update-state="error"] .app-update-notes { border-top-color:#fecaca; }
+#appUpdatePanel[data-update-state="error"] .app-update-card { border-color:#fca5a5; background:linear-gradient(180deg,#fef2f2 0%,#ffffff 64%); box-shadow:0 4px 16px rgba(220,38,38,.06); }
 .app-update-name .settings-update-badge { margin-left:0; height:17px; line-height:17px; align-self:center; }
 .app-update-heading,.app-update-footer { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
 .app-update-footer { border-top:1px solid var(--border); padding-top:10px; }
@@ -796,7 +802,9 @@ button:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-v
 .app-update-progress progress { display:block; width:100%; height:4px; accent-color:var(--brand); }
 .app-update-notes { border-top:1px solid var(--border); padding-top:10px; font-size:11px; line-height:17px; }
 .app-update-notes p { margin:0; max-height:180px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; }
+.app-update-toggles { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
 .app-update-auto { display:inline-flex; align-items:center; gap:6px; color:var(--text-muted); font-size:11px; cursor:pointer; }
+.app-update-auto:has(input:disabled) { opacity:.5; cursor:default; }
 .app-update-auto input { appearance:auto; width:13px; height:13px; margin:0; accent-color:var(--brand); }
 .app-update-project { gap:6px; font-size:12px; }
 .app-update-project svg { width:15px; height:15px; }

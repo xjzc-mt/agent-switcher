@@ -13,7 +13,7 @@ import { windowsAntigravitySessions } from './windows-processes';
 import { differentEmail, fingerprint, jwtInfo, readBuffer } from './utils';
 import { listProfiles, profileDir } from './store';
 import { privateWindowsFile, writePrivateWindowsFile } from './antigravity-windows';
-import { beginSwitchRecovery, finishSwitchRecovery, hasPendingAntigravitySwitch, keepRecoveryForReview, recoverPendingSwitch, type RecoveryFile } from './antigravity-switch-recovery';
+import { beginSwitchRecovery, finishSwitchRecovery, hasPendingAntigravitySwitch, recoverPendingSwitch, type RecoveryFile } from './antigravity-switch-recovery';
 import { credentialStateFromFiles, CredentialChangedError } from './credential-state';
 import type { StatusResult, LiveMutationJournal } from './agents/base';
 
@@ -44,9 +44,6 @@ type KeychainState =
   | { kind: 'protected'; error: Error };
 interface FileSnapshot extends RecoveryFile {
   exists: boolean;
-  dev?: bigint;
-  ino?: bigint;
-  mtimeNs?: bigint;
   activeMarker?: boolean;
 }
 
@@ -638,7 +635,8 @@ function captureSingleFile(file: string): FileSnapshot {
     const mode = process.platform === 'win32' ? (privateWindowsFile(file) ? 0o600 : 0o666) : Number(stat.mode & 0o777n);
     const mtimeMs = Number(stat.mtimeNs) / 1e6;
     return { path: file, exists: true, bytes: fs.readFileSync(file), mode, dev: stat.dev, ino: stat.ino,
-      mtimeNs: stat.mtimeNs, mtimeMs, atimeMs: Number(stat.atimeNs) / 1e6,
+      mtimeNs: stat.mtimeNs,
+      markerMtimeMs: path.basename(file) === 'antigravity-keyring-unavailable' ? mtimeMs : undefined,
       activeMarker: path.basename(file) === 'antigravity-keyring-unavailable' ? Date.now() - mtimeMs < MARKER_TTL_MS : undefined };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { path: file, exists: false, bytes: null };
@@ -662,14 +660,14 @@ class NativeMutationJournal implements LiveMutationJournal {
   readonly fileOps: FileMutation[] = [];
   declare commitPrepared?: () => void;
   recoveryRecorded = false;
-  hadKeychainBeforeMigration = false;
+  originalSwitchKeychain?: string | null;
   retainPrepared = false;
-  externalChange = false;
+  externalLoginChanged = false;
   externalLogout = false;
 
-  markExternalLogout(): void {
-    this.externalChange = true;
-    this.externalLogout = true;
+  markExternalLoginChanged(loggedOut = true): void {
+    this.externalLoginChanged = true;
+    this.externalLogout = loggedOut;
   }
 
   finish(): void {
@@ -685,25 +683,30 @@ class NativeMutationJournal implements LiveMutationJournal {
     if (!this.hasMutations()) return;
     if (this.retainPrepared) throw new Error('钥匙串提交结果待确认，已保留两端目标文件与加密恢复记录');
     // A file or metadata error can abort preparation before the retirement check runs.
-    if (this.hadKeychainBeforeMigration && !this.externalLogout && this.fileOps.some(op => op.before.bytes !== null)) {
-      if (readRawKeychain() === null) this.markExternalLogout();
+    if (this.originalSwitchKeychain !== undefined && !this.externalLoginChanged && this.fileOps.some(op => op.before.bytes !== null)) {
+      const current = readRawKeychain();
+      if (current !== this.originalSwitchKeychain) this.markExternalLoginChanged(current === null);
     }
     const failures: string[] = [];
     const preserved: string[] = [];
 
     for (const op of [...this.fileOps].reverse()) {
       const current = captureSingleFile(op.path);
-      if (op.before.unsafe || current.unsafe || (op.afterExists
+      if (op.before.unsafe || current.unsafe) {
+        failures.push(`认证路径不是普通文件，无法恢复 ${op.path}`);
+        continue;
+      }
+      if (op.afterExists
         ? !op.afterBytes || !current.bytes?.equals(op.afterBytes) || current.mode !== 0o600 ||
           current.dev !== op.afterStat?.dev || current.ino !== op.afterStat?.ino || current.mtimeNs !== op.afterStat?.mtimeNs
-        : current.exists)) {
+        : current.exists) {
         preserved.push(`已保留外部变更的 ${op.path}`);
-        this.externalChange = true;
         continue;
       }
       try {
         // A file restored into an empty Keychain login would sign the official client in again.
-        const restore = this.externalLogout ? { path: op.path, bytes: null } : op.before;
+        const drop = this.externalLoginChanged && (this.externalLogout || activeFileLogin(op.path));
+        const restore = drop ? { path: op.path, bytes: null } : op.before;
         restoreFallback(restore, current);
         preserved.push(restore.bytes !== null ? `已恢复 ${op.path}` : `已清理临时写入的 ${op.path}`);
       } catch {
@@ -737,7 +740,6 @@ class NativeMutationJournal implements LiveMutationJournal {
       const detail = preserved.length ? `（${preserved.join('；')}）` : '';
       throw new Error(`${failures.join('；')}${detail}`);
     }
-    if (this.externalChange && this.recoveryRecorded) keepRecoveryForReview();
     this.finish();
   }
 }
@@ -776,39 +778,42 @@ function removeRecordedFile(before: FileSnapshot, journal: NativeMutationJournal
   journal.fileOps.push({ path: file, before, afterExists: false, afterBytes: null });
 }
 
-function replaceFallback(before: FileSnapshot, bytes: Buffer, restore?: RecoveryFile): fs.BigIntStats {
+function replaceFallback(before: FileSnapshot, bytes: Buffer, installing?: (stat: fs.BigIntStats) => void, markerMtimeMs?: number): fs.BigIntStats {
   const file = before.path;
   assertFileUnchanged(before);
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
   try {
     if (process.platform === 'win32') writePrivateWindowsFile(temp, bytes);
-    else {
-      fs.writeFileSync(temp, bytes, { mode: 0o600, flag: 'wx' });
-      if (restore?.mode !== undefined) fs.chmodSync(temp, restore.mode);
-    }
-    if (restore?.mtimeMs !== undefined && restore.atimeMs !== undefined) {
-      fs.utimesSync(temp, restore.atimeMs / 1000, restore.mtimeMs / 1000);
-    }
+    else fs.writeFileSync(temp, bytes, { mode: 0o600, flag: 'wx' });
+    // This marker's age selects the official login source. Preserve its deadline on rollback.
+    if (markerMtimeMs !== undefined) fs.utimesSync(temp, new Date(), markerMtimeMs / 1000);
     const installed = fs.statSync(temp, { bigint: true });
+    installing?.(installed);
     assertFileUnchanged(before);
     fs.renameSync(temp, file);
     return installed;
   } finally { fs.rmSync(temp, { force: true }); }
 }
 
-function writeRecordedFallback(before: FileSnapshot, bytes: Buffer, journal: NativeMutationJournal): void {
-  const afterStat = replaceFallback(before, bytes);
+function writeRecordedFallback(before: FileSnapshot, bytes: Buffer, journal: NativeMutationJournal, installing?: (stat: fs.BigIntStats) => void): void {
+  const afterStat = replaceFallback(before, bytes, installing);
   journal.fileOps.push({ path: before.path, before, afterExists: true, afterBytes: bytes, afterStat });
 }
 
 function restoreFallback(before: RecoveryFile, current: RecoveryFile): void {
   const snapshot: FileSnapshot = { ...current, exists: current.bytes !== null };
-  if (before.bytes !== null) replaceFallback(snapshot, before.bytes, before);
+  if (before.bytes !== null) replaceFallback(snapshot, before.bytes, undefined, before.markerMtimeMs);
   else {
     assertFileUnchanged(snapshot);
     removeUnrecordedFile(before.path);
   }
+}
+
+function activeFileLogin(file: string): boolean {
+  const paths = nativePaths(), marker = inspectMarker(file === paths.desktop ? paths.desktopMarker : paths.cliMarker);
+  if (marker.blocked) throw new Error(marker.blocked);
+  return marker.active;
 }
 
 export async function recoverInterruptedNativeSwitch(): Promise<void> {
@@ -816,7 +821,7 @@ export async function recoverInterruptedNativeSwitch(): Promise<void> {
   if ((await runningClients('agy', { failClosed: true })).length) throw new Error('上次切换中断，请先退出 Antigravity 桌面端以恢复登录');
   if ((await sharedAntigravitySessions()).length) throw new Error('上次切换中断，请先关闭共用认证的 agy 或 IDE 会话以恢复登录');
   const paths = nativePaths();
-  recoverPendingSwitch(readRawKeychain, [paths.desktop, paths.cli], captureSingleFile, restoreFallback);
+  recoverPendingSwitch(readRawKeychain, [paths.desktop, paths.cli], captureSingleFile, restoreFallback, activeFileLogin);
 }
 
 function verifyPreparedFallbacks(files: FileSnapshot[], target: Buffer): FileSnapshot[] {
@@ -833,11 +838,11 @@ function prepareFileSwitch(entry: KeychainEntry, target: Buffer, files: FileSnap
   const previous = entry.raw;
   for (const before of [...files, ...markers]) assertFileUnchanged(before);
   if (readRawKeychain() !== previous) throw new Error('切换期间钥匙串已变化，已保留当前登录');
-  beginSwitchRecovery(previous, target, files);
+  const recovery = beginSwitchRecovery(previous, target, files);
   journal.recoveryRecorded = true;
-  journal.hadKeychainBeforeMigration = previous !== null;
-  for (const before of files) {
-    if (!before.bytes?.equals(target) || before.mode !== 0o600) writeRecordedFallback(before, target, journal);
+  journal.originalSwitchKeychain = previous;
+  for (const [i, before] of files.entries()) {
+    if (!before.bytes?.equals(target) || before.mode !== 0o600) writeRecordedFallback(before, target, journal, stat => recovery.installing(i, stat));
   }
   const prepared = verifyPreparedFallbacks(files, target);
   journal.commitPrepared = () => {
@@ -848,17 +853,17 @@ function prepareFileSwitch(entry: KeychainEntry, target: Buffer, files: FileSnap
       try {
         revision = prepareRetirement();
       } catch (error) {
-        if ((error as { status?: number }).status === 44) journal.markExternalLogout();
+        if ((error as { status?: number }).status === 44) journal.markExternalLoginChanged();
         throw new Error('无法唯一识别原钥匙串条目，已取消切换');
       }
     }
     const confirmed = readRawKeychain();
     if (confirmed !== previous) {
-      journal.externalChange = true;
-      if (confirmed === null) journal.markExternalLogout();
+      journal.markExternalLoginChanged(confirmed === null);
       throw new Error('切换期间钥匙串已变化，已保留当前登录');
     }
     if (previous === null) return;
+    recovery.retiring();
     let refused = false;
     try {
       retireKeychain(entry, revision);
@@ -874,12 +879,11 @@ function prepareFileSwitch(entry: KeychainEntry, target: Buffer, files: FileSnap
       throw new Error('未能确认旧钥匙串是否已移除，已保留双端目标凭据和加密恢复记录');
     }
     if (observed !== null) {
-      journal.externalChange = observed !== previous;
-      throw new Error(journal.externalChange ? '移除期间钥匙串已被其他客户端更改，已保留外部登录'
+      throw new Error(observed !== previous ? '移除期间钥匙串已被其他客户端更改，已保留外部登录'
         : '未能移除旧钥匙串登录，系统拒绝或操作超时');
     }
     if (refused) {
-      journal.markExternalLogout();
+      journal.markExternalLoginChanged();
       throw new Error('切换期间原钥匙串登录已被移除，已保留外部更改');
     }
     try { verifyPreparedFallbacks(files, target); }

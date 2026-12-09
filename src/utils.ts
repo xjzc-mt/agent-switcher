@@ -4,7 +4,7 @@ import path from 'path';
 import { createHash } from 'crypto';
 import * as vault from './credential-vault';
 
-export type CredentialWriter = Pick<typeof vault, 'encodeCredentialFile' | 'verifyCredentialWrite'>;
+export type CredentialWriter = Pick<typeof vault, 'encodeCredentialFile'> & { verifyCredentialWrite?(file: string, written: Buffer, original: Buffer): void };
 
 export function validCalendarDate(value: unknown): value is string {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
@@ -26,7 +26,8 @@ export function atomicWrite(file: string, data: string | Buffer, writer: Credent
   const original = Buffer.isBuffer(data) ? data : Buffer.from(data);
   const encoded = writer.encodeCredentialFile(file, original);
   const durable = encoded !== original && (process.platform === 'darwin' || process.platform === 'win32') && vault.commitsAntigravityQuota(file);
-  const verify = encoded === original ? undefined : (temp: string) => writer.verifyCredentialWrite(file, fs.readFileSync(temp), original);
+  const check = writer.verifyCredentialWrite;
+  const verify = encoded === original || !check ? undefined : (temp: string) => check(file, fs.readFileSync(temp), original);
   replacePrivateFile(file, encoded, verify, durable);
   if (durable && process.platform === 'darwin') syncPath(path.dirname(file));
 }

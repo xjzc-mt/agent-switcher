@@ -21,6 +21,6 @@ node_modules/.bin/electron scripts/capture-screenshots.cjs
 | `05-import-preview.png` | 批量导入预览、命名、重复项与无效项提示 |
 | `06-encrypted-backup.png` | 多账号选择与密码加密备份 |
 | `07-remove-confirmation.png` | 移除范围核对、默认保留客户端登录 |
-| `08-settings.png` | 1.0.1 显示偏好、清理指令、应用更新与导出故障报告 |
+| `08-settings.png` | 显示偏好、清理指令、应用更新与导出故障报告 |
 
 设置图保留「尚未检查新版」，不伪造可下载的未来版本。截图中的密码为演示值；实际使用请自行设置并妥善保存备份密码。

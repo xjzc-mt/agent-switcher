@@ -71,12 +71,12 @@ function hasWindowDrafts() {
 }
 const quitGuard = createQuitGuard({
   hasDrafts: hasWindowDrafts,
-  isDownloading: () => appUpdates?.isDownloading() ?? false,
+  isDownloading: () => appUpdates?.isManualDownloading() ?? false,
   confirm: async () => {
     const detail = [
       [...loginManagers.values()].some(login => login.hasLogin()) ? '未保存的登录将取消；需要保留时请返回保存。' : '',
       pendingImport?.parsed || pendingImport?.encrypted || pendingImport?.batch ? '待确认的导入将取消，原文件保留。' : '',
-      appUpdates?.isDownloading() ? '未完成的安装包下载将取消，已下载完成的安装包保留。' : '',
+      appUpdates?.isManualDownloading() ? '未完成的安装包下载将取消，已下载完成的安装包保留。' : '',
     ].filter(Boolean).join('\n');
     const options = { type: 'question' as const, buttons: ['继续使用', '退出 AgentSwitcher'], defaultId: 0, cancelId: 0,
       message: '退出 AgentSwitcher 前还有未完成的操作', detail };
@@ -145,7 +145,7 @@ function createWindow(show = true) {
       if (!quitGuard.canQuit()) event.preventDefault();
     } else if (process.platform === 'darwin') {
       event.preventDefault();
-      if (!(trayReady && traySnapshot?.menu?.blocked) && !hasWindowDrafts() && !appUpdates?.isDownloading()) mainWindow?.hide();
+      if (!(trayReady && traySnapshot?.menu?.blocked) && !hasWindowDrafts() && !appUpdates?.isManualDownloading()) mainWindow?.hide();
     }
   });
   mainWindow.on('closed', () => {
@@ -264,6 +264,7 @@ app.whenReady().then(async () => {
   appUpdates = new AppUpdates({
     currentVersion: app.getVersion(), userDataDir, downloadsDir,
     platform: process.platform, arch: process.arch, isPackaged: app.isPackaged,
+    electronVersion: process.versions.electron,
     onChange: state => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('app-update-state', state); },
   });
   if (process.platform === 'darwin') {
@@ -370,6 +371,7 @@ handle('install-app-update', async () => {
   return { ok: true };
 });
 handle('set-auto-update-check', (enabled: boolean) => { updates().setAutoCheck(enabled); return updates().getState(); });
+handle('set-auto-update-download', (enabled: boolean) => { updates().setAutoDownload(enabled); return updates().getState(); });
 handle('open-project-page', async () => {
   await shell.openExternal(projectUrl);
   return { ok: true };

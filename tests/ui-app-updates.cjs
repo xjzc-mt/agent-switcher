@@ -40,13 +40,14 @@ module.exports = suite(
     await until('agentsData.length > 0');
     assert.equal(await run(`!!document.querySelector('#appUpdatePanel')`), false);
     assert.deepEqual(await run(`({ hidden: document.querySelector('#settingsUpdateBadge').hidden, title: document.querySelector('#utilitySettings').title })`), { hidden: true, title: '设置' });
-    for (const [status, expectedText, expectedTitle] of [
-      ['available', '有新版', '设置 · 发现新版本 v1.1.0'],
-      ['downloading', '有新版', '设置 · 发现新版本 v1.1.0'],
-      ['verifying', '有新版', '设置 · 发现新版本 v1.1.0'],
-      ['downloaded', '待安装', '设置 · 新版本 v1.1.0 待安装'],
+    for (const [status, expectedText, expectedTitle, errorStage] of [
+      ['available', '有新版', '设置 · 发现新版本 v1.1.0', undefined],
+      ['downloading', '有新版', '设置 · 发现新版本 v1.1.0', undefined],
+      ['verifying', '有新版', '设置 · 发现新版本 v1.1.0', undefined],
+      ['downloaded', '待安装', '设置 · 新版本 v1.1.0 待安装', undefined],
+      ['error', '下载失败', '设置 · 新版本 v1.1.0 下载失败', 'download'],
     ]) {
-      await state({ status, release, progress: status === 'downloading' ? 35 : 100 });
+      await state({ status, errorStage, release, progress: status === 'downloading' ? 35 : 100 });
       const expanded = await badgeInfo();
       assert.ok(!expanded.hidden && expanded.defShown && !expanded.updShown, status);
       assert.equal(expanded.text, expectedText);
@@ -56,6 +57,11 @@ module.exports = suite(
       assert.equal(expanded.overflow, false);
     }
     await run(`writeLayout('sidebarCollapsed', 'true'); applySidebar()`);
+    const collapsedErrorBadge = await badgeInfo();
+    assert.equal(collapsedErrorBadge.btnState, 'error');
+    assert.ok(!collapsedErrorBadge.defShown && collapsedErrorBadge.updShown && collapsedErrorBadge.badgeDisplay === 'none' && collapsedErrorBadge.updCentered && !collapsedErrorBadge.overflow);
+    assert.equal(collapsedErrorBadge.title, '设置 · 新版本 v1.1.0 下载失败');
+    await state({ status: 'downloaded', errorStage: undefined, release, progress: 100 });
     const collapsedBadge = await badgeInfo();
     assert.equal(collapsedBadge.btnState, 'downloaded');
     assert.deepEqual(collapsedBadge.btnSize, [36, 36]);
@@ -65,7 +71,7 @@ module.exports = suite(
     assert.equal(collapsedBadge.aria, '设置 · 新版本 v1.1.0 待安装');
     await run(`writeLayout('sidebarCollapsed', 'false'); applySidebar()`);
     for (const status of ['current', 'checking', 'unavailable', 'error', 'idle']) {
-      await state({ status, message: '' });
+      await state({ status, errorStage: status === 'error' ? 'check' : undefined, message: '' });
       const info = await badgeInfo();
       assert.ok(info.hidden && !info.btnState && info.defShown && !info.updShown && info.title === '设置' && info.aria === '设置', status);
     }
@@ -96,6 +102,7 @@ module.exports = suite(
     await until(`document.querySelector('#appUpdateVersion').textContent.includes('1.0.0')`);
     assert.equal(await run(`document.querySelectorAll('[data-update-action="ignore"], [data-update-action="copy"], [data-update-action="releases"], [data-update-action="release"]').length`), 0);
     assert.equal(await run(`document.querySelector('#autoCheckUpdates').matches('input[type="checkbox"]:not([role]):not(.setting-switch)')`), true);
+    assert.equal(await run(`document.querySelector('#autoDownloadUpdates').matches('input[type="checkbox"]:not([role]):not(.setting-switch)') && document.querySelector('#autoDownloadUpdates').checked`), true);
     await click(button('project'));
     await until(`window.testApi.calls().some(c => c.method === 'update-project')`);
     await click(button('check'));
@@ -104,6 +111,8 @@ module.exports = suite(
     assert.equal(await run(`document.querySelector('${button('notes')}').hidden`), true);
     await capturePanel('app-updates-unavailable.png');
 
+    await state({ status: 'available', release: { ...release, size: 737280 }, message: '', ignoredVersion: release.version });
+    assert.match(await run(`document.querySelector('#appUpdateStatus').textContent`), /720 KB/);
     await state({ status: 'available', release, message: '', ignoredVersion: release.version });
     assert.equal(await run(`document.querySelector('${button('download')}').matches('.btn-primary:enabled')`), true);
     assert.equal(await run(`document.querySelector('#appUpdateNotes img') !== null || window.updateInjected === true`), false);
@@ -151,8 +160,13 @@ module.exports = suite(
     await until(`document.querySelector('${button('download')}').matches('.btn-primary:enabled')`);
     assert.equal(await run(`window.testApi.calls().filter(c => c.method === 'update-cancel').length`), 1);
 
+    await click('#autoDownloadUpdates');
+    await until(`!document.querySelector('#autoDownloadUpdates').checked && !document.querySelector('#autoDownloadUpdates').disabled`);
+    assert.equal(await run(`window.testApi.calls().filter(c => c.method === 'update-auto-download').at(-1).value.autoDownload`), false);
+    await click('#autoDownloadUpdates');
+    await until(`document.querySelector('#autoDownloadUpdates').checked`);
     await click('#autoCheckUpdates');
-    await until(`!document.querySelector('#autoCheckUpdates').checked && !document.querySelector('#autoCheckUpdates').disabled`);
+    await until(`!document.querySelector('#autoCheckUpdates').checked && !document.querySelector('#autoCheckUpdates').disabled && document.querySelector('#autoDownloadUpdates').disabled`);
     await click(button('notes'));
     await run(`window.savedNotes = document.querySelector('#appUpdateNotes'); window.settingsTestApi.failNext()`);
     await click('[name="showResetTimes"][value="false"]');
@@ -174,6 +188,7 @@ module.exports = suite(
     await state({ status: 'downloaded', progress: 100 });
     assert.equal(await run(`document.querySelector('${button('download')}').hidden`), true);
     assert.equal(await run(`document.querySelector('${button('install')}').textContent`), '立即安装并重启');
+    assert.equal(await run(`document.querySelector('${button('notes')}').hidden`), false, 'Release notes remain inspectable after silent auto-download');
     await capturePanel('app-updates-downloaded.png');
     await run(`window.appUpdateTestApi.failNext('安装包已改变，请重新下载')`);
     await click(button('install'));

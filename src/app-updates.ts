@@ -4,13 +4,20 @@ import path from 'path';
 import { createHash, KeyObject } from 'crypto';
 import { session, DownloadItem, Session } from 'electron';
 import { pipeline } from 'node:stream/promises';
-import { installMode, InvalidMacBundle, prepareHandoff, privateInstallStage, type InstallEnvironment, type UpdateHandoff } from './update-handoff';
-import { manifestName, releaseAssetName, ReleaseManifest, trustedReleaseKey, verifyReleaseManifest } from './release-manifest';
+import {
+  installMode, InvalidMacBundle, InvalidPatchBundle, patchableRuntimeId,
+  prepareHandoff, privateInstallStage, type InstallEnvironment, type UpdateHandoff,
+} from './update-handoff';
+import {
+  manifestName, PatchReleaseManifest, releaseAssetName, releasePatchAssetName,
+  ReleaseManifest, trustedReleaseKey, verifyPatchManifest, verifyReleaseManifest,
+} from './release-manifest';
 
 const REPO = 'https://github.com/xjzc-mt/agent-switcher';
 const API = 'https://api.github.com/repos/xjzc-mt/agent-switcher/releases/latest';
 const DAY = 24 * 60 * 60 * 1000;
 const DIRECTORY_PREFIX = 'AgentSwitcher-update-';
+const MANAGED_ASSET_RE = /^AgentSwitcher-(?:Patch-|Setup-)?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-(?:arm64|x64|win-x64)\.(?:dmg|exe|zip)$/;
 const RETIRED_VERSIONS = new Set(['1.0.0', '1.0.1']);
 const stableVersion = (value: unknown): value is string => typeof value === 'string' && value.length < 80 && /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(value);
 export function newerVersion(version: string, current: string): boolean {
@@ -29,17 +36,22 @@ export interface UpdateState {
   status: 'idle' | 'checking' | 'available' | 'current' | 'unavailable' | 'error' | 'downloading' | 'verifying' | 'downloaded';
   errorStage?: 'check' | 'download';
   installMode: 'restart' | 'open';
-  autoCheck: boolean; lastCheckedAt?: number;
+  autoCheck: boolean; autoDownload: boolean; lastCheckedAt?: number;
   message?: string; progress?: number; release?: UpdateRelease;
 }
-interface ReleaseRecord { info: UpdateRelease; assetUrl: string; manifest?: ReleaseManifest; invalidBundle?: boolean }
+interface FullAssetRecord { name: string; size: number; assetUrl: string; manifest?: ReleaseManifest }
+interface PatchAssetRecord { name: string; size: number; assetUrl: string; manifest: PatchReleaseManifest }
+interface ReleaseRecord {
+  info: UpdateRelease; assetUrl: string; manifest?: ReleaseManifest;
+  full?: FullAssetRecord; patch?: PatchAssetRecord; patchDisabled?: boolean; invalidBundle?: boolean;
+}
 interface Options extends InstallEnvironment {
   currentVersion: string; userDataDir: string; downloadsDir: string;
-  arch: string; onChange: (state: UpdateState) => void;
+  arch: string; autoDownload?: boolean; onChange: (state: UpdateState) => void;
 }
 interface ActiveDownload {
   record: ReleaseRecord; directory: string; partial: string; destination: string;
-  receivedBytes: number; item?: DownloadItem; timeout?: ReturnType<typeof setTimeout>;
+  receivedBytes: number; manual: boolean; item?: DownloadItem; timeout?: ReturnType<typeof setTimeout>;
 }
 
 function releaseUrl(tag: string) { return `${REPO}/releases/tag/${encodeURIComponent(tag)}`; }
@@ -67,6 +79,7 @@ export class AppUpdates {
   private state: UpdateState;
   private record?: ReleaseRecord;
   private downloadedPath?: string;
+  private cancelledVersion?: string;
   private active?: ActiveDownload;
   private checking?: Promise<UpdateState>;
   private request?: AbortController;
@@ -76,13 +89,17 @@ export class AppUpdates {
   private stopped = false;
   private readonly file: string;
   private readonly network: Session;
+  private readonly onWillDownload = (event: Electron.Event, item: DownloadItem) => this.acceptDownload(event, item);
 
   constructor(private readonly options: Options, private readonly releaseKey: KeyObject | undefined = trustedReleaseKey()) {
     this.file = path.join(options.userDataDir, 'app-updates.json');
-    this.state = { currentVersion: options.currentVersion, status: 'idle', autoCheck: true, installMode: installMode(options) };
+    this.state = {
+      currentVersion: options.currentVersion, status: 'idle',
+      autoCheck: true, autoDownload: options.autoDownload ?? true, installMode: installMode(options),
+    };
     this.readCache();
     this.network = session.fromPartition('ags-app-updates');
-    this.network.on('will-download', (event, item) => this.acceptDownload(event, item));
+    this.network.on('will-download', this.onWillDownload);
   }
 
   getState(): UpdateState {
@@ -94,9 +111,11 @@ export class AppUpdates {
   }
   private save() {
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    replacePrivateFile(this.file, JSON.stringify({ autoCheck: this.state.autoCheck,
+    replacePrivateFile(this.file, JSON.stringify({
+      autoCheck: this.state.autoCheck, autoDownload: this.state.autoDownload,
       lastCheckedAt: this.state.lastCheckedAt, nextAutomaticCheck: this.nextAutomaticCheck,
-      retryAt: this.retryAt, record: this.record, downloadedPath: this.downloadedPath }));
+      retryAt: this.retryAt, record: this.record, downloadedPath: this.downloadedPath,
+    }));
   }
   private ownedFile(file: unknown, name: string): file is string {
     if (typeof file !== 'string' || path.basename(file) !== name) return false;
@@ -104,43 +123,117 @@ export class AppUpdates {
     if (path.dirname(directory) !== path.resolve(this.options.downloadsDir) || !path.basename(directory).startsWith(DIRECTORY_PREFIX)) return false;
     try { return fs.lstatSync(directory).isDirectory() && fs.lstatSync(file).isFile(); } catch { return false; }
   }
+  private pruneManagedFile(file: unknown) {
+    if (typeof file !== 'string' || !MANAGED_ASSET_RE.test(path.basename(file)) || !this.ownedFile(file, path.basename(file))) return;
+    try { fs.rmSync(file, { force: true }); fs.rmdirSync(path.dirname(file)); } catch { /* Leave non-empty directories intact. */ }
+  }
+  private usingPatch(record = this.record): boolean {
+    return !!record?.patch && !record.patchDisabled && record.info.name === record.patch.name;
+  }
+  private fallbackToFull(record: ReleaseRecord): boolean {
+    const full = record.full;
+    if (!full) return false;
+    record.patchDisabled = true;
+    record.info.name = full.name;
+    record.info.size = full.size;
+    record.assetUrl = full.assetUrl;
+    record.manifest = verifyReleaseManifest(full.manifest, { version: record.info.version, name: full.name, size: full.size }, this.releaseKey)
+      ? full.manifest : undefined;
+    record.info.downloadable = !!record.manifest && !record.invalidBundle;
+    return record.info.downloadable;
+  }
   private readCache() {
     try {
       const cached = JSON.parse(fs.readFileSync(this.file, 'utf8'));
       this.state.autoCheck = cached.autoCheck !== false;
+      this.state.autoDownload = typeof cached.autoDownload === 'boolean' ? cached.autoDownload : (this.options.autoDownload ?? true);
       if (Number.isFinite(cached.lastCheckedAt)) this.state.lastCheckedAt = cached.lastCheckedAt;
       const now = Date.now();
       this.nextAutomaticCheck = Math.min(Number(cached.nextAutomaticCheck) || 0, now + DAY);
       this.retryAt = Math.min(Number(cached.retryAt) || 0, now + DAY);
       const record: ReleaseRecord = cached.record, info = record?.info;
       if (!info || typeof info.version !== 'string' || typeof info.name !== 'string') return;
-      const expectedName = releaseAssetName(info.version, this.options.platform, this.options.arch) ?? '';
-      if (info.name !== expectedName) {
-        this.nextAutomaticCheck = 0;
+      if (!newerVersion(info.version, this.options.currentVersion)) {
+        if (cached.downloadedPath) {
+          this.pruneManagedFile(cached.downloadedPath);
+          try { this.save(); } catch { /* Ignore read-only cache cleanup failure. */ }
+        }
         return;
       }
+      const expectedFull = releaseAssetName(info.version, this.options.platform, this.options.arch) ?? '';
+      const expectedPatch = releasePatchAssetName(info.version, this.options.platform, this.options.arch) ?? '';
       const tag = [`v${info.version}`, info.version].find(candidate => info.url === releaseUrl(candidate));
-      if (!newerVersion(info.version, this.options.currentVersion) || !tag ||
-        !Number.isSafeInteger(info.size) || info.size < 0 ||
-        typeof info.notes !== 'string' || typeof info.publishedAt !== 'string') return;
-      const hasAsset = !!expectedName && info.size > 0 && info.size < 2 ** 31 && record.assetUrl === assetUrl(tag, expectedName);
-      if (!hasAsset && (record.assetUrl !== '' || info.size !== 0)) return;
-      if (!hasAsset || !verifyReleaseManifest(record.manifest, info, this.releaseKey)) record.manifest = undefined;
-      info.downloadable = !!record.manifest && !record.invalidBundle;
+      if (!tag || !Number.isSafeInteger(info.size) || info.size < 0 ||
+          typeof info.notes !== 'string' || typeof info.publishedAt !== 'string') return;
+
+      let activePatch = false;
+      if (expectedPatch && info.name === expectedPatch && record.patch) {
+        const localRuntime = patchableRuntimeId(this.options);
+        const validPatch = !record.patchDisabled && !!localRuntime &&
+          record.patch.name === expectedPatch && info.size > 0 && info.size < 2 ** 31 &&
+          record.assetUrl === assetUrl(tag, expectedPatch) &&
+          verifyPatchManifest(record.patch.manifest, info, this.releaseKey) &&
+          record.patch.manifest.runtimeId === localRuntime;
+        if (validPatch) {
+          record.manifest = record.patch.manifest;
+          activePatch = true;
+        } else if (record.full && record.full.name === expectedFull && record.full.assetUrl === assetUrl(tag, expectedFull)) {
+          this.pruneManagedFile(cached.downloadedPath);
+          cached.downloadedPath = undefined;
+          this.fallbackToFull(record);
+        } else {
+          this.nextAutomaticCheck = 0;
+          return;
+        }
+      }
+      if (!activePatch) {
+        if (info.name !== expectedFull) { this.nextAutomaticCheck = 0; return; }
+        const hasAsset = !!expectedFull && info.size > 0 && info.size < 2 ** 31 && record.assetUrl === assetUrl(tag, expectedFull);
+        if (!hasAsset && (record.assetUrl !== '' || info.size !== 0)) return;
+        if (!hasAsset || !verifyReleaseManifest(record.manifest, info, this.releaseKey)) record.manifest = undefined;
+        info.downloadable = !!record.manifest && !record.invalidBundle;
+        this.record = record;
+        if (info.downloadable && this.ownedFile(cached.downloadedPath, info.name)) {
+          this.downloadedPath = cached.downloadedPath;
+          this.state.status = 'downloaded';
+        } else {
+          this.state.status = 'available';
+          this.state.message = releaseNotice(expectedFull, hasAsset, !!record.manifest, record.invalidBundle);
+        }
+        return;
+      }
+      info.downloadable = !record.invalidBundle;
       this.record = record;
       if (info.downloadable && this.ownedFile(cached.downloadedPath, info.name)) {
         this.downloadedPath = cached.downloadedPath;
         this.state.status = 'downloaded';
       } else {
         this.state.status = 'available';
-        this.state.message = releaseNotice(expectedName, hasAsset, !!record.manifest, record.invalidBundle);
       }
     } catch { /* An absent or stale cache must not block the application. */ }
   }
+  private maybeAutoDownload(manualCheck = false) {
+    if (this.stopped || this.active || this.checking || this.downloadedPath) return;
+    if (!this.state.autoDownload || (!manualCheck && !this.state.autoCheck)) return;
+    if (this.state.status !== 'available' || !this.record?.info.downloadable) return;
+    if (this.cancelledVersion === this.record.info.version) return;
+    void this.download(false).catch(() => {});
+  }
+  private tick() {
+    void this.check(false).then(() => {
+      if (this.state.status === 'error' && this.state.errorStage === 'download' &&
+          this.state.autoCheck && this.state.autoDownload && this.record?.info.downloadable &&
+          this.cancelledVersion !== this.record.info.version && Date.now() >= this.retryAt) {
+        void this.download(false).catch(() => {});
+      } else {
+        this.maybeAutoDownload(false);
+      }
+    });
+  }
   start() {
     if (this.timer || this.stopped) return;
-    void this.check(false);
-    this.timer = setInterval(() => void this.check(false), 60 * 60 * 1000);
+    this.tick();
+    this.timer = setInterval(() => this.tick(), 60 * 60 * 1000);
     this.timer.unref();
   }
   stop() {
@@ -148,24 +241,39 @@ export class AppUpdates {
     clearInterval(this.timer);
     this.timer = undefined;
     this.request?.abort();
-    this.cancel();
+    this.cancel(false);
+    this.network.removeListener?.('will-download', this.onWillDownload);
   }
   setAutoCheck(enabled: boolean) {
     if (typeof enabled !== 'boolean') throw new Error('无效的更新检查设置');
     this.state.autoCheck = enabled;
     this.save();
     this.changed({});
+    if (enabled) this.maybeAutoDownload(false);
+  }
+  setAutoDownload(enabled: boolean) {
+    if (typeof enabled !== 'boolean') throw new Error('无效的自动下载设置');
+    this.state.autoDownload = enabled;
+    if (enabled) this.cancelledVersion = undefined;
+    this.save();
+    this.changed({});
+    if (enabled) this.maybeAutoDownload(true);
   }
   isDownloading() { return !!this.active; }
+  isManualDownloading() { return !!this.active?.manual; }
 
   check(manual = true): Promise<UpdateState> {
     if (this.checking) return this.checking;
-    if (this.stopped || this.active || (!manual && (!this.state.autoCheck || Date.now() < this.nextAutomaticCheck))) return Promise.resolve(this.getState());
+    if (this.stopped || this.active || (!manual && (!this.state.autoCheck || Date.now() < this.nextAutomaticCheck))) {
+      return Promise.resolve(this.getState());
+    }
     if (Date.now() < this.retryAt) {
       if (manual) this.changed({ message: 'GitHub 暂时限制检查频率，请稍后重试' });
       return Promise.resolve(this.getState());
     }
-    this.checking = this.performCheck().finally(() => { this.checking = undefined; });
+    this.checking = this.performCheck()
+      .finally(() => { this.checking = undefined; })
+      .then(() => { this.maybeAutoDownload(manual); return this.getState(); });
     return this.checking;
   }
   private async fetchText(url: string, limit: number): Promise<string> {
@@ -209,29 +317,68 @@ export class AppUpdates {
       if (release.draft || release.prerelease || !stableVersion(version) || RETIRED_VERSIONS.has(version) || release.html_url !== releaseUrl(tag)) throw new Error('暂未取得可用的正式版本');
       this.state.lastCheckedAt = Date.now();
       if (!newerVersion(version, this.options.currentVersion)) {
+        this.pruneManagedFile(this.downloadedPath);
         this.record = undefined; this.downloadedPath = undefined;
         this.changed({ status: 'current', message: '当前已是最新版本' });
       } else {
-        const name = releaseAssetName(version, this.options.platform, this.options.arch) ?? '';
+        const fullName = releaseAssetName(version, this.options.platform, this.options.arch) ?? '';
         const assets = Array.isArray(release.assets) ? release.assets.filter((asset: any) => validAsset(asset, tag)) : [];
-        const matches = assets.filter((asset: any) => asset.name === name);
-        const asset = matches.length === 1 ? matches[0] : undefined;
-        const manifests = assets.filter((entry: any) => entry.name === manifestName(name));
-        let manifest: ReleaseManifest | undefined;
-        if (name && asset && this.releaseKey && manifests.length === 1 && manifests[0].size <= 4096) {
+        const matches = assets.filter((asset: any) => asset.name === fullName);
+        const fullAsset = matches.length === 1 ? matches[0] : undefined;
+        const manifests = assets.filter((entry: any) => entry.name === manifestName(fullName));
+        let fullManifest: ReleaseManifest | undefined;
+        if (fullName && fullAsset && this.releaseKey && manifests.length === 1 && manifests[0].size <= 4096) {
           const text = await this.fetchText(manifests[0].browser_download_url, 4096);
           let parsed: unknown;
           try { parsed = JSON.parse(text); } catch { /* A malformed manifest cannot authorize a download. */ }
-          if (verifyReleaseManifest(parsed, { version, name, size: asset.size }, this.releaseKey) &&
-              (asset.digest == null || (typeof asset.digest === 'string' && asset.digest.toLowerCase() === `sha256:${parsed.sha256}`))) manifest = parsed;
+          if (verifyReleaseManifest(parsed, { version, name: fullName, size: fullAsset.size }, this.releaseKey) &&
+              (fullAsset.digest == null || (typeof fullAsset.digest === 'string' && fullAsset.digest.toLowerCase() === `sha256:${parsed.sha256}`))) fullManifest = parsed;
         }
-        if (!manifest || this.record?.info.version !== version || this.record.manifest?.sha256 !== manifest.sha256) this.downloadedPath = undefined;
-        const invalidBundle = this.record?.invalidBundle && !!manifest && this.record.manifest?.sha256 === manifest.sha256;
-        this.record = { info: { version, name, size: asset?.size || 0, url: releaseUrl(tag),
-          notes: typeof release.body === 'string' ? release.body.slice(0, 8000) : '',
-          publishedAt: typeof release.published_at === 'string' ? release.published_at : '',
-          downloadable: !!manifest && !invalidBundle }, assetUrl: asset?.browser_download_url || '', manifest, invalidBundle };
-        const message = releaseNotice(name, !!asset, !!manifest, invalidBundle);
+
+        const localRuntime = fullManifest ? patchableRuntimeId(this.options) : undefined;
+        const patchName = localRuntime ? (releasePatchAssetName(version, this.options.platform, this.options.arch) ?? '') : '';
+        const patchMatches = patchName ? assets.filter((a: any) => a.name === patchName) : [];
+        const patchAsset = patchMatches.length === 1 ? patchMatches[0] : undefined;
+        const patchManifests = patchAsset ? assets.filter((e: any) => e.name === manifestName(patchName)) : [];
+        let patchRecord: PatchAssetRecord | undefined;
+        if (localRuntime && patchAsset && this.releaseKey && patchManifests.length === 1 && patchManifests[0].size <= 4096) {
+          try {
+            const text = await this.fetchText(patchManifests[0].browser_download_url, 4096);
+            const parsed = JSON.parse(text);
+            if (verifyPatchManifest(parsed, { version, name: patchName, size: patchAsset.size }, this.releaseKey) &&
+                parsed.runtimeId === localRuntime &&
+                (patchAsset.digest == null || (typeof patchAsset.digest === 'string' && patchAsset.digest.toLowerCase() === `sha256:${parsed.sha256}`))) {
+              patchRecord = { name: patchName, size: patchAsset.size, assetUrl: patchAsset.browser_download_url, manifest: parsed };
+            }
+          } catch { /* A missing or unreadable patch manifest transparently falls back to the full installer. */ }
+        }
+
+        const patchDisabled = !!(patchRecord && this.record?.patchDisabled && this.record.patch?.manifest.sha256 === patchRecord.manifest.sha256);
+        const selectedPatch = patchRecord && !patchDisabled ? patchRecord : undefined;
+        const activeName = selectedPatch ? selectedPatch.name : fullName;
+        const activeSize = selectedPatch ? selectedPatch.size : (fullAsset?.size || 0);
+        const activeUrl = selectedPatch ? selectedPatch.assetUrl : (fullAsset?.browser_download_url || '');
+        const activeManifest = selectedPatch ? selectedPatch.manifest : fullManifest;
+
+        if (!activeManifest || this.record?.info.version !== version || this.record.manifest?.sha256 !== activeManifest.sha256 ||
+            !this.ownedFile(this.downloadedPath, activeName)) {
+          this.pruneManagedFile(this.downloadedPath);
+          this.downloadedPath = undefined;
+        }
+        const invalidBundle = this.record?.invalidBundle && !!fullManifest && (this.record.full?.manifest?.sha256 ?? this.record.manifest?.sha256) === fullManifest.sha256;
+        const full: FullAssetRecord | undefined = fullAsset ? {
+          name: fullName, size: fullAsset.size, assetUrl: fullAsset.browser_download_url, manifest: fullManifest,
+        } : undefined;
+        this.record = {
+          info: {
+            version, name: activeName, size: activeSize, url: releaseUrl(tag),
+            notes: typeof release.body === 'string' ? release.body.slice(0, 8000) : '',
+            publishedAt: typeof release.published_at === 'string' ? release.published_at : '',
+            downloadable: !!activeManifest && !invalidBundle,
+          },
+          assetUrl: activeUrl, manifest: activeManifest, full, patch: patchRecord, patchDisabled, invalidBundle,
+        };
+        const message = releaseNotice(fullName, !!fullAsset, !!fullManifest, invalidBundle);
         this.changed({ status: this.downloadedPath ? 'downloaded' : 'available', message });
       }
       this.save();
@@ -250,13 +397,18 @@ export class AppUpdates {
     active.timeout = setTimeout(() => this.failDownload(active, message), ms);
     active.timeout.unref?.();
   }
-  async download(): Promise<UpdateState> {
-    if (this.active || this.downloadedPath) return this.getState();
+  async download(manual = true): Promise<UpdateState> {
+    if (this.active) {
+      if (manual) this.active.manual = true;
+      return this.getState();
+    }
+    if (this.downloadedPath) return this.getState();
     if (this.stopped || this.checking || !this.record?.info.downloadable || !this.record.manifest) throw new Error('暂无可下载的已校验版本，请先检查新版');
+    if (manual) this.cancelledVersion = undefined;
     fs.mkdirSync(this.options.downloadsDir, { recursive: true });
     const directory = fs.mkdtempSync(path.join(path.resolve(this.options.downloadsDir), DIRECTORY_PREFIX));
     const destination = path.join(directory, this.record.info.name);
-    const active: ActiveDownload = { record: this.record, directory, destination, partial: `${destination}.partial`, receivedBytes: 0 };
+    const active: ActiveDownload = { record: this.record, directory, destination, partial: `${destination}.partial`, receivedBytes: 0, manual };
     this.active = active;
     this.changed({ status: 'downloading', progress: 0, message: undefined, errorStage: undefined });
     this.armDownloadTimeout(active, '无法开始下载，请重试，或从 GitHub 项目页下载', 30000);
@@ -271,7 +423,7 @@ export class AppUpdates {
     const sizeError = '安装包大小与发布签名不符，已取消下载';
     if ((declared > 0 && declared !== expected) || item.getReceivedBytes() > expected) {
       event.preventDefault();
-      this.failDownload(active, sizeError);
+      this.failDownload(active, sizeError, true);
       return;
     }
     this.armDownloadTimeout(active, '下载超时，请重试，或从 GitHub 项目页下载');
@@ -282,7 +434,7 @@ export class AppUpdates {
       if (status === 'interrupted') this.failDownload(active, '下载已中断，请重试，或从 GitHub 项目页下载');
       else {
         const received = item.getReceivedBytes();
-        if (received > expected) return this.failDownload(active, sizeError);
+        if (received > expected) return this.failDownload(active, sizeError, true);
         if (received > active.receivedBytes) {
           active.receivedBytes = received;
           this.armDownloadTimeout(active, '下载超时，请重试，或从 GitHub 项目页下载');
@@ -300,12 +452,17 @@ export class AppUpdates {
   private cleanup(active: ActiveDownload) {
     try { fs.rmSync(active.partial, { force: true }); fs.rmdirSync(active.directory); } catch { /* Never remove unrelated files. */ }
   }
-  private failDownload(active: ActiveDownload, message: string) {
+  private failDownload(active: ActiveDownload, message: string, integrityFailure = false) {
     if (this.active !== active) return;
     this.active = undefined;
     clearTimeout(active.timeout);
     try { active.item?.cancel(); } catch { /* Electron may already have destroyed a completed or interrupted item. */ }
     this.cleanup(active);
+    if (integrityFailure && this.record === active.record && this.usingPatch(active.record) && this.fallbackToFull(active.record)) {
+      try { this.save(); } catch { /* Best-effort cache update before retrying full package. */ }
+      void this.download(active.manual).catch(() => {});
+      return;
+    }
     this.changed({ status: 'error', progress: undefined, message, errorStage: 'download' });
   }
   private async finishDownload(active: ActiveDownload) {
@@ -315,21 +472,23 @@ export class AppUpdates {
       if (!stat.isFile() || stat.size !== active.record.info.size || await sha256(active.partial) !== active.record.manifest?.sha256) throw new Error('安装包校验失败，请重新下载');
       if (this.active !== active) return;
       fs.renameSync(active.partial, active.destination);
+      this.pruneManagedFile(this.downloadedPath);
       this.downloadedPath = active.destination;
       this.active = undefined;
       this.changed({ status: 'downloaded', progress: undefined, message: undefined });
       try { this.save(); }
       catch { this.changed({ message: '安装包已下载，可正常打开；下载记录未能保存，重启后可在下载目录中找到' }); }
-    } catch (error) { this.failDownload(active, (error as Error).message); }
+    } catch (error) { this.failDownload(active, (error as Error).message, true); }
   }
-  cancel() {
+  cancel(userInitiated = true) {
     const active = this.active;
     if (!active) return;
+    if (userInitiated) this.cancelledVersion = active.record.info.version;
     this.failDownload(active, '已取消下载');
     this.changed({ status: 'available', message: undefined, errorStage: undefined });
   }
   async prepareInstall(): Promise<UpdateHandoff> {
-    const file = this.downloadedPath, record = this.record;
+    const file = this.downloadedPath, record = this.record, isPatch = this.usingPatch(record);
     const invalidate = (message: string): never => {
       if (this.record === record && this.downloadedPath === file) {
         this.downloadedPath = undefined;
@@ -340,7 +499,20 @@ export class AppUpdates {
     };
     if (!record || !this.ownedFile(file, record.info.name)) return invalidate('安装包不存在，请重新下载');
     const manifest = record.manifest;
-    if (!verifyReleaseManifest(manifest, record.info, this.releaseKey)) return invalidate('安装包签名无效，请重新下载');
+    const validSig = isPatch
+      ? verifyPatchManifest(manifest, record.info, this.releaseKey) && manifest.runtimeId === patchableRuntimeId(this.options)
+      : verifyReleaseManifest(manifest, record.info, this.releaseKey);
+    if (!validSig || !manifest) {
+      if (isPatch && this.record === record && this.fallbackToFull(record)) {
+        this.pruneManagedFile(file);
+        this.downloadedPath = undefined;
+        this.changed({ status: 'available', message: '运行环境已变化，正在切换为完整安装包', errorStage: undefined });
+        try { this.save(); } catch {}
+        this.maybeAutoDownload(true);
+        throw new Error('运行环境已变化，已自动切换为下载完整安装包');
+      }
+      return invalidate('安装包签名无效，请重新下载');
+    }
     const stage = privateInstallStage(), image = path.join(stage, record.info.name);
     try {
       // Bind the download to one regular file; only the copy inside the private directory is ever handed off.
@@ -354,7 +526,15 @@ export class AppUpdates {
       } finally { await input.close(); }
       if (await sha256(image) !== manifest.sha256) return invalidate('安装包已改变，请重新下载');
     } catch (error) { await fs.promises.rm(stage, { recursive: true, force: true }); throw error; }
-    const handoff = await prepareHandoff(image, this.options).catch(error => {
+    const handoff = await prepareHandoff(image, this.options, isPatch ? record.info.version : undefined).catch(error => {
+      if (error instanceof InvalidPatchBundle && this.record === record && this.fallbackToFull(record)) {
+        this.pruneManagedFile(file);
+        this.downloadedPath = undefined;
+        this.changed({ status: 'available', message: error.message, errorStage: undefined });
+        try { this.save(); } catch {}
+        this.maybeAutoDownload(true);
+        throw new Error(error.message);
+      }
       if (error instanceof InvalidMacBundle && this.record === record) {
         record.invalidBundle = true;
         record.info.downloadable = false;

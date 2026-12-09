@@ -251,20 +251,37 @@ test('an external logout during long-credential migration remains logged out in 
       } else {
         state.beforeRetireCheck = logout;
       }
-      await assert.rejects(useAccount(agent, targetName, { saveUnmanaged: false, allowFileMigration: true }), /加密恢复副本/);
+      await assert.rejects(useAccount(agent, targetName, { saveUnmanaged: false, allowFileMigration: true }), /已保留外部更改/);
       assert.ok(loggedOut);
       assert.equal(state.stored, null);
       assertBothClients(state, paths, null);
       assert.equal(realReadNative(), null);
-      const archives = fs.readdirSync(store.STORE_DIR).filter(name => !originals.has(name) && name.startsWith('.antigravity-switch.retained-'));
-      assert.equal(archives.length, 1);
-      const archive = path.join(store.STORE_DIR, archives[0]);
-      assert.ok(fs.readFileSync(archive).subarray(0, 18).toString().startsWith('AGS-CREDENTIALS-1'));
-      const record = JSON.parse(readCredentialFile(archive, 'utf8'));
-      assert.equal(record.keychain, encode(old));
-      assert.deepEqual(record.before.map(file => file.data), [old, old].map(bytes => bytes.toString('base64')));
+      const entries = fs.readdirSync(store.STORE_DIR).filter(name => !originals.has(name));
+      assert.ok(!entries.some(name => name.startsWith('.antigravity-switch.')));
     }));
   }
+});
+
+test('official logout after the first fallback rename survives an AGS restart', { skip: process.platform !== 'darwin' }, async () => {
+  const previous = token('interrupted-old@example.test'), target = largeToken('interrupted-new@example.test');
+  await withMockKeychain(null, async ({ paths, state }) => {
+    const script = `
+      const [home,desktop,previous,target]=process.argv.slice(1);
+      const fs=require('node:fs'),os=require('node:os');
+      os.homedir=()=>home;
+      require('./tests/helpers/test-env.cjs').mockKeychainCommands(Buffer.from(previous));
+      require('./dist/credential-vault').setCredentialKeyProvider({read:()=>Buffer.alloc(32,7)});
+      const rename=fs.renameSync;
+      fs.renameSync=(from,to)=>{rename(from,to);if(to===desktop)process.exit(23)};
+      require('./dist/antigravity-native').writeNativeToken(Buffer.from(target),{clearFallbacks:'all',allowFileMigration:true});
+    `;
+    const child = childProcess.spawnSync(process.execPath, ['-e', script, root, paths.desktop, previous.toString(), target.toString()]);
+    assert.equal(child.status, 23, child.stderr.toString());
+    assert.deepEqual(fs.readFileSync(paths.desktop), target);
+    await native.recoverInterruptedNativeSwitch();
+    assertBothClients(state, paths, null);
+    assert.equal(native.readNativeToken(), null);
+  });
 });
 
 test('a later explicit switch reconciles an uncertain Keychain retirement or preserves an intervening login', { skip: process.platform !== 'darwin' }, async t => {
@@ -289,9 +306,10 @@ test('a later explicit switch reconciles an uncertain Keychain retirement or pre
       native.retryNativeKeychainAccess();
       if (externalLogin) {
         state.stored = encode(external);
-        await assert.rejects(switchTarget(), /外部|已变化/);
+        await native.recoverInterruptedNativeSwitch();
         assert.equal(state.stored, encode(external));
-        for (const file of [paths.desktop, paths.cli]) assert.deepEqual(fs.readFileSync(file), target);
+        assertBothClients(state, paths, external);
+        assert.deepEqual(native.readNativeToken(), external);
       } else {
         await switchTarget();
         assertBothClients(state, paths, target);
@@ -887,7 +905,7 @@ test('background commitQuery keeps other-account fallbacks, blocked files stop s
       assert.equal(fs.existsSync(paths.cliMarker), true);
     }
 
-    // Rollback restores Keychain, fallback file, and marker (including mtime) on verification or unlink failure.
+    // Rollback restores Keychain, fallback file, and marker on verification or unlink failure.
     writeFile(paths.cli, otherBytes);
     writeFile(paths.cliMarker, 'marker-body', 120_000);
     const markerMtime = Math.floor(fs.statSync(paths.cliMarker).mtimeMs);
@@ -906,6 +924,23 @@ test('background commitQuery keeps other-account fallbacks, blocked files stop s
     assert.equal(state.stored, encode(token('ra@example.test', 3)));
     assert.deepEqual(fs.readFileSync(paths.cli), otherBytes);
     assert.equal(fs.readFileSync(paths.cliMarker, 'utf8'), 'marker-body');
+  });
+});
+
+test('failed switch leaves the original Keychain account active when an expired desktop marker is restored', { skip: process.platform !== 'darwin' }, async t => {
+  const original = token('original@example.test');
+  await withMockKeychain(original, async ({ paths, writeFile, state }) => {
+    writeFile(paths.desktop, token('stale@example.test'));
+    writeFile(paths.desktopMarker, '1', 7200000);
+    writeFile(paths.cliMarker, '1');
+    const unlink = fs.unlinkSync;
+    t.mock.method(fs, 'unlinkSync', file => {
+      if (file === paths.cliMarker) throw new Error('last unlink failed');
+      return unlink(file);
+    });
+    assert.throws(() => native.writeNativeToken(token('target@example.test'), { clearFallbacks: 'all' }), /last unlink failed/);
+    assert.deepEqual(officialLogin(state, paths.desktop, paths.desktopMarker, Date.now()), original);
+    assert.deepEqual(native.readNativeToken(), original);
   });
 });
 

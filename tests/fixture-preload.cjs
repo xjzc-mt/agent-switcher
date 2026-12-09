@@ -15,7 +15,7 @@ let failNextSettings = false;
 contextBridge.exposeInMainWorld('settingsTestApi', { failNext: () => { failNextSettings = true; } });
 const calls = [];
 let trayConfirmation;
-let appUpdateState = (() => { try { return JSON.parse(sessionStorage.getItem('fixtureAppUpdateState')); } catch { return null; } })() || { currentVersion: '1.0.0', status: 'idle', autoCheck: true };
+let appUpdateState = (() => { try { return JSON.parse(sessionStorage.getItem('fixtureAppUpdateState')); } catch { return null; } })() || { currentVersion: '1.0.0', status: 'idle', autoCheck: true, autoDownload: true };
 let appUpdateFailure;
 const appUpdateListeners = new Set();
 function setAppUpdateState(value) {
@@ -162,6 +162,7 @@ contextBridge.exposeInMainWorld('api', {
  cancelAppUpdate: async () => recordAppUpdate('cancel', { status: 'available', progress: undefined }),
  installAppUpdate: async () => recordAppUpdate('install'),
  setAutoUpdateCheck: async enabled => recordAppUpdate('auto', { autoCheck: enabled }),
+ setAutoUpdateDownload: async enabled => recordAppUpdate('auto-download', { autoDownload: enabled }),
  openProjectPage: async () => recordAppUpdate('project'),
  previewDroppedImport: async (file, agent) => {
    calls.push({ method:'drop-import', file: file.name, agent });

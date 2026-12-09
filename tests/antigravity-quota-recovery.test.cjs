@@ -14,6 +14,7 @@ const { refreshAccount, credentialUpdateTarget, useAccount, prepareSwitchTarget 
 const { profileDir, clearActiveProfile } = require('../dist/store');
 const { exportBackup, parseBackup, installBackup } = require('../dist/backup');
 const cli = require('../dist/antigravity-cli');
+const { atomicWrite } = require('../dist/utils');
 const { recoverAntigravityQuota } = require('../dist/antigravity-quota-recovery');
 const agent = new AntigravityAgent(() => 'unified', true, () => ({ state: 'ready' }));
 const macOS = { skip: process.platform !== 'darwin' };
@@ -24,34 +25,34 @@ function credential(email, token, expiry) {
     token: { access_token: 'access-' + token, refresh_token: token, expiry } }));
 }
 
-// Simulate a previous 1.0.1 process. Its marker contains only the original identity/token fingerprint.
-function interrupted(email, token, output) {
+// Exercise the ownership record and output written by a stopped process.
+function interrupted(email, token, input, output) {
   const program = `
-    const [home,tmp,modulePath,email,token,output] = process.argv.slice(1);
+    const [home,tmp,modulePath,email,token,input,output] = process.argv.slice(1);
     const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),cp=require('node:child_process');
     os.homedir=()=>home; os.tmpdir=()=>tmp;
     const api=require(modulePath), dir=api.createTemporaryCredentials('agy-quota');
-    api.markTemporaryCredentialsPending(dir,email,token);
+    api.markTemporaryCredentialsPending(dir,email,token,Buffer.from(input));
     if(output) {
-      const file=path.join(dir,'.gemini','antigravity-cli','antigravity-oauth-token');
+      const file=api.antigravityQuotaTokenPath(dir);
       fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});
       api.withTemporaryProcess(dir,()=>cp.spawnSync(process.execPath,['-e',''],{detached:true}));
       fs.writeFileSync(file,output,{mode:0o600});
     }
     process.stdout.write(dir);`;
   const result = spawnSync(process.execPath, ['-e', program, home, temporary, require.resolve('../dist/temporary-credentials'),
-    email, token, output?.toString() || ''], { encoding: 'utf8' });
+    email, token, input.toString(), output?.toString() || ''], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
   return result.stdout;
 }
 
-test('a spare resumes a 1.0.1 rotation after restart, even if the first pool commit fails', macOS, async t => {
+test('a spare resumes a rotation after restart, even if the first pool commit fails', macOS, async t => {
   const email = 'spare@example.test', expires = when => new Date(Date.now() + when).toISOString();
   const original = credential(email, 'old', expires(-60000)), next = credential(email, 'renewed', expires(60000));
   const dir = profileDir('agy','spare'), file = agent.authFiles[0];
   const put = bytes => agent.writeCredentials(dir, { [file]: bytes });
   put(original);
-  const pending = interrupted(email, 'old', next);
+  const pending = interrupted(email, 'old', original, next);
   const writer = t.mock.method(agent, 'writeCredentials', () => { throw new Error('fixture write failed'); });
   await assert.rejects(refreshAccount(agent, 'spare', true), /fixture write failed/);
   assert.deepEqual(agent.readCredentials(dir)[file], original);
@@ -72,7 +73,7 @@ test('a spare resumes a 1.0.1 rotation after restart, even if the first pool com
   assert.equal(fs.existsSync(pending),false);
 });
 
-test('a sealed email transition recovers after the pool write and loss of the CLI home', macOS, () => {
+test('the same managed directory finishes recovery after the pool write and an email transition', macOS, () => {
   const lifecycle = require('../dist/temporary-credentials');
   const { bindNativeTokenIdentity, nativeTokenIdentity, parseNativeToken } = require('../dist/antigravity-native');
   for (const gained of [false, true]) {
@@ -84,8 +85,8 @@ test('a sealed email transition recovers after the pool write and loss of the CL
     const directory = lifecycle.createTemporaryCredentials('agy-quota');
     lifecycle.markTemporaryCredentialsPending(directory, id, grant, input);
     lifecycle.withTemporaryProcess(directory, () => spawnSync(process.execPath, ['-e',''], { detached:true }));
-    lifecycle.recordAntigravityQuotaOutput(directory, id, raw, stored);
-    fs.rmSync(directory, { recursive:true });
+    atomicWrite(cli.cliTokenPath(directory), raw);
+    lifecycle.recordAntigravityQuotaOutput(directory, raw, stored);
     const result = recoverAntigravityQuota(email, stored, {
       read: () => stored, write: () => assert.fail('the pool already contains the confirmed output'),
     });
@@ -95,34 +96,26 @@ test('a sealed email transition recovers after the pool write and loss of the CL
   }
 });
 
-test('a marker before launch is recoverable; a launched query with no provable output retains its input', macOS, async t => {
+test('an empty or unchanged stopped query is reclaimed without invalidating the account', macOS, async t => {
   const email='marker@example.test', original=credential(email,'input','2000-01-01T00:00:00Z');
   const dir=profileDir('agy','marker'), file=agent.authFiles[0];
   agent.writeCredentials(dir,{[file]:original});
-  const empty=interrupted(email,'input');
+  const started = [interrupted(email,'input',original), interrupted('other@example.test','input',original,original)];
   const renew=t.mock.method(cli,'queryIsolatedUsage',async () => ({ rotated:original,
     data:{groups:[{name:'Gemini',buckets:[{id:'g',remaining_fraction:0.5}]}]} }));
   assert.equal((await refreshAccount(agent,'marker',true)).state,'ok');
-  assert.equal(fs.existsSync(empty),false);
-  const unresolved=interrupted(email,'input',original);
-  const blocked=await refreshAccount(agent,'marker',true);
-  assert.equal(blocked.authFailure,'quota-recovery-required');
-  assert.equal(blocked.authExpired,undefined);
-  assert.ok(credentialUpdateTarget(agent,'marker'));
   assert.equal(renew.mock.callCount(),1);
-  assert.deepEqual(fs.readFileSync(cli.cliTokenPath(unresolved)),original);
-  const marker=path.join(unresolved,'.ags-temporary-owner.json'), owner=JSON.parse(fs.readFileSync(marker));
-  for(const override of [{pid:process.pid},{launching:true}]) {
-    fs.writeFileSync(marker,JSON.stringify({...owner,...override}));
-    assert.throws(()=>recoverAntigravityQuota(email,original,{read:()=>original,write:()=>assert.fail()}),
-      error=>error.needsAuthorization===true);
-  }
+  assert.equal(fs.existsSync(started[0]),false);
+  recoverAntigravityQuota('other@example.test', original, { read: () => original, write: () => assert.fail() });
+  assert.equal(fs.existsSync(started[1]),false);
 });
 
 test('an unconfirmed spare whose bearer expires during a refresh cannot start a renewal',macOS,async t=>{
   const email='border@example.test', original=credential(email,'still-pending',new Date(Date.now()+90000).toISOString());
   agent.writeCredentials(profileDir('agy','border'),{[agent.authFiles[0]]:original});
-  const pending=interrupted(email,'still-pending',original);
+  const pending=interrupted(email,'still-pending',original,original);
+  const marker=path.join(pending,'.ags-temporary-owner.json');
+  fs.writeFileSync(marker,JSON.stringify({...JSON.parse(fs.readFileSync(marker)),launching:true}));
   const native=require('../dist/antigravity-native'), find=native.findQuotaBearer;
   let lookups=0;
   t.mock.method(native,'findQuotaBearer',(...args)=>++lookups===1?find(...args):undefined);
@@ -161,7 +154,7 @@ test('switch and backup each recover the same successor on first use, including 
     const other = credential(email, 'independent', operation === 'switch' ? '2001-01-01T00:00:00Z' : '2100-01-01T00:00:00Z');
     const alias = Buffer.from(JSON.stringify(JSON.parse(original), null, 2));
     save(profile, original); save(profile + '-alias', alias); save(profile + '-other', other);
-    const directory = interrupted(email, 'old', next);
+    const directory = interrupted(email, 'old', original, next);
     let archive;
     if (operation === 'switch') {
       const checkMigration = t.mock.method(agent, 'needsFileMigration', bytes => bytes.equals(next));
@@ -277,12 +270,10 @@ test('trusted re-login and final removal dispose only superseded recovery files 
     const profile='retire-'+action, email=profile+'@example.test', old=credential(email,'old','2000-01-01T00:00:00Z');
     agent.writeCredentials(profileDir('agy',profile),{[file]:old});
     store.writeProfileMeta('agy',profile,{snapshot:{available:true,state:'error',authFailure:'quota-recovery-required'}});
-    const before = new Set(fs.readdirSync(store.STORE_DIR));
     const dir = lifecycle.createTemporaryCredentials('agy-quota');
     lifecycle.markTemporaryCredentialsPending(dir,email,'old',old);
     lifecycle.withTemporaryProcess(dir,()=>spawnSync(process.execPath,['-e',''],{detached:true}));
-    const intent = fs.readdirSync(store.STORE_DIR).find(name=>!before.has(name)&&name.startsWith('.antigravity-quota-'));
-    assert.ok(intent);
+    assert.ok(!fs.readdirSync(store.STORE_DIR).some(name=>name.startsWith('.antigravity-quota-')));
     const marker = path.join(dir,'.ags-temporary-owner.json');
     if (action==='writer') fs.writeFileSync(marker,JSON.stringify({...JSON.parse(fs.readFileSync(marker)),launching:true}));
     if (action==='alias') agent.writeCredentials(profileDir('agy',profile+'-copy'),{[file]:old});
@@ -295,6 +286,5 @@ test('trusted re-login and final removal dispose only superseded recovery files 
       {[file]:credential(email,'new','2090-01-01T00:00:00Z')},undefined,{trusted:true});
     const retain=action==='alias'||action==='remove-alias'||action==='writer';
     assert.equal(fs.existsSync(dir),retain,action);
-    assert.equal(fs.existsSync(path.join(store.STORE_DIR,intent)),retain,action);
   }
 });

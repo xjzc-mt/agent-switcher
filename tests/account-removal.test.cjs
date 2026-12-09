@@ -212,9 +212,9 @@ test('saving uses the identity and bytes captured before an external account cha
 
 test('syncing an alias cannot read a new live account after its generation was checked', async t => {
   put(agent.homeDir, 'A', 2); put(dir('backup-1'), 'A');
-  const save = agent.save.bind(agent);
+  const save = agent.saveCredentials.bind(agent);
   let changed = false;
-  t.mock.method(agent, 'save', (name, ...args) => {
+  t.mock.method(agent, 'saveCredentials', (name, ...args) => {
     if (name === 'backup-1') { changed = true; put(agent.homeDir, 'B'); }
     return save(name, ...args);
   });

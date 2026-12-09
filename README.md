@@ -8,7 +8,7 @@
     放进同一个桌面窗口：谁还有余量一眼看清，点一下顺手切换，既不打断心流，也不误覆盖原有主号。
   </p>
   <p>
-    <a href="docs/release-0.1.4.md"><img src="https://img.shields.io/badge/release-0.1.4-4F46E5?style=flat-square" alt="0.1.4 release" /></a>
+    <a href="docs/release-0.1.5.md"><img src="https://img.shields.io/badge/release-0.1.5-4F46E5?style=flat-square" alt="0.1.5 release" /></a>
     <img src="https://img.shields.io/badge/desktop-macOS_%C2%B7_Windows_x64-172033?style=flat-square" alt="macOS Apple Silicon, macOS Intel, Windows x64" />
     <img src="https://img.shields.io/badge/agents-Codex_%C2%B7_Antigravity-6366F1?style=flat-square" alt="Codex and Antigravity" />
     <img src="https://img.shields.io/badge/privacy-%E9%9B%B6%E8%87%AA%E5%BB%BA%E5%90%8E%E7%AB%AF_%C2%B7_AES--256--GCM-0D9488?style=flat-square" alt="零自建后端 · AES-256-GCM" />
@@ -19,7 +19,7 @@
     <a href="#界面速览">界面速览</a> ·
     <a href="#安全与支持范围">安全与支持范围</a> ·
     <a href="#快速安装">快速安装</a> ·
-    <a href="docs/release-0.1.4.md">0.1.4 版本说明</a> ·
+    <a href="docs/release-0.1.5.md">0.1.5 版本说明</a> ·
     <a href="#门后的彩蛋">✦ 门后彩蛋</a>
   </p>
 </div>
@@ -72,13 +72,13 @@
 | **Codex** (`codex`) | ✅ 已支持 | 独立登录、`auth.json` 切换、`5h / 7d` 额度与 Credits（需桌面端内置或独立安装的 Codex CLI；Keychain-only 未适配，API Key 无订阅额度） |
 | **Antigravity** (`agy`) | ✅ 已支持 | 仅装 Antigravity 2.x 桌面即可保存、导入和手动切换个人 Google 账号；查看模型组额度与独立浏览器登录需安装官方 `agy` 1.5.9+ CLI（企业认证暂未验证） |
 
-**0.1.4 跨平台状态**：macOS（Apple Silicon / Intel）与 Windows x64 均已通过安装、启动与自动化回归验证，且已在 Windows 11 真机完成独立安装/商店版 Codex 与 Antigravity 2.x（含官方 `agy` 1.5.9+ CLI 续期查额及自动退出重开）全流程验收；Mac 独立干净用户下的双真号往返待后续补验。
+**0.1.5 跨平台状态**：macOS（Apple Silicon / Intel）与 Windows x64 均已通过安装、启动与自动化回归验证，且已在 Windows 11 真机完成独立安装/商店版 Codex 与 Antigravity 2.x（含官方 `agy` 1.5.9+ CLI 续期查额及自动退出重开）全流程验收；Mac 独立干净用户下的双真号往返待后续补验。
 
 ---
 
 ## 快速安装
 
-已安装 `0.1.0` ~ `0.1.3` 的用户可直接在应用内 **「设置 → 应用与更新 → 立即安装并重启」** 一键升级。首次安装（或从早期 `1.0.x` 测试包无损切换至 `0.1.4`）推荐使用一行命令自动识别架构、核对签名清单并完成安装：
+已安装 `0.1.0` ~ `0.1.4` 的用户可直接在应用内 **「设置 → 应用与更新 → 立即安装并重启」** 一键升级。首次安装（或从早期 `1.0.x` 测试包无损切换至 `0.1.5`）推荐使用一行命令自动识别架构、核对签名清单并完成安装：
 
 ```bash
 # macOS（需 macOS 13+，自动识别 Apple Silicon / Intel 并安装至 /Applications）
@@ -90,15 +90,15 @@ curl -fsSL https://xjzc-mt.github.io/agent-switcher/install.sh | bash
 irm https://xjzc-mt.github.io/agent-switcher/install.ps1 | iex
 ```
 
-也可直接下载 `0.1.4` 安装包：
-[macOS · Apple Silicon（DMG）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.4/AgentSwitcher-0.1.4-arm64.dmg) · [macOS · Intel（DMG）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.4/AgentSwitcher-0.1.4-x64.dmg) · [Windows · x64（EXE）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.4/AgentSwitcher-Setup-0.1.4-x64.exe)
+也可直接下载 `0.1.5` 安装包：
+[macOS · Apple Silicon（DMG）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.5/AgentSwitcher-0.1.5-arm64.dmg) · [macOS · Intel（DMG）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.5/AgentSwitcher-0.1.5-x64.dmg) · [Windows · x64（EXE）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.5/AgentSwitcher-Setup-0.1.5-x64.exe)
 
 - **macOS** 打开 DMG，将 AGS 拖入「应用程序」。切换前先结束官方客户端中的任务，确认后 AGS 会退出并重开原先运行的桌面客户端。使用 Antigravity 时，请先关闭共用登录的 `agy` 或 IDE 会话。
 - **Windows** 运行 EXE 安装。切换前请先结束共用登录的 CLI 或 IDE 会话；若 Codex 或 Antigravity 桌面正在运行，确认后 AGS 会关闭并在切换完成后按原方式重开。
 
 ```bash
 shasum -a 256 AgentSwitcher-*.dmg   # macOS。将结果与同版 SHA256SUMS 对照。
-# Windows PowerShell: Get-FileHash .\AgentSwitcher-Setup-0.1.4-x64.exe
+# Windows PowerShell: Get-FileHash .\AgentSwitcher-Setup-0.1.5-x64.exe
 ```
 
 > [!IMPORTANT]
@@ -111,7 +111,7 @@ shasum -a 256 AgentSwitcher-*.dmg   # macOS。将结果与同版 SHA256SUMS 对�
 
 可在设置中切换重置时间格式（倒计时 / 日期时间）、分别设置当前与备用账号自动刷新间隔、调整无痕登录行为或复制 Codex 历史数据排查指令。
 
-macOS 与 Windows x64 版均可在应用内下载匹配架构的新版安装包。AGS 使用内置 Ed25519 公钥验证发布清单并核对 SHA-256，校验通过后点击「立即安装并重启」即可安全退出、替换并重开新版。[应用内下载更新](docs/app-updates.md) · [GitHub Releases](https://github.com/xjzc-mt/agent-switcher/releases)
+macOS 与 Windows x64 版默认在后台静默下载匹配架构的更新包（同内核常规更新优先拉取约 `1 MB` 增量包，跨内核自动回退完整安装包）。AGS 使用内置 Ed25519 公钥验证发布清单并核对 SHA-256，校验通过后点击「立即安装并重启」即可安全退出、替换并重开新版。[应用内下载更新](docs/app-updates.md) · [GitHub Releases](https://github.com/xjzc-mt/agent-switcher/releases)
 
 ![设置：紧凑的偏好、清理辅助与应用更新](docs/images/08-settings.png)
 

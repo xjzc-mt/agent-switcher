@@ -130,7 +130,8 @@ test('Windows installs Mac personal credentials using exact bytes and rolls back
   const interrupted = native.createNativeMutationJournal();
   native.writeNativeToken(second, { ...options, journal: interrupted });
   visibleId += 1n;
-  assert.throws(() => interrupted.restore(), /已保留现场/);
+  interrupted.restore();
+  assert.equal(require('../dist/antigravity-switch-recovery').hasPendingAntigravitySwitch(), false);
   assert.deepEqual(fs.readFileSync(desktop), second);
 });
 

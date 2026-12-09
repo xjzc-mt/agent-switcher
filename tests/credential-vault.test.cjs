@@ -157,6 +157,23 @@ test('key loss blocks writes while already unlocked reads remain available for r
   finally { resetSession(); }
 });
 
+test('cold start with a replacement system key cannot split a pool by saving a new account', () => {
+  atomicWrite(file(), auth);
+  const saved = fs.readFileSync(file()), original = key;
+  const cold = vault.setCredentialKeyProvider({ read: () => key, create: () => assert.fail() });
+  try {
+    key = Buffer.alloc(32, 12);
+    assert.deepEqual(vault.migrateCredentialPool({ isolateFileErrors: true }).corrupted, [file()]);
+    assert.throws(() => vault.assertCredentialWriteReady(file('B')), /无法解锁已有账号池/);
+    assert.throws(() => atomicWrite(file('B'), auth), /无法解锁已有账号池/);
+    assert.deepEqual(fs.readFileSync(file()), saved);
+    assert.equal(fs.existsSync(file('B')), false);
+    key = original;
+    atomicWrite(file('B'), auth);
+    assert.deepEqual(readBuffer(file('B')), auth);
+  } finally { cold(); }
+});
+
 test('retired profiles are ignored during migration and still protect their missing vault key', () => {
   const retired = file('previous', 'claude', '.credentials.json');
   const old = Buffer.from('AGS-CREDENTIALS-1\nretained backup');
@@ -203,6 +220,27 @@ test('reading two profiles shares one key lookup, and renewal readiness rechecks
     assert.equal(reads, 2, 'renewal readiness must recheck the system even with an unlocked read cache');
     assert.deepEqual(fs.readFileSync(file()), beforeCheck, 'readiness must not change credentials');
   } finally { resetSession(); }
+});
+
+test('a normal write and a scoped pair each read the system key once, even if leaving the scope throws', () => {
+  let reads = 0;
+  key = Buffer.alloc(32, 7);
+  const reset = vault.setCredentialKeyProvider({ read: () => { reads++; return key; } });
+  try {
+    atomicWrite(file(), auth);
+    assert.equal(reads, 1);
+    assert.throws(() => vault.withCredentialWriteScope(() => {
+      atomicWrite(file(), auth);
+      atomicWrite(file('copy'), auth);
+      throw new Error('interrupted');
+    }), /interrupted/);
+    assert.equal(reads, 2);
+    assert.deepEqual(readBuffer(file('copy')), auth);
+    key = null;
+    assert.throws(() => atomicWrite(file('new'), auth), /密钥不存在/);
+    assert.throws(() => vault.assertCredentialWriteReady(file()), /密钥不存在/);
+    assert.equal(reads, 4);
+  } finally { reset(); }
 });
 
 test('key save verification failure preserves plaintext and leaves no credential staging file', () => {

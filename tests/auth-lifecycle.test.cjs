@@ -121,9 +121,9 @@ test('unknown generation order cancels switching before changing either credenti
 
 test('external login during the outgoing save cancels switching without replacing the new session',async()=>{
  put(agent.homeDir,'switch-A',2);put(dir('switch-A'),'switch-A',1);put(dir('switch-B'),'switch-B');
- const save=agent.save;
- agent.save=async function(name,source){const result=await save.call(this,name,source);put(agent.homeDir,'switch-C');return result;};
- try{await assert.rejects(accounts.useAccount(agent,'switch-B', { saveUnmanaged: true }),CredentialChangedError);}finally{agent.save=save;}
+ const save=agent.saveCredentials;
+ agent.saveCredentials=function(...args){const result=save.apply(this,args);put(agent.homeDir,'switch-C');return result;};
+ try{await assert.rejects(accounts.useAccount(agent,'switch-B', { saveUnmanaged: true }),CredentialChangedError);}finally{agent.saveCredentials=save;}
  assert.equal(version(agent.homeDir),'refresh-switch-C-1');assert.equal(version(dir('switch-B')),'refresh-switch-B-1');
 });
 

@@ -1,3 +1,4 @@
+import { antigravitySealFiles, antigravitySealKind } from './temporary-credentials';
 import { withKeyCreationLock } from './file-lock';
 import { hasUnsafeParent, readRegularFile, replacePrivateFile } from './private-files';
 import { agentMetadata } from './agents/metadata';
@@ -12,7 +13,7 @@ import { Worker, isMainThread } from 'worker_threads';
 const MAGIC = Buffer.from('AGS-CREDENTIALS-1\n');
 const PREFIX = Buffer.from('AGS-CREDENTIALS-');
 export const ANTIGRAVITY_SWITCH_FILE = '.antigravity-switch.pending';
-const quotaRecoveryFile = /^\.antigravity-quota-[0-9a-f]{64}-[0-9a-f]{64}$/;
+const oldRootRecovery = /^\.antigravity-(?:quota-[0-9a-f]{64}-[0-9a-f]{64}|switch\.retained-[a-f0-9-]{36})$/;
 const credentialNames: Record<string, string> = Object.fromEntries(Object.entries(agentMetadata).map(([id, meta]) => [id, meta.credential]));
 const service = 'com.agent-switcher.credentials.v1';
 const account = 'master-key';
@@ -21,7 +22,7 @@ const poolRoot = () => path.join(os.homedir(), '.agent-switcher');
 /** The temporary rotation output may be removed immediately after a pool credential is replaced. */
 export function commitsAntigravityQuota(file: string): boolean {
   const name = path.basename(file);
-  return name === credentialNames.agy || quotaRecoveryFile.test(name);
+  return name === credentialNames.agy || name === '.agy-quota-output' || name === ANTIGRAVITY_SWITCH_FILE;
 }
 
 export interface CredentialKeyProvider {
@@ -35,14 +36,12 @@ function checkDirectories(file: string) {
 
 /** Only AGS-owned credential files are encrypted; clients and temporary official homes use their native format. */
 export function managedCredentialKind(file: string): string | undefined {
-  const relative = path.relative(poolRoot(), path.resolve(file));
-  if (quotaRecoveryFile.test(relative)) {
-    checkDirectories(path.resolve(file));
+  const absolute = path.resolve(file), seal = antigravitySealKind(absolute);
+  if (seal) return seal;
+  const relative = path.relative(poolRoot(), absolute);
+  if (relative === ANTIGRAVITY_SWITCH_FILE) {
+    checkDirectories(absolute);
     return relative;
-  }
-  if (isSwitchRecord(relative)) {
-    checkDirectories(path.resolve(file));
-    return ANTIGRAVITY_SWITCH_FILE;
   }
   const parts = relative.split(path.sep);
   if (parts[0]?.startsWith('.import-')) parts.shift();
@@ -191,8 +190,11 @@ function hasCredentialEnvelope(file: string): boolean {
   } finally { fs.closeSync(fd); }
 }
 
-function isSwitchRecord(name: string): boolean {
-  return name === ANTIGRAVITY_SWITCH_FILE || /^\.antigravity-switch\.retained-[a-f0-9-]{36}$/.test(name);
+function recoveryFiles(root: string): string[] {
+  const rootRecords = fs.existsSync(root) ? fs.readdirSync(root, { withFileTypes: true })
+    .filter(entry => entry.isFile() && (entry.name === ANTIGRAVITY_SWITCH_FILE || oldRootRecovery.test(entry.name)))
+    .map(entry => path.join(root, entry.name)) : [];
+  return [...rootRecords, ...antigravitySealFiles()];
 }
 
 function loadKey(create: boolean, fresh = false): Buffer {
@@ -205,7 +207,7 @@ function loadKey(create: boolean, fresh = false): Buffer {
     return key;
   }
   if (cached || !create || poolFiles(true).some(hasCredentialEnvelope) ||
-      (fs.existsSync(root) && fs.readdirSync(root).some(name => isSwitchRecord(name) || quotaRecoveryFile.test(name)))) {
+      recoveryFiles(root).some(hasCredentialEnvelope)) {
     throw new Error(cached
       ? '账号池密钥不存在，已停止写入；当前会话仍可导出已解锁账号，请先导出备份并恢复密钥'
       : '账号池密钥不存在，无法读取已有加密凭据；请恢复系统密钥或导入备份，原文件已保留');
@@ -216,6 +218,9 @@ function loadKey(create: boolean, fresh = false): Buffer {
   return withKeyCreationLock(lock, () => {
     key = keyProvider.read();
     if (!key) {
+      if (poolFiles(true).some(hasCredentialEnvelope) || recoveryFiles(root).some(hasCredentialEnvelope)) {
+        throw new Error('系统账号池密钥不存在，原加密凭据已保留');
+      }
       const proposed = randomBytes(32);
       keyProvider.create(proposed);
       key = keyProvider.read();
@@ -275,11 +280,28 @@ export function decodeCredentialFile(file: string, bytes: Buffer, freshKey = fal
   const kind = managedCredentialKind(file);
   if (!kind) return bytes;
   if (sealed(bytes)) return decryptForRead(bytes, kind, loadKey(false, freshKey));
-  if (quotaRecoveryFile.test(kind)) throw new Error('额度恢复记录未通过加密校验，已保留现场');
+  if (kind.endsWith('/.agy-quota-output')) throw new Error('额度恢复记录未通过加密校验，已保留现场');
   if (kind === ANTIGRAVITY_SWITCH_FILE) throw new Error('切换恢复记录未通过加密校验，已保留现场');
   try { JSON.parse(bytes.toString()); }
   catch { throw new Error('账号池凭据格式异常，原文件已保留；请检查文件或从备份恢复'); }
   return bytes;
+}
+
+/** On a cold start the system key must unlock at least one existing pool or recovery envelope. */
+function confirmExistingPoolKey(key: Buffer): void {
+  let encrypted = false;
+  for (const file of [...poolFiles(true, []), ...recoveryFiles(poolRoot())]) {
+    if (!hasCredentialEnvelope(file)) continue;
+    encrypted = true;
+    const name = path.basename(file);
+    const kind = managedCredentialKind(file) ?? (name.startsWith('.antigravity-switch.retained-') ? ANTIGRAVITY_SWITCH_FILE :
+      oldRootRecovery.test(name) ? name : path.basename(path.dirname(path.dirname(file))) + '/' + name);
+    const bytes = readRegularFile(file);
+    if (!bytes) continue;
+    try { decrypt(bytes, kind, key).fill(0); return; }
+    catch { /* Another healthy account can confirm the key even if this file is damaged. */ }
+  }
+  if (encrypted) throw new Error('系统密钥无法解锁已有账号池，已停止写入，请恢复原密钥');
 }
 
 function writeKey(file: string, kind: string, key = loadKey(true, true)): Buffer {
@@ -289,7 +311,10 @@ function writeKey(file: string, kind: string, key = loadKey(true, true)): Buffer
     if (sealed(previous)) decrypt(previous, kind, key);
     else decodeCredentialFile(file, previous);
   }
-  if (!readKeys.has(poolRoot())) readKeys.set(poolRoot(), Buffer.from(key));
+  if (!readKeys.has(poolRoot())) {
+    if (!previous || !sealed(previous)) confirmExistingPoolKey(key);
+    readKeys.set(poolRoot(), Buffer.from(key));
+  }
   return key;
 }
 
@@ -306,16 +331,30 @@ function encrypt(bytes: Buffer, kind: string, key: Buffer): Buffer {
   return Buffer.concat([MAGIC, iv, cipher.getAuthTag(), ciphertext]);
 }
 
+let scopedWriteKey: Buffer | undefined;
+
+/** The caller holds the store lock. The key is only visible during this synchronous call. */
+export function withCredentialWriteScope(write: () => void): void {
+  if (scopedWriteKey) { write(); return; }
+  const key = Buffer.from(loadKey(true, true));
+  scopedWriteKey = key;
+  try { write(); }
+  finally {
+    scopedWriteKey = undefined;
+    key.fill(0);
+  }
+}
+
 export function encodeCredentialFile(file: string, bytes: Buffer): Buffer {
   const kind = managedCredentialKind(file);
-  return kind ? encrypt(bytes, kind, writeKey(file, kind)) : bytes;
+  return kind ? encrypt(bytes, kind, writeKey(file, kind, scopedWriteKey)) : bytes;
 }
 
 function verifyEncryptedWrite(kind: string, written: Buffer, original: Buffer, key: Buffer): void {
   if (!decrypt(written, kind, key).equals(original)) throw new Error('加密凭据写入后校验失败，原文件已保留');
 }
 
-export function verifyCredentialWrite(file: string, written: Buffer, original: Buffer): void {
+function verifyCredentialWrite(file: string, written: Buffer, original: Buffer): void {
   const kind = managedCredentialKind(file);
   if (kind) verifyEncryptedWrite(kind, written, original, loadKey(false, true));
 }

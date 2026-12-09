@@ -1,26 +1,26 @@
 # 构建与发布
 
-[0.1.4](release-0.1.4.md) 分发 macOS Apple Silicon、Intel 两种 DMG 及 Windows x64 安装程序，并在官网托管 `install.sh` / `install.ps1` 一键安装脚本。历史版本资料保留在 [0.1.3](release-0.1.3.md)、[0.1.2](release-0.1.2.md)、[0.1.1](release-0.1.1.md)、[0.1.0](release-0.1.0.md)、[1.0.1](release-1.0.1.md) 与 [1.0.0](release-1.0.0.md)。
+[0.1.5](release-0.1.5.md) 分发 macOS Apple Silicon、Intel 两种 DMG 及 Windows x64 安装程序（并附带同内核轻量增量更新包），在官网托管 `install.sh` / `install.ps1` 一键安装脚本。历史版本资料保留在 [0.1.4](release-0.1.4.md)、[0.1.3](release-0.1.3.md)、[0.1.2](release-0.1.2.md)、[0.1.1](release-0.1.1.md)、[0.1.0](release-0.1.0.md)、[1.0.1](release-1.0.1.md) 与 [1.0.0](release-1.0.0.md)。
 
 ## 版本与提交
 
 1. 自 `v0.1.0` 起公开版本号统一采用 `0.1.x` 系列；早期 `v1.0.0`、`v1.0.1` 在 GitHub Releases 标记为预发布（Pre-release）归档，新版本发布时必须显式勾选 `Set as the latest release`（`gh release edit v0.1.0 --latest`）。后续版本在包清单和锁文件中使用同一版本号。应用按三段数字比较版本并排除已退役的 `1.0.0`、`1.0.1`。[更新器](../src/app-updates.ts)
 2. 固定候选提交前核对 `git status --short --untracked-files=all`，特别检查新主进程模块、小菜单页面与预加载、公钥、官网和验收用例。用该提交的干净检出构建，避免现有工作区或陈旧 `dist/` 掩盖漏交的文件。体验记录留存源码构建标识、平台及对应提交。
 3. 确定发布范围时，在候选提交同步应用版本、锁文件根版本、发布说明和下载入口。每个对外版本的标签、平台产物及校验文件对应同一提交。若 Windows 修复晚于已发 macOS 版本且需要改源码，给后续发布分配下一个版本号。
-4. 保留旧版支持的 `SHA256SUMS`，同时为新版更新器提供 `.signed.json` 发布清单。旧版固定查询当前仓库。若发布入口迁移，需在官网提供首次手动升级路径，并将新版更新器指向公开发布入口。
+4. 保留旧版支持的 `SHA256SUMS`，同时为新版更新器提供完整安装包（`release/v1`）与同内核微型增量更新包 `AgentSwitcher-Patch-<version>-{arm64,x64,win-x64}.zip`（`release/patch-v1`，绑定确定性基座指纹 `runtimeId`）的 `.signed.json` 发布清单。客户端在 Electron 基座匹配且安装目录可原地替换时自动静默优先拉取约 `1 MB` 增量包，跨 Electron 版本、只读目录或增量校验异常时无感回退至完整安装包；`0.1.0`～`0.1.4` 老版本客户端继续读取原有完整安装包清单无缝升级。旧版固定查询当前仓库。若发布入口迁移，需在官网提供首次手动升级路径，并将新版更新器指向公开发布入口。
 
 ## 构建与免下载签名发布
 
 在构建前核对 `package.json`、锁文件根版本与预定标签。在 GitHub 创建指向完整 40 位提交 SHA 的 Release 草稿，触发 [Build release installers](../.github/workflows/release-build.yml)。三个原生 runner 从该提交打包、安装自检成功后，直接写入版本与提交均匹配的草稿。
 
-构建完成后**无需将数百 MB 安装包拉回本地**：在保管私钥的本机运行 `npm run release:sign`，脚本会核对 Release 草稿的 `target_commitish`、核验该提交存在已成功的 `release-build.yml` 构建记录，直接读取 GitHub 已计算的字节大小与 `sha256` 摘要，在本地秒级生成并自检 `SHA256SUMS` 与 3 份 `.signed.json` 上传覆盖，加 `--publish` 时一并发布并设为 `Latest`：
+构建完成后**无需将数百 MB 安装包拉回本地**：在保管私钥的本机运行 `npm run release:sign`，脚本会核对 Release 草稿的 `target_commitish`、核验该提交存在已成功的 `release-build.yml` 构建记录，直接读取 GitHub 已计算的字节大小与 `sha256` 摘要，结合当前提交锁定的确定性基座指纹 `runtimeId`，在本地秒级生成并自检 `SHA256SUMS` 与 6 份 `.signed.json`（3 份完整安装包 + 3 份增量更新包）上传覆盖，加 `--publish` 时一并发布并设为 `Latest`：
 
 ```bash
 npm ci
 npm run lint
 npm test
 npm run test:ui
-npm run release:sign -- --sign-key /path/to/offline-private.pem --github-release v0.1.4 --publish
+npm run release:sign -- --sign-key /path/to/offline-private.pem --github-release v0.1.5 --publish
 ```
 
 （若已在本机环境配置 `AGS_RELEASE_SIGN_KEY`，可省略 `--sign-key`；若需对本地离线安装包文件计算哈希并签名，仍可使用 `npm run release:checksums -- --sign-key /path/to/offline-private.pem release/*.dmg release/*.exe`。）

@@ -10,7 +10,7 @@ export function prepareMacLoginLink(directory: string) {
 
 export function macUsageLaunch(binary: string, args: string[], root: string, isolated: boolean, inheritedEnv: NodeJS.ProcessEnv) {
   if (!isolated) {
-    const home = os.homedir();
+    const home = fs.realpathSync(os.homedir());
     const policy = '(version 1)(allow default)(deny appleevent-send)' +
       '(deny process-exec (literal "/usr/bin/open") (literal "/usr/bin/osascript"))' +
       '(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd"))' +
@@ -24,6 +24,7 @@ export function macUsageLaunch(binary: string, args: string[], root: string, iso
     'Library/Application Support/Antigravity', 'Library/Application Support/antigravity'];
   const policy = '(version 1)(allow default)' + blocked.map(name =>
     `(deny file-read* file-write* (subpath ${JSON.stringify(path.join(liveHome, name))}))`).join('') +
+    `(deny file-read* file-write* (literal ${JSON.stringify(path.join(root, '.ags-temporary-owner.json'))}))` +
     '(deny process-exec (literal "/usr/bin/security") (literal "/usr/bin/open"))' +
     '(deny mach-lookup (global-name "com.apple.securityd"))' +
     `(deny file-write* (require-all (require-not (subpath ${JSON.stringify(root)})) (require-not (literal "/dev/null"))))`;

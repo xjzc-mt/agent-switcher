@@ -33,7 +33,7 @@ test('Windows isolated quota stages only public CA material and inherits the con
   assert.equal(launch(true, { ALL_PROXY: proxy }).HTTPS_PROXY, undefined);
 });
 
-test('Windows ACP cancellation drains the supervisor and old TEMP recovery still protects the grant', { timeout: 6000 }, async t => {
+test('Windows ACP cancellation drains the supervisor without scanning the old Antigravity TEMP root', { timeout: 6000 }, async t => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ags-stop-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   t.mock.method(os, 'homedir', () => root); t.mock.method(os, 'tmpdir', () => root);
@@ -44,33 +44,27 @@ test('Windows ACP cancellation drains the supervisor and old TEMP recovery still
   t.after(() => { if (local === undefined) delete process.env.LOCALAPPDATA; else process.env.LOCALAPPDATA = local; });
   delete process.env.LOCALAPPDATA;
   t.mock.method(require('../dist/antigravity-windows'), 'createPrivateWindowsQuotaDirectory', dir => fs.mkdirSync(dir, { mode: 0o700 }));
-  const trusted = t.mock.method(require('../dist/antigravity-windows'), 'trustedWindowsQuotaDirectory', () => true);
+  t.mock.method(require('../dist/antigravity-windows'), 'trustedWindowsQuotaDirectory', () => true);
   const temp = require('../dist/temporary-credentials');
   const old = temp.createTemporaryCredentials('agy-quota');
   temp.markTemporaryCredentialsPending(old, 'test@example.test', 'example-grant');
-  const vault = require('../dist/credential-vault'), input = Buffer.from('synthetic credential');
-  t.after(vault.setCredentialKeyProvider({ read: () => Buffer.alloc(32, 3) }));
-  const pending = temp.createTemporaryCredentials('agy-quota');
-  temp.markTemporaryCredentialsPending(pending, 'pending@example.test', 'unknown-grant', input);
-  temp.withTemporaryProcess(pending, () => require('node:child_process').spawnSync(process.execPath, ['-e', '']));
   process.env.LOCALAPPDATA = path.join(root, 'user-local');
   const binary = path.join(process.env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe');
   fs.mkdirSync(path.dirname(binary), { recursive: true }); fs.writeFileSync(binary, '');
   const directory = temp.createTemporaryCredentials('agy-quota');
   assert.ok(directory.startsWith(path.join(process.env.LOCALAPPDATA, 'AGS-Temp') + path.sep));
-  const readdir = fs.readdirSync, unreadable = t.mock.method(fs, 'readdirSync', (parent, ...args) => {
+  const readdir = fs.readdirSync;
+  t.mock.method(fs, 'readdirSync', (parent, ...args) => {
     if (parent === path.dirname(old)) throw Object.assign(new Error('legacy TEMP offline'), { code: 'EACCES' });
     return readdir(parent, ...args);
   });
-  assert.doesNotThrow(() => temp.markTemporaryCredentialsPending(directory, 'test@example.test', 'different'));
+  assert.doesNotThrow(() => temp.markTemporaryCredentialsPending(directory, 'test@example.test', 'example-grant'));
   assert.doesNotThrow(() => temp.reapTemporaryCredentials());
-  assert.throws(() => temp.pendingAntigravityQuota('pending@example.test', 'unknown-grant', input), e => e.diagnostic === 'recovery-missing');
-  unreadable.mock.restore();
-  assert.throws(() => temp.markTemporaryCredentialsPending(directory, 'test@example.test', 'example-grant'), error => error.diagnostic === 'recovery-writer');
   const supervisor = `
     const fs = require('node:fs'), name = '.ags-stop-' + process.pid;
     require('node:readline').createInterface({input: process.stdin}).on('line', line => {
       if (JSON.parse(line).id === 1) console.log('{"id":1,"result":{}}');
+      else fs.writeFileSync('auth-requested', '');
     });
     setInterval(() => { if (fs.existsSync(name)) {
       fs.writeFileSync('.ags-win-drained-' + process.pid, '1'); process.exit(1);
@@ -79,17 +73,68 @@ test('Windows ACP cancellation drains the supervisor and old TEMP recovery still
   t.mock.method(require('../dist/windows-usage'), 'windowsUsageLaunch', () => ({
     command: process.execPath, args: ['-e', supervisor], options: { cwd: directory, env: { SystemRoot: process.env.SystemRoot } },
   }));
-  let ready;
-  const initialized = new Promise(resolve => { ready = resolve; });
-  const session = require('../dist/antigravity-cli').startAcpLogin(directory, false, ready);
+  const session = require('../dist/antigravity-cli').startAcpLogin(directory, false);
   t.after(() => session.stop());
-  await initialized;
+  while (!fs.existsSync(path.join(directory, 'auth-requested'))) {
+    await Promise.race([session.complete, new Promise(resolve => setTimeout(resolve, 20))]);
+  }
   await session.stop();
   await assert.rejects(session.complete, /取消/);
   assert.equal(temp.releaseTemporaryCredentials(directory), true);
-  trusted.mock.mockImplementationOnce(() => false);
-  assert.equal(temp.releaseTemporaryCredentials(old), false); assert.ok(fs.existsSync(old));
-  assert.equal(temp.releaseTemporaryCredentials(old), true);
+  assert.ok(fs.existsSync(old));
+});
+
+test('Windows recovery requires Job drain proof and recovers the sealed output after an AGS restart', t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ags-quota-seal-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+  t.after(() => Object.defineProperty(process, 'platform', platform));
+  t.mock.method(os, 'homedir', () => root);
+  t.mock.method(os, 'tmpdir', () => root);
+  const local = process.env.LOCALAPPDATA;
+  process.env.LOCALAPPDATA = path.join(root, 'local');
+  t.after(() => { if (local === undefined) delete process.env.LOCALAPPDATA; else process.env.LOCALAPPDATA = local; });
+  t.mock.method(require('../dist/antigravity-windows'), 'trustedWindowsQuotaDirectory', () => true);
+  const temp = require('../dist/temporary-credentials'), vault = require('../dist/credential-vault');
+  const input = Buffer.from('old credentials'), output = Buffer.from('new credentials');
+  const directory = execFileSync(process.execPath, ['-e', `
+    const root = process.argv[1];
+    const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    os.homedir = os.tmpdir = () => root;
+    const native = require('./dist/antigravity-windows');
+    native.createPrivateWindowsQuotaDirectory = dir => fs.mkdirSync(dir, { mode: 0o700 });
+    native.trustedWindowsQuotaDirectory = () => true;
+    require('./dist/credential-vault').setCredentialKeyProvider({ read: () => Buffer.alloc(32, 3) });
+    const temp = require('./dist/temporary-credentials');
+    const dir = temp.createTemporaryCredentials('agy-quota');
+    const token = temp.antigravityQuotaTokenPath(dir);
+    temp.markTemporaryCredentialsPending(dir, 'fixture', 'grant', Buffer.from('old credentials'));
+    temp.withTemporaryProcess(dir, () => ({ pid: process.pid }));
+    fs.mkdirSync(path.dirname(token), { recursive: true });
+    fs.writeFileSync(token, 'new credentials');
+    require('node:assert/strict').throws(() => temp.readDrainedAntigravityQuota(dir), /仍在处理/);
+    fs.writeFileSync(path.join(dir, '.ags-win-drained-' + process.pid), '1');
+    const bytes = temp.readDrainedAntigravityQuota(dir);
+    temp.recordAntigravityQuotaOutput(dir, bytes);
+    require('node:assert/strict').equal(fs.existsSync(token), false);
+    process.stdout.write(dir);
+  `, root], { encoding: 'utf8' });
+  const sealed = fs.readFileSync(path.join(directory, '.agy-quota-output'));
+  assert.match(sealed.toString('ascii', 0, 18), /^AGS-CREDENTIALS-/);
+  assert.equal(sealed.includes(output), false);
+  const restoreMissing = vault.setCredentialKeyProvider({ read: () => null, create: () => assert.fail('must preserve the only encrypted copy') });
+  try {
+    assert.throws(() => vault.assertCredentialWriteReady(path.join(root, '.agent-switcher', 'agy', 'copy', 'jetski-standalone-oauth-token')), /密钥不存在/);
+  } finally { restoreMissing(); }
+  const restoreKey = vault.setCredentialKeyProvider({ read: () => Buffer.alloc(32, 3) });
+  try {
+    const recovered = temp.pendingAntigravityQuota('fixture', 'grant', input);
+    assert.deepEqual(recovered.output, output);
+    recovered.finish();
+    assert.equal(fs.existsSync(directory), false);
+  } finally { restoreKey(); }
 });
 
 test('Windows quota runner isolates credential files, carries ACP and usage responses, and proves job exit', {

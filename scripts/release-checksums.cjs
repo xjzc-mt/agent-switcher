@@ -18,6 +18,21 @@ function loadSigning(keyFile) {
   return { signing, privateKey, trusted };
 }
 
+function resolveRuntimeId(signing, explicit) {
+  if (explicit) {
+    if (!/^[a-f0-9]{64}$/.test(explicit)) throw new Error('增量包基座指纹 runtimeId 格式无效');
+    return explicit;
+  }
+  try {
+    const { computeRuntimeMeta } = require('./build-windows-helpers.cjs');
+    return computeRuntimeMeta().runtimeId;
+  } catch {
+    const meta = signing.currentRuntimeMeta?.();
+    if (meta?.runtimeId) return meta.runtimeId;
+    throw new Error('无法计算当前构建的增量基座指纹 runtimeId');
+  }
+}
+
 function writeManifests(directory, entries, auth) {
   const sumsFile = path.join(directory, 'SHA256SUMS');
   fs.writeFileSync(sumsFile, entries.map(e => `${e.sha256}  ${e.name}`).join('\n') + '\n');
@@ -25,11 +40,15 @@ function writeManifests(directory, entries, auth) {
   const written = [sumsFile];
   if (!auth) return written;
   const { signing, privateKey, trusted } = auth;
-  for (const { version, name, size, sha256 } of entries) {
+  for (const { version, name, size, sha256, runtimeId } of entries) {
     const asset = { version, name, size };
-    const signature = sign(null, signing.releaseSigningBytes(asset, sha256), privateKey).toString('base64');
-    const manifest = { ...asset, sha256, signature };
-    if (!signing.verifyReleaseManifest(manifest, asset, trusted)) throw new Error(`签名清单自检未通过: ${name}`);
+    const manifest = runtimeId
+      ? { ...asset, sha256, runtimeId, signature: sign(null, signing.patchSigningBytes(asset, sha256, runtimeId), privateKey).toString('base64') }
+      : { ...asset, sha256, signature: sign(null, signing.releaseSigningBytes(asset, sha256), privateKey).toString('base64') };
+    const valid = runtimeId
+      ? signing.verifyPatchManifest(manifest, asset, trusted)
+      : signing.verifyReleaseManifest(manifest, asset, trusted);
+    if (!valid) throw new Error(`签名清单自检未通过: ${name}`);
     const file = path.join(directory, signing.manifestName(name));
     fs.writeFileSync(file, JSON.stringify(manifest, null, 2) + '\n');
     console.log(file);
@@ -38,7 +57,18 @@ function writeManifests(directory, entries, auth) {
   return written;
 }
 
-function signGithubRelease({ releaseTag, keyFile, commit, repo = 'xjzc-mt/agent-switcher', publish = false }, exec = execFileSync) {
+function extractUploadedAsset(assets, version, name, runtimeId) {
+  const uploaded = assets.filter(a => a && a.name === name && a.state === 'uploaded');
+  if (uploaded.length !== 1) return undefined;
+  const { size, digest } = uploaded[0];
+  const match = /^sha256:([a-f0-9]{64})$/i.exec(String(digest || ''));
+  if (!Number.isSafeInteger(size) || size <= 0 || size >= 2 ** 31 || !match) {
+    throw new Error(`安装包 ${name} 缺少有效的大小或 GitHub SHA-256 摘要`);
+  }
+  return runtimeId ? { version, name, size, sha256: match[1].toLowerCase(), runtimeId } : { version, name, size, sha256: match[1].toLowerCase() };
+}
+
+function signGithubRelease({ releaseTag, keyFile, commit, repo = 'xjzc-mt/agent-switcher', publish = false, runtimeId }, exec = execFileSync) {
   const auth = loadSigning(keyFile || process.env.AGS_RELEASE_SIGN_KEY);
   const version = String(releaseTag || '').replace(/^v/, '');
   if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version) || version.length >= 80 || RETIRED_VERSIONS.has(version)) {
@@ -66,15 +96,25 @@ function signGithubRelease({ releaseTag, keyFile, commit, repo = 'xjzc-mt/agent-
   const assets = Array.isArray(release.assets) ? release.assets : [];
   const entries = TARGETS.map(([platform, arch]) => {
     const name = auth.signing.releaseAssetName(version, platform, arch);
-    const uploaded = assets.filter(a => a && a.name === name && a.state === 'uploaded');
-    if (uploaded.length !== 1) throw new Error(`Release ${tag} 缺少已上传的安装包: ${name}`);
-    const { size, digest } = uploaded[0];
-    const match = /^sha256:([a-f0-9]{64})$/i.exec(String(digest || ''));
-    if (!Number.isSafeInteger(size) || size <= 0 || size >= 2 ** 31 || !match) {
-      throw new Error(`安装包 ${name} 缺少有效的大小或 GitHub SHA-256 摘要`);
-    }
-    return { version, name, size, sha256: match[1].toLowerCase() };
+    const entry = extractUploadedAsset(assets, version, name);
+    if (!entry) throw new Error(`Release ${tag} 缺少已上传的安装包: ${name}`);
+    return entry;
   });
+
+  const patchNames = TARGETS.map(([platform, arch]) => auth.signing.releasePatchAssetName(version, platform, arch));
+  const presentPatches = patchNames.filter(name => assets.some(a => a && a.name === name && a.state === 'uploaded'));
+  if (presentPatches.length > 0) {
+    if (presentPatches.length !== TARGETS.length) {
+      const missing = patchNames.filter(name => !presentPatches.includes(name));
+      throw new Error(`Release ${tag} 增量更新包不完整，缺少: ${missing.join(', ')}`);
+    }
+    const resolvedRuntime = resolveRuntimeId(auth.signing, runtimeId);
+    for (const name of patchNames) {
+      const entry = extractUploadedAsset(assets, version, name, resolvedRuntime);
+      if (!entry) throw new Error(`Release ${tag} 缺少已上传的增量更新包: ${name}`);
+      entries.push(entry);
+    }
+  }
 
   const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'ags-release-sign-'));
   fs.chmodSync(stage, 0o700);
@@ -112,29 +152,41 @@ async function main() {
 
   const auth = hasSignKey ? loadSigning(keyFile) : null;
   const files = rawFiles.map(file => path.resolve(file));
-  if (!files.length) throw new Error('请传入本次发布的 DMG/EXE 路径，或使用 --github-release <tag>');
+  if (!files.length) throw new Error('请传入本次发布的 DMG/EXE/ZIP 路径，或使用 --github-release <tag>');
   const directory = path.dirname(files[0]);
   if (new Set(files).size !== files.length || files.some(file =>
-    path.dirname(file) !== directory || !/^[\w.-]+\.(dmg|exe)$/.test(path.basename(file)))) {
-    throw new Error('请选择同一目录中的 DMG 或 EXE，文件名只使用字母、数字、点、下划线和连字符，不重复选择');
+    path.dirname(file) !== directory || !/^[\w.-]+\.(dmg|exe|zip)$/.test(path.basename(file)))) {
+    throw new Error('请选择同一目录中的 DMG、EXE 或增量 ZIP，文件名只使用字母、数字、点、下划线和连字符，不重复选择');
   }
   const entries = [];
+  let cachedRuntimeId;
   for (const file of files) {
     const name = path.basename(file);
     const hash = createHash('sha256');
     let size = 0;
     for await (const chunk of fs.createReadStream(file)) { size += chunk.length; hash.update(chunk); }
     const sha256 = hash.digest('hex');
-    let version = '';
+    let version = '', runtimeId;
     if (auth) {
-      const [, parsed, arch, ext] = /-((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))-(arm64|x64)\.(dmg|exe)$/.exec(name) || [];
-      version = parsed || '';
-      if (!version || version.length >= 80 || RETIRED_VERSIONS.has(version) ||
-          name !== auth.signing.releaseAssetName(version, ext === 'dmg' ? 'darwin' : 'win32', arch) ||
-          size <= 0 || size >= 2 ** 31) throw new Error('安装包的版本、文件名或大小不符合发布要求');
+      const patchMatch = /^AgentSwitcher-Patch-((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))-(arm64|x64|win-x64)\.zip$/.exec(name);
+      if (patchMatch) {
+        version = patchMatch[1];
+        const target = patchMatch[2] === 'win-x64' ? ['win32', 'x64'] : ['darwin', patchMatch[2]];
+        if (version.length >= 80 || RETIRED_VERSIONS.has(version) ||
+            name !== auth.signing.releasePatchAssetName(version, target[0], target[1]) ||
+            size <= 0 || size >= 2 ** 31) throw new Error('增量更新包的版本、文件名或大小不符合发布要求');
+        cachedRuntimeId ||= resolveRuntimeId(auth.signing);
+        runtimeId = cachedRuntimeId;
+      } else {
+        const [, parsed, arch, ext] = /-((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))-(arm64|x64)\.(dmg|exe)$/.exec(name) || [];
+        version = parsed || '';
+        if (!version || version.length >= 80 || RETIRED_VERSIONS.has(version) ||
+            name !== auth.signing.releaseAssetName(version, ext === 'dmg' ? 'darwin' : 'win32', arch) ||
+            size <= 0 || size >= 2 ** 31) throw new Error('安装包的版本、文件名或大小不符合发布要求');
+      }
       if (entries.length && entries[0].version !== version) throw new Error('一次只能为同一版本的安装包签名');
     }
-    entries.push({ version, name, size, sha256 });
+    entries.push(runtimeId ? { version, name, size, sha256, runtimeId } : { version, name, size, sha256 });
   }
   writeManifests(directory, entries, auth);
 }

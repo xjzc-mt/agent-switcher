@@ -1,4 +1,4 @@
-const { installMockKeychain, accessToken } = require('./helpers/test-env.cjs');
+const { accessToken } = require('./helpers/test-env.cjs');
 const { test, after } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
@@ -12,12 +12,13 @@ const lifecycle = require(modulePath);
 const marker = directory => path.join(directory, '.ags-temporary-owner.json');
 after(() => fs.rmSync(sandbox, { recursive: true, force: true }));
 
-function abandoned(body = '') {
+function abandoned(body = '', purpose = 'import') {
   const source = `
     const fs=require('fs'),os=require('os'),cp=require('child_process');
     os.tmpdir=()=>${JSON.stringify(temporary)};os.homedir=()=>${JSON.stringify(home)};
     const api=require(${JSON.stringify(modulePath)});
-    const directory=api.createTemporaryCredentials('import',{store:true});
+    const purpose=${JSON.stringify(purpose)};
+    const directory=api.createTemporaryCredentials(purpose,{store:purpose==='import'});
     fs.writeFileSync(require('path').join(directory,'credential'),'fixture-secret');
     ${body}
     console.log(JSON.stringify({directory,pid:process.pid}));
@@ -97,57 +98,37 @@ test('killing a Codex query with a fresh bearer leaves only a reclaimable read-o
   assert.ok(lifecycle.reapTemporaryCredentials().removed.includes(dir));
 });
 
-test('a new process cannot replay a lost agy request and can restore its sealed successor after TMPDIR is cleared', { skip: process.platform !== 'darwin' }, t => {
-  installMockKeychain();
+test('a new process recovers only the successor in the managed query directory', { skip: process.platform !== 'darwin' }, t => {
   const email = 'crash@example.test';
-  const credential = token => Buffer.from(JSON.stringify({ auth_method: 'consumer', id_token_email: 'crash@example.test',
-    token: { refresh_token: token, access_token: 'access-' + token, expiry: '2000-01-01T00:00:00Z' } }));
-  const next = credential('successor-token');
+  const credential = token => Buffer.from(JSON.stringify({ auth_method:'consumer', id_token_email:email,
+    token:{ refresh_token:token, access_token:'access-'+token, expiry:'2000-01-01T00:00:00Z' } }));
   const blocked = lifecycle.createTemporaryCredentials('agy-quota');
-  lifecycle.markTemporaryCredentialsPending(blocked, email, 'no-record', credential('no-record'));
-  const fault = t.mock.method(fs, 'linkSync', () => { throw new Error('fixture storage unavailable'); });
-  assert.throws(() => lifecycle.withTemporaryProcess(blocked, () => assert.fail('process launched without a durable intent')), /fixture storage unavailable/);
+  lifecycle.markTemporaryCredentialsPending(blocked, email, 'blocked', credential('blocked'));
+  const fault = t.mock.method(fs, 'renameSync', () => { throw new Error('fixture storage unavailable'); });
+  assert.throws(() => lifecycle.withTemporaryProcess(blocked, () => assert.fail('launched without durable ownership')), /fixture storage unavailable/);
   fault.mock.restore();
   assert.equal(lifecycle.releaseTemporaryCredentials(blocked), true);
-  function interrupted(token, output) {
-    const directory = lifecycle.createTemporaryCredentials('agy-quota');
-    lifecycle.markTemporaryCredentialsPending(directory, email, token, credential(token));
-    lifecycle.withTemporaryProcess(directory, () => spawnSync(process.execPath, ['-e', ''], { detached: true }));
-    if (output) lifecycle.recordAntigravityQuotaOutput(directory, email, output);
-    fs.rmSync(directory, { recursive: true });
-  }
-  interrupted('lost-request');
-  interrupted('completed-request', next);
-  const store = path.join(home, '.agent-switcher');
-  const records = fs.readdirSync(store).filter(n => n.startsWith('.antigravity-quota-'));
-  assert.equal(records.length, 2);
-  for (const name of records) {
-    const bytes = fs.readFileSync(path.join(store, name));
-    assert.ok(bytes.subarray(0, 18).equals(Buffer.from('AGS-CREDENTIALS-1\n')));
-    assert.equal(bytes.includes(next), false);
-  }
+  const { directory } = abandoned(`
+    const email=${JSON.stringify(email)}, credential=${credential.toString()};
+    const file=api.antigravityQuotaTokenPath(directory);
+    api.markTemporaryCredentialsPending(directory,email,'original',credential('original'));
+    fs.mkdirSync(require('path').dirname(file),{recursive:true,mode:0o700});
+    api.withTemporaryProcess(directory,()=>cp.spawnSync(process.execPath,['-e',''],{detached:true}));
+    fs.writeFileSync(file,credential('successor'),{mode:0o600});
+  `, 'agy-quota');
   const result = spawnSync(process.execPath, ['-e', `
     const os=require('node:os'), assert=require('node:assert/strict');
     os.homedir=()=>${JSON.stringify(home)}; os.tmpdir=()=>${JSON.stringify(temporary)};
-    require(${JSON.stringify(require.resolve('./helpers/test-env.cjs'))}).installMockKeychain();
-    const api=require(${JSON.stringify(modulePath)}), credential=${credential.toString()};
+    const email=${JSON.stringify(email)}, credential=${credential.toString()};
     const {recoverAntigravityQuota}=require(${JSON.stringify(require.resolve('../dist/antigravity-quota-recovery'))});
-    const get=(id,token)=>api.pendingAntigravityQuota(id,token,credential(token));
-    assert.throws(()=>get('crash@example.test','lost-request'),e=>e.diagnostic==='recovery-missing');
-    const retry=api.createTemporaryCredentials('agy-quota');
-    assert.throws(()=>api.markTemporaryCredentialsPending(retry,'crash@example.test','lost-request',credential('lost-request')),api.PendingQuotaConflict);
-    assert.equal(get('different@example.test','lost-request'),undefined);
-    assert.equal(get('crash@example.test','fresh-login'),undefined);
-    assert.equal(get('crash@example.test','successor-token').alreadyStored,true);
-    let stored=credential('completed-request');
-    const recovered=recoverAntigravityQuota('crash@example.test',stored,{
-      read:()=>stored,write:bytes=>{stored=bytes;},
-    });
-    assert.deepEqual(recovered.bytes,credential('successor-token'));
-    assert.deepEqual(stored,recovered.bytes);
-    assert.equal(get('crash@example.test','completed-request'),undefined);
-  `], { encoding: 'utf8', timeout: 10000 });
-  assert.equal(result.status, 0, result.stderr);
+    let stored=credential('original');
+    assert.equal(recoverAntigravityQuota('another@example.test',stored,{read:()=>stored,write:()=>assert.fail()}).pending,false);
+    const recovered=recoverAntigravityQuota(email,stored,{read:()=>stored,write:bytes=>{stored=bytes;}});
+    assert.deepEqual(recovered.bytes,credential('successor'));
+  `], { encoding:'utf8', timeout:10000 });
+  assert.equal(result.status,0,result.stderr);
+  assert.equal(fs.existsSync(directory),false);
+  assert.ok(!fs.readdirSync(path.join(home,'.agent-switcher'),{throwIfNoEntry:false})?.some(name=>name.startsWith('.antigravity-quota-')));
 });
 
 test('symlink directories, replaced markers and malformed ownership never authorize cleanup', () => {

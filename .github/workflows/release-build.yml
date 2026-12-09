@@ -63,6 +63,8 @@ jobs:
           $uninstaller = Get-ChildItem $dir -Filter 'Uninstall*.exe'
           $uninstall = Start-Process $uninstaller.FullName -ArgumentList "/S _?=$dir" -Wait -PassThru
           if ($uninstall.ExitCode -ne 0 -or (Test-Path $exe)) { throw 'Uninstall check failed' }
+      - name: Build incremental update patch
+        run: node scripts/build-update-patch.cjs ${{ matrix.platform }} ${{ matrix.arch }}
       - name: Stage verified installer in the matching draft
         shell: bash
         env:
@@ -74,8 +76,12 @@ jobs:
           test "$(gh release view "$tag" --json isDraft,targetCommitish --jq 'if .isDraft then .targetCommitish else "" end')" = "$GITHUB_SHA"
           if [[ "$RUNNER_OS" == Windows ]]; then
             file="release/AgentSwitcher-Setup-$version-x64.exe"
+            patch="release/AgentSwitcher-Patch-$version-win-x64.zip"
           else
             file="release/AgentSwitcher-$version-${{ matrix.arch }}.dmg"
+            patch="release/AgentSwitcher-Patch-$version-${{ matrix.arch }}.zip"
           fi
-          node -e "const fs=require('node:fs'),c=require('node:crypto'),p=process.argv[1];console.log(c.createHash('sha256').update(fs.readFileSync(p)).digest('hex'),fs.statSync(p).size,p)" "$file"
-          gh release upload "$tag" "$file" --clobber
+          for artifact in "$file" "$patch"; do
+            node -e "const fs=require('node:fs'),c=require('node:crypto'),p=process.argv[1];console.log(c.createHash('sha256').update(fs.readFileSync(p)).digest('hex'),fs.statSync(p).size,p)" "$artifact"
+          done
+          gh release upload "$tag" "$file" "$patch" --clobber

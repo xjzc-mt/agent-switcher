@@ -44,6 +44,7 @@ if(mode==='shared-usage') {
 }
 // The sandbox must prevent access to the real login, even when HOME is isolated.
 try { fs.readFileSync(path.join(realHome,'.gemini/probe'));process.exit(21); } catch {}
+try { fs.readFileSync(path.join(realHome,'.agent-switcher/probe'));process.exit(25); } catch {}
 try { fs.writeFileSync(path.join(realHome,'outside'),'unexpected');process.exit(22); } catch {}
 try { cp.execFileSync('/usr/bin/security',['help'],{stdio:'pipe'});process.exit(23); } catch {}
 if(process.env.GEMINI_API_KEY||process.env.SSH_TTY||process.env.AGY_LLM_GATEWAY_API_KEY)process.exit(24);
@@ -80,6 +81,7 @@ rl.on('line',line=>{
  const msg=JSON.parse(line);
  if(msg.method==='initialize')send({id:msg.id,result:{protocolVersion:1}});
  if(msg.method!=='authenticate')return;
+ if(mode==='lost-auth-reply')process.exit(19);
  if(mode==='invalid')return send({id:msg.id,error:{message:'invalid_grant'}});
  if(mode==='unchanged-usage-failure')return send({id:msg.id,result:{}});
  if(fs.existsSync(file)&&mode!=='login-after-authenticate') {
@@ -103,6 +105,7 @@ rl.on('close',()=>clearInterval(poll));
 `);
 fs.chmodSync(binary, 0o700);
 atomicWrite(path.join(root, '.gemini/probe'), 'current-login-must-not-be-read');
+atomicWrite(path.join(root, '.agent-switcher/probe'), 'private-pool-must-not-be-read');
 fs.writeFileSync(behaviorFile, 'normal');
 // Runtime capabilities are captured when the shared agent is constructed.
 // Install the fixture first so neither a missing nor an older host app selects the adapter.
@@ -535,8 +538,51 @@ test('rotation survives usage failure; stale completion never overwrites a newer
   assert.equal(afterAuth.temporaryDirectory,undefined);
   // The real CLI can open the login flow after a failed token exchange without reporting invalid_grant.
   fs.writeFileSync(behaviorFile,'login-after-authenticate');
-  await assert.rejects(agent.queryCredential(original), /无法确认上次续期的结果/);
-  await assert.rejects(agent.queryCredential(original), error => error.diagnostic === 'recovery-writer');
+  for (let i = 0; i < 2; i++) {
+    const result = await agent.queryCredential(original);
+    assert.equal(result.status.state, 'error');
+    assert.match(result.status.extra, /请求重新登录/);
+    assert.equal(result.temporaryDirectory, undefined);
+    assert.equal(result.status.authFailure, undefined);
+  }
+});
+
+test('lost authentication reply releases the directory and allows export, switching and a normal retry', { skip: process.platform !== 'darwin' }, async t => {
+  const name = 'lost-reply', original = token('lost@example.test'), previous = live;
+  const file = agent.authFiles[0], currentName = 'previous-login';
+  atomicWrite(path.join(profileDir('agy', name), file), original);
+  atomicWrite(path.join(profileDir('agy', currentName), file), previous);
+  t.after(() => {
+    live = previous;
+    for (const profile of [name, currentName]) fs.rmSync(profileDir('agy', profile), { recursive: true, force: true });
+  });
+  t.mock.method(require('../dist/clients'), 'runningClients', async () => []);
+  t.mock.method(native, 'sharedAntigravitySessions', async () => []);
+  const temp = require('../dist/temporary-credentials'), create = temp.createTemporaryCredentials;
+  const made = t.mock.method(temp, 'createTemporaryCredentials', create);
+  fs.writeFileSync(behaviorFile, 'lost-auth-reply');
+  const failed = await refreshAccount(agent, name, true);
+  assert.equal(failed.state, 'error');
+  assert.equal(failed.authFailure, undefined);
+  assert.match(failed.extra, /官方 CLI 未完成登录/);
+  const [attempt] = made.mock.calls;
+  assert.ok(attempt);
+  assert.equal(fs.existsSync(attempt.result), false);
+  assert.equal(path.dirname(path.dirname(attempt.result)), os.tmpdir());
+  assert.deepEqual(readCredentialFile(path.join(profileDir('agy', name), file)), original);
+
+  const { exportBackup, parseBackup } = require('../dist/backup');
+  const archive = await parseBackup(await exportBackup([{ agent: 'agy', profile: name }], 'sample-pass'), 'sample-pass');
+  assert.deepEqual(archive.groups.get('agy/' + name).get(file), original);
+  const { useAccount } = require('../dist/accounts');
+  await useAccount(agent, name);
+  assert.deepEqual(live, original);
+  await useAccount(agent, currentName);
+  fs.writeFileSync(behaviorFile, 'normal');
+  const clock = Date.now, interval = require('../dist/quota-refresh').MIN_REFRESH_INTERVAL_MS;
+  t.mock.method(Date, 'now', () => clock() + interval + 1);
+  const retry = await refreshAccount(agent, name, true);
+  assert.equal(retry.state, 'ok', retry.extra);
 });
 
 test('isolated official login can be canceled, saved, and used to update only the intended account', {skip:process.platform!=='darwin'}, async () => {

@@ -8,7 +8,7 @@ let lastAgentTab = 'codex';
 let agentsData = [];
 // Start local-only until the user's saved refresh preference is available.
 let settings = { showResetTimes: true, openPrivateLogin: true, liveRefreshInterval: 'manual', spareRefreshInterval: 'manual' };
-let appUpdateState = { currentVersion: '', status: 'idle', autoCheck: true };
+let appUpdateState = { currentVersion: '', status: 'idle', autoCheck: true, autoDownload: true };
 let appUpdateRevision = 0, appUpdateFeedback = '', appUpdateFeedbackError = false;
 const appUpdatePending = new Set();
 let accountLayout = readLayout('accountLayout', 'cards') === 'rows' ? 'rows' : 'cards';
@@ -193,7 +193,11 @@ function platformOptions(list, selected) {
 function selectedAddPlatform() { return $('modalPlatformSelect')?.querySelector('input:checked')?.value; }
 function pendingAppUpdate(state = appUpdateState) {
   if (state?.status === 'downloaded') return 'downloaded';
+  if (state?.status === 'error' && state?.errorStage === 'download' && state?.release?.downloadable) return 'error';
   return ['available', 'downloading', 'verifying'].includes(state?.status) ? 'available' : '';
+}
+function updateBadgeText(kind) {
+  return kind === 'downloaded' ? '待安装' : kind === 'error' ? '下载失败' : kind ? '有新版' : '';
 }
 function syncSettingsUpdateBadge() {
   const button = $('utilitySettings'), badge = $('settingsUpdateBadge');
@@ -203,12 +207,13 @@ function syncSettingsUpdateBadge() {
   const version = rawVersion ? (rawVersion.startsWith('v') ? rawVersion : `v${rawVersion}`) : '';
   const label = currentTab === 'settings' ? '返回账号' : !kind ? '设置'
     : kind === 'downloaded' ? `设置 · 新版本${version ? ` ${version}` : ''} 待安装`
+    : kind === 'error' ? `设置 · 新版本${version ? ` ${version}` : ''} 下载失败`
     : `设置 · 发现新版本${version ? ` ${version}` : ''}`;
   button.title = label;
   button.setAttribute('aria-label', label);
   if (kind) button.dataset.updateState = kind; else delete button.dataset.updateState;
   badge.hidden = !kind;
-  badge.textContent = kind === 'downloaded' ? '待安装' : kind ? '有新版' : '';
+  badge.textContent = updateBadgeText(kind);
   if (kind) badge.dataset.state = kind; else delete badge.dataset.state;
 }
 function selectTab(id, _profile, trigger) {
@@ -671,7 +676,7 @@ function renderSettings() {
       <div id="appUpdateNotes" class="app-update-notes" role="region" aria-label="更新说明" hidden><p></p></div>
       <p id="appUpdateMessage" class="app-update-hint" role="status" hidden></p>
       <p id="appUpdateInstallHint" class="app-update-hint" hidden></p>
-      <div class="app-update-footer"><label class="app-update-auto"><input id="autoCheckUpdates" type="checkbox">自动检查新版</label><div class="app-update-actions">
+      <div class="app-update-footer"><div class="app-update-toggles"><label class="app-update-auto"><input id="autoCheckUpdates" type="checkbox">自动检查新版</label><label class="app-update-auto"><input id="autoDownloadUpdates" type="checkbox">自动下载更新</label></div><div class="app-update-actions">
         <button class="btn btn-sm" data-action="exportDiagnostics">导出故障报告</button><button class="btn btn-sm app-update-project" data-action="appUpdate" data-update-action="project">${icon('github')}<span>GitHub</span></button>
       </div></div>
     </div></section></div>`;
@@ -694,7 +699,7 @@ function updateAppUpdatePanel() {
   if (updateKind) panel.dataset.updateState = updateKind; else delete panel.dataset.updateState;
   if (panelBadge) {
     panelBadge.hidden = !updateKind;
-    panelBadge.textContent = updateKind === 'downloaded' ? '待安装' : updateKind ? '有新版' : '';
+    panelBadge.textContent = updateBadgeText(updateKind);
     if (updateKind) panelBadge.dataset.state = updateKind; else delete panelBadge.dataset.state;
   }
   const busy = ['checking', 'downloading', 'verifying'].includes(state.status);
@@ -702,7 +707,7 @@ function updateAppUpdatePanel() {
   const available = !!release?.downloadable && ['available', 'error'].includes(state.status);
   const downloadFailed = state.status === 'error' && state.errorStage === 'download';
   const checkFailed = state.status === 'error' && !downloadFailed;
-  const size = release?.size ? ` · ${Math.round(release.size / 1048576)} MB` : '';
+  const size = release?.size ? (release.size < 1048576 ? ` · ${Math.max(1, Math.round(release.size / 1024))} KB` : ` · ${Math.round(release.size / 1048576)} MB`) : '';
   const labels = { idle: '尚未检查新版', checking: '正在检查新版…', available: `新版 ${release?.version || ''}${size}`, current: '当前已是最新版本', unavailable: '暂未取得可用版本', error: '更新暂不可用', downloading: typeof state.progress === 'number' ? `正在下载 · ${Math.floor(state.progress)}%` : '准备下载…', verifying: '正在校验安装包…', downloaded: `${release?.version || ''} 安装包已下载` };
   $('appUpdateVersion').textContent = state.currentVersion || '正在读取版本…';
   $('appUpdateStatus').textContent = labels[state.status] || labels.unavailable;
@@ -710,7 +715,7 @@ function updateAppUpdatePanel() {
   $('appUpdateMessage').textContent = message === labels[state.status] ? '' : message;
   $('appUpdateMessage').hidden = !$('appUpdateMessage').textContent;
   $('appUpdateMessage').classList.toggle('app-update-error', appUpdateFeedbackError || state.status === 'error');
-  const canShowNotes = !!release?.notes?.trim() && ['available', 'checking', 'error'].includes(state.status);
+  const canShowNotes = !!release?.notes?.trim() && ['available', 'checking', 'error', 'downloaded'].includes(state.status);
   const notes = $('appUpdateNotes'), toggle = panel.querySelector('[data-update-action="notes"]');
   if (notes.dataset.version !== (release?.version || '') || !canShowNotes) notes.hidden = true;
   notes.dataset.version = release?.version || '';
@@ -736,6 +741,8 @@ function updateAppUpdatePanel() {
   $('appUpdateInstallHint').textContent = manualInstall ? '将 AgentSwitcher 拖入「应用程序」替换，再重新打开。' : '';
   $('autoCheckUpdates').checked = state.autoCheck;
   $('autoCheckUpdates').disabled = appUpdatePending.has('auto');
+  $('autoDownloadUpdates').checked = state.autoDownload !== false;
+  $('autoDownloadUpdates').disabled = !state.autoCheck || appUpdatePending.has('auto') || appUpdatePending.has('autoDownload');
   if (focused?.hidden && panel.contains(focused)) panel.querySelector('.app-update-actions button:not([hidden]):not(:disabled)')?.focus();
 }
 async function handleAppUpdateAction(action, value) {
@@ -744,6 +751,7 @@ async function handleAppUpdateAction(action, value) {
     check: () => window.api.checkAppUpdates(), download: () => window.api.downloadAppUpdate(),
     cancel: () => window.api.cancelAppUpdate(), install: () => window.api.installAppUpdate(),
     auto: () => window.api.setAutoUpdateCheck(value),
+    autoDownload: () => window.api.setAutoUpdateDownload(value),
     project: () => window.api.openProjectPage(),
   };
   if (!requests[action] || appUpdatePending.has(action)) return;
@@ -1984,6 +1992,7 @@ document.addEventListener('input', event => {
 });
 document.addEventListener('change', async event => {
   if (event.target.id === 'autoCheckUpdates') { await handleAppUpdateAction('auto', event.target.checked); return; }
+  if (event.target.id === 'autoDownloadUpdates') { await handleAppUpdateAction('autoDownload', event.target.checked); return; }
   if(event.target.matches('[data-delete-logout]')) {
     const dialog=event.target.closest('[data-account-details]');
     if(dialog){dialog.deleteLogout=event.target.checked;updateAccountDetails();dialog.querySelector('[data-delete-logout]')?.focus();}

@@ -16,7 +16,7 @@ import { discardSupersededQuota, PendingQuotaConflict, ConsumedCodexRotation, re
 import { MIN_REFRESH_INTERVAL_MS, refreshPeriodMs, quotaRefreshTimes, spareQuotaActivity } from './quota-refresh';
 import { readRefreshIntervals } from './settings';
 import { credentialState, credentialStateFromFiles, credentialOrder, snapshotForCredentials, CredentialChangedError, QuotaBearerRejected, LiveWriteDeferred } from './credential-state';
-import { assertCredentialWriteReady } from './credential-vault';
+import { assertCredentialWriteReady, withCredentialWriteScope } from './credential-vault';
 import { resultDiagnostic, stepDiagnostic } from './diagnostics';
 
 export const ALL_AGENTS: BaseAgent[] = [codexAgent, antigravityAgent];
@@ -499,11 +499,14 @@ async function syncCopies(
       writes.push({ name, revision: targetState.revision });
     }
   }
-  for (const { name, revision } of writes) {
-    if (credentialState(agent, source).revision !== sourceState.revision ||
-        credentialState(agent, profileDir(agent.id, name)).revision !== revision) throw new CredentialChangedError();
-    await agent.save(name, source, files);
-  }
+  if (!writes.length) return;
+  withCredentialWriteScope(() => {
+    for (const { name, revision } of writes) {
+      if (credentialState(agent, source).revision !== sourceState.revision ||
+          credentialState(agent, profileDir(agent.id, name)).revision !== revision) throw new CredentialChangedError();
+      agent.saveCredentials(name, source, files);
+    }
+  });
 }
 
 export async function saveAccount(agent: BaseAgent, name: string, validateLogin?: () => void): Promise<{ ok: true; files: string[]; warnings: string[]; profile?: string; updated?: boolean }> {

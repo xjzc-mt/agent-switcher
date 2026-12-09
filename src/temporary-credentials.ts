@@ -1,4 +1,4 @@
-import { replacePrivateFile } from './private-files';
+import { hasUnsafeParent, replacePrivateFile } from './private-files';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -7,8 +7,7 @@ import { promisify } from 'util';
 import { execFile, execFileSync, type ChildProcess } from 'child_process';
 import { earlierWindowsBoot, windowsBoot } from './windows-processes';
 import { createPrivateWindowsQuotaDirectory, trustedWindowsQuotaDirectory } from './antigravity-windows';
-import { encodeCredentialFile, verifyCredentialWrite } from './credential-vault';
-import { atomicWrite, ensureDir, readBuffer, syncPath } from './utils';
+import { atomicWrite, readBuffer } from './utils';
 import { processProbeError, stepDiagnostic } from './diagnostics';
 
 const run = promisify(execFile);
@@ -45,15 +44,15 @@ function roots() {
   const local = process.platform === 'win32' && process.env.LOCALAPPDATA;
   const candidate = local && path.isAbsolute(local) ? path.join(local, 'AGS-Temp', user.slice(0, 8)) : legacy;
   const current = path.relative(candidate, legacy) ? candidate : legacy;
-  return { temporary: current, legacy, store: path.join(os.homedir(), '.agent-switcher'), quota: current };
+  return { temporary: current, legacy, store: path.join(os.homedir(), '.agent-switcher') };
 }
-function quotaRoots(_prefix?: string): string[] {
+function quotaRoots(prefix?: string): string[] {
   const { temporary, legacy } = roots();
-  return temporary !== legacy ? [temporary, legacy] : [temporary];
+  return prefix === 'ags-agy-quota-' || temporary === legacy ? [temporary] : [temporary, legacy];
 }
-function inaccessibleLegacyQuota(parent: string, _prefix: string, error: unknown): boolean {
+function inaccessibleLegacyQuota(parent: string, prefix: string, error: unknown): boolean {
   const { temporary, legacy } = roots();
-  return temporary !== legacy && parent === legacy &&
+  return prefix !== 'ags-agy-quota-' && temporary !== legacy && parent === legacy &&
     ['EACCES', 'EPERM', 'ENOENT'].includes((error as NodeJS.ErrnoException).code || '');
 }
 function directoryIsOwned(directory: string): boolean {
@@ -124,11 +123,6 @@ function windowsQuotaReceipt(directory: string, pid: number | undefined): number
     if (['0', '1', '124'].includes(text)) return Number(text);
   } catch { /* An unavailable receipt proves nothing about the job. */ }
 }
-function windowsQuotaNeverStarted(directory: string, owner: Owner): boolean {
-  if (process.platform !== 'win32' || owner.launching || !owner.processes.length) return false;
-  return owner.processes.every(p => !p.group && windowsQuotaReceipt(directory, p.pid) === 124) &&
-    trustedWindowsQuotaDirectory(directory);
-}
 export function confirmWindowsQuotaExit(directory: string, child: ChildProcess, code: number | null): boolean {
   if (code !== 0 && code !== 1 && code !== 124) return false;
   const owner = owned.get(directory);
@@ -191,8 +185,8 @@ export async function sharedCliSessions(local: Set<number>, matches: (command: s
 /** Register ownership before callers can write any credentials. */
 export function createTemporaryCredentials(purpose: Purpose, options: { store?: boolean } = {}): string {
   if (options.store && purpose !== 'import') throw new Error('仅导入暂存目录可位于账号池');
-  const { temporary, store, quota } = roots();
-  const parent = options.store ? store : purpose === 'agy-quota' ? quota : temporary;
+  const { temporary, store } = roots();
+  const parent = options.store ? store : temporary;
   fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
   if (!directoryIsOwned(parent)) throw new Error('临时凭据目录不安全');
   fs.chmodSync(parent, 0o700);
@@ -241,14 +235,9 @@ export function withTemporaryProcess<T extends ChildProcess>(directory: string, 
   const owner = owned.get(directory);
   if (!owner) return launch(); // Also used with externally supplied homes by protocol tests.
   if (readOwner(directory)?.nonce !== owner.nonce) throw new Error('临时凭据目录状态已变化');
-  // Install the crash record before exposing a refresh token even to CLI initialization.
-  if (owner.quotaIdentity && owner.refreshInput && owner.inputDigest) {
-    writeQuotaIntent(quotaIntentFile(owner)!, {
-      name: path.basename(directory), nonce: owner.nonce, inputDigest: owner.inputDigest,
-    }, true);
-  }
   owner.launching = true;
-  writeOwner(directory, owner);
+  try { writeOwner(directory, owner); }
+  catch (error) { owner.launching = false; throw error; }
   let child: T;
   try { child = launch(); }
   catch (error) { owner.launching = false; writeOwner(directory, owner); throw error; }
@@ -272,7 +261,7 @@ function matchingPending(parent: string, prefix: string, input: string, digest?:
       if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === 'ENOENT' || inaccessibleLegacyQuota(parent, prefix, error)) continue;
       throw error;
     }
-    if (record?.pendingCommit && (record.refreshInput === input || (digest && record.recoveryDigest === digest))) {
+    if (record?.pendingCommit && (record.refreshInput === input || (digest && (record.recoveryDigest === digest || record.storedDigest === digest)))) {
       matches.push({ directory, record });
     }
   }
@@ -286,54 +275,73 @@ function quotaDirectoryNames(parent: string, prefix: string, cleanup = false): s
     }
     return fs.readdirSync(parent);
   } catch (error) {
-    // The sealed account-specific intent still gates retries if an obsolete TEMP is no longer mounted or readable.
     if ((error as NodeJS.ErrnoException).code === 'ENOENT' || inaccessibleLegacyQuota(parent, prefix, error)) return [];
     throw error;
   }
 }
 const bytesDigest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
-const outputDigest = (identity: string, bytes: Buffer) => createHash('sha256').update(identity).update('\0').update(bytes).digest('hex');
 const refreshDigest = (prefix: string, identity: string, token: string) =>
   createHash('sha256').update(JSON.stringify([prefix, identity, token])).digest('hex');
 
-type QuotaIntent = { name: string; nonce: string; inputDigest: string; recoveryDigest?: string; storedDigest?: string; output?: string };
-const quotaFilePrefix = (identityHash: string) => '.antigravity-quota-' + identityHash + '-';
-function quotaIntentFile(owner: Owner) {
-  if (!owner.quotaIdentity || !owner.refreshInput) return;
-  if (![owner.quotaIdentity, owner.refreshInput].every(s => /^[0-9a-f]{64}$/.test(s))) throw new PendingQuotaConflict();
-  return path.join(roots().store, quotaFilePrefix(owner.quotaIdentity) + owner.refreshInput);
+const agySeal = '.agy-quota-output';
+export function antigravitySealKind(file: string): string | undefined {
+  if (process.platform !== 'win32' || path.basename(file) !== agySeal) return;
+  const directory = path.dirname(file), name = path.basename(directory);
+  const { temporary: quota } = roots();
+  if (path.dirname(directory) !== quota || !name.startsWith('ags-agy-quota-') || !temporaryName.test(name)) return;
+  if (hasUnsafeParent(file, quota)) throw new Error('额度恢复目录不安全');
+  return name + '/' + agySeal;
 }
-function readQuotaIntent(file: string): QuotaIntent | undefined {
-  const raw = readBuffer(file);
-  if (!raw) return;
-  let intent: QuotaIntent;
-  try { intent = JSON.parse(raw.toString()); } catch { throw new PendingQuotaConflict(); }
-  if (!intent || !temporaryName.test(intent.name) || !intent.name.startsWith('ags-agy-quota-') ||
-      typeof intent.nonce !== 'string' || !/^[0-9a-f]{64}$/.test(intent.inputDigest)) throw new PendingQuotaConflict();
-  return intent;
+
+export function antigravitySealFiles(): string[] {
+  if (process.platform !== 'win32') return [];
+  const { temporary: quota } = roots();
+  return quotaDirectoryNames(quota, 'ags-agy-quota-', true).flatMap(name => {
+    const file = path.join(quota, name, agySeal);
+    return name.startsWith('ags-agy-quota-') && temporaryName.test(name) && checkedDirectoryIfPresent(path.dirname(file)) &&
+      fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() ? [file] : [];
+  });
 }
-function writeQuotaIntent(file: string, intent: QuotaIntent, create = false) {
-  const bytes = Buffer.from(JSON.stringify(intent));
-  if (!create) { atomicWrite(file, bytes); return; }
-  ensureDir(path.dirname(file));
-  const encrypted = encodeCredentialFile(file, bytes);
-  const staging = file + '.' + randomUUID() + '.tmp';
-  try {
-    fs.writeFileSync(staging, encrypted, { mode: 0o600, flag: 'wx', flush: true });
-    verifyCredentialWrite(file, fs.readFileSync(staging), bytes);
-    fs.linkSync(staging, file);
-    if (process.platform !== 'win32') syncPath(path.dirname(file));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new PendingQuotaConflict();
+
+function checkedDirectoryIfPresent(directory: string): boolean {
+  try { return checkedDirectory(directory); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
     throw error;
-  } finally { fs.rmSync(staging, { force: true }); }
+  }
 }
-function finishQuotaIntent(file: string, nonce: string) {
-  const intent = readQuotaIntent(file);
-  if (!intent) return;
-  if (intent.nonce !== nonce) throw new PendingQuotaConflict();
-  fs.unlinkSync(file);
-  if (process.platform !== 'win32') syncPath(path.dirname(file));
+
+export function antigravityQuotaTokenPath(directory: string): string {
+  return path.join(directory, ...(process.platform === 'win32' ? ['cli-home'] : []), '.gemini/antigravity-cli/antigravity-oauth-token');
+}
+
+function readAntigravityOutput(directory: string, record: Owner): Buffer | undefined {
+  const file = antigravityQuotaTokenPath(directory);
+  if (process.platform === 'win32') {
+    if (!trustedWindowsQuotaDirectory(directory)) throw new PendingQuotaConflict();
+    const sealed = readBuffer(path.join(directory, agySeal));
+    if (sealed) return sealed;
+    // A persisted receipt also covers a parent crash between Job exit and sealing.
+    if (record.processes.some(p => windowsQuotaReceipt(directory, p.pid) === undefined)) {
+      throw new PendingQuotaConflict(true, 'recovery-owner-unknown');
+    }
+  }
+  const checkOwner = process.platform !== 'win32';
+  if (hasUnsafeParent(file, roots().temporary, checkOwner)) throw new PendingQuotaConflict();
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024 * 1024 ||
+        (checkOwner && (stat.uid !== process.getuid!() || (stat.mode & 0o022)))) throw new PendingQuotaConflict();
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+    try {
+      const actual = fs.fstatSync(fd);
+      if (!actual.isFile() || actual.dev !== stat.dev || actual.ino !== stat.ino) throw new PendingQuotaConflict();
+      return fs.readFileSync(fd);
+    } finally { fs.closeSync(fd); }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
 }
 
 export class PendingQuotaConflict extends Error {
@@ -404,128 +412,63 @@ export function pendingCodexQuota(identity: string, token: string, original: Buf
   });
 }
 
-/** Only the account refresh lock holder may reconcile a stopped query. The caller commits under the pool lock. */
+/** Only the account refresh lock holder may reconcile a stopped query. */
 export function pendingAntigravityQuota(identity: string, refreshToken: string, original: Buffer, preview = false) {
-  const anonymous = bytesDigest(Buffer.from(refreshToken));
-  if (anonymous !== identity) {
-    // An anonymous query can gain an email while retaining its grant. Its sealed intent still uses the old key.
-    const key = quotaFilePrefix(bytesDigest(Buffer.from(anonymous))) + refreshDigest('ags-agy-quota-', anonymous, refreshToken);
-    if (fs.lstatSync(path.join(roots().store, key), { throwIfNoEntry: false })) {
-      if (pendingForIdentity(identity, refreshToken, original, true)) throw new PendingQuotaConflict();
-      return pendingForIdentity(anonymous, refreshToken, original, preview);
-    }
-  }
-  return pendingForIdentity(identity, refreshToken, original, preview);
-}
-
-function pendingForIdentity(identity: string, refreshToken: string, original: Buffer, preview: boolean) {
-  const prefix = 'ags-agy-quota-', digest = outputDigest(identity, original);
-  const { quota, store } = roots(), input = refreshDigest(prefix, identity, refreshToken);
-  const matches = quotaRoots(prefix).flatMap(parent => matchingPending(parent, prefix, input, digest));
-  const intentPrefix = quotaFilePrefix(bytesDigest(Buffer.from(identity)));
-  const matchesGrant = (stored: string | undefined, token?: string) => !!token && refreshDigest(prefix, identity, token) === stored;
-  let persisted: { file: string; intent: QuotaIntent } | undefined;
-  for (const name of fs.existsSync(store) ? fs.readdirSync(store) : []) {
-    if (!name.startsWith(intentPrefix) || !/^[0-9a-f]{64}$/.test(name.slice(intentPrefix.length))) continue;
-    const sameInput = name === intentPrefix + input;
-    const file = path.join(store, name);
-    let intent: QuotaIntent | undefined;
-    try { intent = readQuotaIntent(file); }
-    catch (error) {
-      if (!sameInput) continue;
-      if (!(error instanceof PendingQuotaConflict)) stepDiagnostic('storage-unavailable');
-      throw error;
-    }
-    if (!intent || (!sameInput && intent.recoveryDigest !== digest && intent.storedDigest !== digest)) continue;
-    if (persisted) throw new PendingQuotaConflict();
-    persisted = { file, intent };
-  }
-  if (persisted && !matches.length) {
-    // The OS may have reclaimed the CLI home. Only our authenticated, drained output can replace it.
-    const { intent, file } = persisted;
-    const directory = path.join(quota, intent.name);
-    const recordedGrant = path.basename(file).slice(intentPrefix.length);
-    const alreadyStored = intent.recoveryDigest === digest || intent.storedDigest === digest;
-    const savedOutput = intent.output ? Buffer.from(intent.output, 'base64') : alreadyStored ? original : undefined;
-    if (!savedOutput) throw new PendingQuotaConflict(true, 'recovery-missing');
-    if (outputDigest(identity, savedOutput) !== intent.recoveryDigest) throw new PendingQuotaConflict();
-    function checkOutput(bytes: Buffer | undefined) {
-      if (!bytes || !bytes.equals(savedOutput!)) throw new PendingQuotaConflict();
-    }
-    return { directory, savedOutput, alreadyStored, launched: true, exactInput: intent.inputDigest === bytesDigest(original),
-      matchesInput: (bytes: Buffer, token?: string) => intent.inputDigest === bytesDigest(bytes) || matchesGrant(recordedGrant, token),
-      checkOutput, beforeStore(bytes: Buffer, raw = bytes) {
-        checkOutput(raw);
-        const current = readQuotaIntent(file);
-        if (current?.nonce !== intent.nonce || current.recoveryDigest !== intent.recoveryDigest) throw new PendingQuotaConflict();
-        if (!raw.equals(bytes)) writeQuotaIntent(file, { ...current, storedDigest: outputDigest(identity, bytes) });
-      }, finish: () => finishQuotaIntent(file, intent.nonce) };
-  }
+  const prefix = 'ags-agy-quota-', digest = bytesDigest(original);
+  const input = refreshDigest(prefix, identity, refreshToken);
+  const matches = matchingPending(roots().temporary, prefix, input, digest);
   if (!matches.length) return;
+  if (matches.length !== 1) throw new PendingQuotaConflict();
   const { directory, record } = matches[0];
-  const unavailable = new PendingQuotaConflict();
-  if (matches.length !== 1) throw unavailable;
-  if (persisted && (persisted.intent.nonce !== record.nonce || persisted.intent.name !== path.basename(directory))) throw unavailable;
-  // A crash may occur after the supervisor's proof but before the parent records its close event.
-  // Code 124 proves the official CLI never started. A drained error from a running CLI cannot prove this.
-  if (persisted && !persisted.intent.recoveryDigest && !record.recoveryDigest && persisted.intent.inputDigest === record.inputDigest &&
-      windowsQuotaNeverStarted(directory, record) && quotaIntentFile(record) === persisted.file &&
-      (!ownerStillRunning(record) || owned.get(directory)?.nonce === record.nonce)) {
-    if (preview) return;
-    if (JSON.stringify(readOwner(directory)) !== JSON.stringify(record)) throw unavailable;
-    for (const p of record.processes) p.jobDrained = true;
-    writeOwner(directory, record); owned.set(directory, record);
-    recordAntigravityQuotaOutput(directory, identity, original);
-    if (!releaseTemporaryCredentials(directory)) throw unavailable;
-    return;
-  }
-  // The identity lock excludes an active AGS query. Leftover PIDs (including a reused
-  // group) cannot prove a writer is finished. Preserve its files and allow a new login.
-  if (writersRemain(record) || (!persisted?.intent.recoveryDigest && ownerStillRunning(record) && owned.get(directory)?.nonce !== record.nonce)) {
+  if (writersRemain(record, directory) || (ownerStillRunning(record) && owned.get(directory)?.nonce !== record.nonce)) {
     throw new PendingQuotaConflict(true, 'recovery-owner-unknown');
   }
-  const alreadyStored = [record.recoveryDigest, record.storedDigest, persisted?.intent.recoveryDigest, persisted?.intent.storedDigest].includes(digest);
-  function checkOwner() {
-    const current = readOwner(directory);
-    if (!current || JSON.stringify(current) !== JSON.stringify(record) || writersRemain(current)) throw unavailable;
-  }
-  return {
-    directory, savedOutput: persisted?.intent.output ? Buffer.from(persisted.intent.output, 'base64') : undefined,
-    launched: !!persisted || record.processes.length > 0, alreadyStored, exactInput: record.inputDigest === bytesDigest(original),
-    matchesInput: (bytes: Buffer, token?: string) => record.inputDigest === bytesDigest(bytes) || matchesGrant(record.refreshInput, token),
-    checkOutput(bytes: Buffer | undefined) {
-      const expected = persisted?.intent.recoveryDigest ?? record.recoveryDigest;
-      if (expected && !bytes) throw new PendingQuotaConflict(true, 'recovery-missing');
-      if (expected && bytes && expected !== outputDigest(identity, bytes)) throw unavailable;
-    },
-    beforeStore(bytes: Buffer, raw = bytes) {
-      checkOwner();
-      record.inputDigest ??= bytesDigest(original);
-      record.recoveryDigest = outputDigest(identity, raw);
-      record.storedDigest = raw.equals(bytes) ? undefined : outputDigest(identity, bytes);
-      if (persisted?.intent.recoveryDigest !== record.recoveryDigest || persisted?.intent.storedDigest !== record.storedDigest) {
-        record.quotaIdentity = bytesDigest(Buffer.from(identity));
-        const file = quotaIntentFile(record)!;
-        const intent: QuotaIntent = { name: path.basename(directory), nonce: record.nonce, inputDigest: record.inputDigest,
-          recoveryDigest: record.recoveryDigest, storedDigest: record.storedDigest, output: raw.toString('base64') };
-        writeQuotaIntent(file, intent, !persisted);
-        persisted = { file, intent };
-      }
-      writeOwner(directory, record);
-    },
-    finish() {
-      checkOwner();
-      owned.set(directory, record);
-      if (!releaseTemporaryCredentials(directory)) throw unavailable;
-      if (persisted && !record.quotaIdentity) finishQuotaIntent(persisted.file, record.nonce);
-    },
+  const check = () => {
+    if (JSON.stringify(readOwner(directory)) !== JSON.stringify(record) || writersRemain(record, directory)) throw new PendingQuotaConflict();
   };
+  const finish = () => {
+    check();
+    owned.set(directory, record);
+    if (!releaseTemporaryCredentials(directory)) throw new PendingQuotaConflict();
+  };
+  const output = readAntigravityOutput(directory, record);
+  const rawDigest = output && bytesDigest(output);
+  if (record.recoveryDigest && record.recoveryDigest !== rawDigest) throw new PendingQuotaConflict(true, output ? 'recovery-conflict' : 'recovery-missing');
+  if (!record.recoveryDigest && (!output || rawDigest === (record.inputDigest ?? digest))) {
+    if (!preview) finish();
+    return;
+  }
+  const alreadyStored = Boolean(record.recoveryDigest && (record.recoveryDigest === digest || record.storedDigest === digest));
+  if (!output || (!alreadyStored && record.inputDigest !== digest)) throw new PendingQuotaConflict();
+  return {
+    output, alreadyStored,
+    matchesInput: (bytes: Buffer, token?: string) => record.inputDigest === bytesDigest(bytes) ||
+      (!!token && record.refreshInput === refreshDigest(prefix, identity, token)),
+    beforeStore(bytes: Buffer) {
+      check();
+      sealAntigravityOutput(directory, record, output, bytes);
+    },
+    finish,
+  };
+}
+
+function sealAntigravityOutput(directory: string, record: Owner, output: Buffer, stored: Buffer): void {
+  const seal = path.join(directory, agySeal);
+  if (process.platform === 'win32' && !fs.existsSync(seal)) {
+    atomicWrite(seal, output);
+    const raw = antigravityQuotaTokenPath(directory);
+    if (hasUnsafeParent(raw, path.dirname(directory))) throw new PendingQuotaConflict();
+    fs.rmSync(raw, { force: true });
+  }
+  record.recoveryDigest = bytesDigest(output);
+  record.storedDigest = output.equals(stored) ? undefined : bytesDigest(stored);
+  writeOwner(directory, record);
+  owned.set(directory, record);
 }
 
 /** A trusted replacement or final removal holds the identity and store locks.
  * Earlier releases only recorded a hash of the old grant in the temporary home. */
 export function discardSupersededQuota(agent: string, identity: string, oldTokens: (string | undefined)[], replacing: boolean, currentToken?: string) {
-  const { store } = roots();
   const prefix = agent === 'agy' ? 'ags-agy-quota-' : 'ags-quota-';
   const identityHash = bytesDigest(Buffer.from(identity));
   const inputs = new Set(oldTokens.filter((token): token is string => !!token && token !== currentToken)
@@ -540,28 +483,12 @@ export function discardSupersededQuota(agent: string, identity: string, oldToken
       try {
         const owner = readOwner(directory);
         if (!owner?.pendingCommit || (owner.quotaIdentity && owner.quotaIdentity !== identityHash) ||
-            !superseded(owner.refreshInput, owner.quotaIdentity === identityHash) || writersRemain(owner) ||
+            !superseded(owner.refreshInput, owner.quotaIdentity === identityHash) || writersRemain(owner, directory) ||
             (ownerStillRunning(owner) && owned.get(directory)?.nonce !== owner.nonce)) continue;
-        const file = quotaIntentFile(owner), intent = file && readQuotaIntent(file);
-        if (intent && (intent.nonce !== owner.nonce || intent.name !== name)) continue;
         owned.set(directory, owner);
         releaseTemporaryCredentials(directory);
       } catch { /* Unknown ownership or storage failure preserves the only recovery copy. */ }
     }
-  }
-  if (agent !== 'agy' || !fs.existsSync(store)) return;
-  const filePrefix = quotaFilePrefix(identityHash);
-  for (const name of fs.readdirSync(store)) {
-    if (!name.startsWith(filePrefix)) continue;
-    const input = name.slice(filePrefix.length);
-    if (!/^[0-9a-f]{64}$/.test(input) || !superseded(input, true)) continue;
-    const file = path.join(store, name);
-    try {
-      const intent = readQuotaIntent(file);
-      // Without the owner directory, only an authenticated, drained output proves completion.
-      if (intent?.recoveryDigest && parents.every(parent => !fs.lstatSync(path.join(parent, intent.name), { throwIfNoEntry: false })))
-        finishQuotaIntent(file, intent.nonce);
-    } catch { /* Ambiguous ownership must survive this cleanup. */ }
   }
 }
 
@@ -579,11 +506,7 @@ export function markTemporaryCredentialsPending(directory: string, identity?: st
       throw error;
     }
     if (verification) owner.verification = true;
-    if (original && prefix === 'ags-agy-quota-') {
-      const quotaIdentity = bytesDigest(Buffer.from(identity));
-      if (fs.lstatSync(path.join(roots().store, quotaFilePrefix(quotaIdentity) + input), { throwIfNoEntry: false })) throw new PendingQuotaConflict();
-      owner.quotaIdentity = quotaIdentity;
-    }
+    if (original && prefix === 'ags-agy-quota-') owner.quotaIdentity = bytesDigest(Buffer.from(identity));
     owner.refreshInput = input;
     if (original) owner.inputDigest = bytesDigest(original);
   }
@@ -591,28 +514,19 @@ export function markTemporaryCredentialsPending(directory: string, identity?: st
   writeOwner(directory, owner);
 }
 
-/** A later restart can match a verified pool write even after its refresh token changed. */
-export function recordAntigravityQuotaOutput(directory: string, identity: string, bytes: Buffer | null, stored = bytes): void {
+/** Do not inspect or seal any output while a descendant can still write it. */
+export function readDrainedAntigravityQuota(directory: string): Buffer | undefined {
   const record = readOwner(directory);
   if (!record?.pendingCommit || owned.get(directory)?.nonce !== record.nonce) throw new PendingQuotaConflict();
-  if (writersRemain(record)) throw new PendingQuotaConflict(false);
-  if (!bytes) {
-    if (record.processes.length) throw new PendingQuotaConflict(true, 'recovery-missing');
-    return;
-  }
-  record.recoveryDigest = outputDigest(identity, bytes);
-  record.storedDigest = stored && !stored.equals(bytes) ? outputDigest(identity, stored) : undefined;
-  const file = quotaIntentFile(record);
-  if (file) {
-    const intent = readQuotaIntent(file);
-    // Failures proven to occur before process creation have no outstanding authorization request.
-    if (!intent && !record.processes.length) return;
-    if (!intent || intent.nonce !== record.nonce) throw new PendingQuotaConflict();
-    writeQuotaIntent(file, { ...intent, recoveryDigest: record.recoveryDigest, storedDigest: record.storedDigest,
-      output: bytesDigest(bytes) === intent.inputDigest ? undefined : bytes.toString('base64') });
-  }
-  writeOwner(directory, record);
-  owned.set(directory, record);
+  if (writersRemain(record, directory)) throw new PendingQuotaConflict(false);
+  return readAntigravityOutput(directory, record);
+}
+
+export function recordAntigravityQuotaOutput(directory: string, output: Buffer, stored = output): void {
+  const record = readOwner(directory);
+  if (!record?.pendingCommit || owned.get(directory)?.nonce !== record.nonce) throw new PendingQuotaConflict();
+  if (writersRemain(record, directory)) throw new PendingQuotaConflict(false);
+  sealAntigravityOutput(directory, record, output, stored);
 }
 
 /** A locally plausible token pair must never override an explicit identity rejection from the service. */
@@ -640,13 +554,11 @@ export function releaseTemporaryCredentials(directory: string): boolean {
   try {
     const owner = owned.get(directory);
     if (!owner || readOwner(directory)?.nonce !== owner.nonce) return false;
-    const file = quotaIntentFile(owner);
-    if ((file || (owner.pendingCommit && process.platform !== 'win32')) && writersRemain(owner, directory)) return false;
+    if (owner.pendingCommit && writersRemain(owner, directory)) return false;
     const released = { ...owner, pendingCommit: false };
     writeOwner(directory, released);
     owned.set(directory, released);
     if (!removeTemporaryCredentials(directory)) return false;
-    if (file) finishQuotaIntent(file, owner.nonce);
     return true;
   } catch { return false; }
 }
@@ -675,10 +587,11 @@ export function removeTemporaryCredentials(directory: string): boolean {
 /** Unknown legacy directories and live/reused PIDs are deliberately never reclaimed. */
 export function reapTemporaryCredentials(): { removed: string[]; retained: string[] } {
   const result = { removed: [] as string[], retained: [] as string[] };
-  const { store } = roots();
+  const { temporary, store } = roots();
   for (const parent of [...quotaRoots(), store]) {
-    const entries = quotaDirectoryNames(parent, 'ags-agy-quota-', true);
-    const names = entries.filter(name => parent === store ? importName.test(name) : temporaryName.test(name));
+    const entries = quotaDirectoryNames(parent, 'ags-quota-', true);
+    const names = entries.filter(name => parent === store ? importName.test(name) :
+      temporaryName.test(name) && (parent === temporary || !name.startsWith('ags-agy-quota-')));
     for (const name of names) {
       const directory = path.join(parent, name);
       try {

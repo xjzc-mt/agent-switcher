@@ -45,8 +45,40 @@ async function build(sign) {
   } finally { fs.rmSync(stage, { recursive: true, force: true }); }
 }
 
+function computeRuntimeMeta(projectRoot = root) {
+  const pkg = JSON.parse(fs.readFileSync(path.join(projectRoot, 'package.json'), 'utf8'));
+  let electron = '';
+  try { electron = JSON.parse(fs.readFileSync(path.join(projectRoot, 'node_modules', 'electron', 'package.json'), 'utf8')).version; }
+  catch {
+    const lock = JSON.parse(fs.readFileSync(path.join(projectRoot, 'package-lock.json'), 'utf8'));
+    electron = lock.packages?.['node_modules/electron']?.version || '';
+  }
+  if (!electron) throw new Error('无法确定当前锁定的 Electron 运行时版本');
+  const buildCfg = pkg.build || {};
+  const iconSha256 = hash(fs.readFileSync(path.join(projectRoot, 'packaging', 'app-icon.png')));
+  const runtimeId = hash(Buffer.from(JSON.stringify([
+    'com.agent-switcher.app/runtime/v1', electron, buildCfg.appId || '', buildCfg.productName || '',
+    buildCfg.electronLanguages || [], buildCfg.mac?.identity ?? null, buildCfg.mac?.category ?? null,
+    buildCfg.win?.asarUnpack ?? null, buildCfg.electronFuses ?? null, iconSha256,
+  ])));
+  return { electron, runtimeId };
+}
+
+function writeRuntimeMeta(projectRoot = root) {
+  const meta = computeRuntimeMeta(projectRoot), dist = path.join(projectRoot, 'dist');
+  fs.mkdirSync(dist, { recursive: true });
+  fs.writeFileSync(path.join(dist, 'runtime-meta.js'), `'use strict';\nmodule.exports = ${JSON.stringify(meta)};\n`);
+  return meta;
+}
+
 exports.compile = compile;
-exports.beforePack = ({ electronPlatformName, packager }) => {
-  if (electronPlatformName === 'win32') return build(file => packager.signIf(file));
+exports.computeRuntimeMeta = computeRuntimeMeta;
+exports.writeRuntimeMeta = writeRuntimeMeta;
+exports.beforePack = async ({ electronPlatformName, packager }) => {
+  writeRuntimeMeta();
+  if (electronPlatformName === 'win32') await build(file => packager.signIf(file));
 };
-if (require.main === module && process.platform === 'win32') build().catch(error => { console.error(error.message); process.exitCode = 1; });
+if (require.main === module) {
+  writeRuntimeMeta();
+  if (process.platform === 'win32') build().catch(error => { console.error(error.message); process.exitCode = 1; });
+}

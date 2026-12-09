@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('api', {
   cancelAppUpdate: () => ipcRenderer.invoke('cancel-app-update'),
   installAppUpdate: () => ipcRenderer.invoke('install-app-update'),
   setAutoUpdateCheck: (enabled: boolean) => ipcRenderer.invoke('set-auto-update-check', enabled),
+  setAutoUpdateDownload: (enabled: boolean) => ipcRenderer.invoke('set-auto-update-download', enabled),
   openProjectPage: () => ipcRenderer.invoke('open-project-page'),
   exportDiagnostics: () => ipcRenderer.invoke('export-diagnostics'),
   onAppUpdateState: (callback: (state: unknown) => void) => {

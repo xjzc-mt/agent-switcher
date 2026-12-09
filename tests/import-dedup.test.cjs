@@ -248,6 +248,7 @@ test('cross-machine .ags archives update a sole matching card in place, skip old
   const recoveryDir = tempCreds.createTemporaryCredentials('agy-quota');
   try {
     tempCreds.markTemporaryCredentialsPending(recoveryDir, 'agy-promote@example.test', 'agy-rt-promote', agyNov1);
+    atomicWrite(require('../dist/antigravity-cli').cliTokenPath(recoveryDir), agyNov15);
     const blocked = await sessions.parseCredentialBatch(agyNov15, 'agy', '正式AGY.json');
     const bk = blocked.items[0].key;
     await assert.rejects(sessions.installCredentialBatch(blocked, [bk], { [bk]: '正式AGY' }), /待写回/);

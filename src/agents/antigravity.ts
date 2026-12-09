@@ -8,6 +8,7 @@ import { windowsAntigravityVersion } from '../windows-desktop';
 import { hasWindowsAntigravityCredential } from '../antigravity-windows';
 import { stepDiagnostic } from '../diagnostics';
 import { CredentialChangedError, LiveWriteDeferred, credentialState, credentialStateFromFiles } from '../credential-state';
+import { withCredentialWriteScope } from '../credential-vault';
 import path from 'path';
 import fs from 'fs';
 import { execFileSync } from 'child_process';
@@ -209,15 +210,20 @@ export class AntigravityAgent extends BaseAgent {
       write: bytes => this.writeCredentials(dir, { [file]: bytes }),
       confirmCopies: (bytes, matchesInput) => {
         // A crash after updating one alias must not strand the consumed input in another.
-        for (const name of listProfiles(this.id)) {
-          const copyDir = profileDir(this.id, name);
-          if (copyDir === dir) continue;
-          let copy: Buffer | null;
-          try { copy = this.readCredentials(copyDir)[file]; } catch { continue; }
-          if (!copy || !matchesInput(copy)) continue;
-          this.writeCredentials(copyDir, { [file]: bytes });
-          if (!this.readCredentials(copyDir)[file]?.equals(bytes)) throw new Error('未能确认账号副本已写回，已保留恢复记录');
-        }
+        const copies = listProfiles(this.id).map(name => profileDir(this.id, name)).filter(copyDir => {
+          if (copyDir === dir) return false;
+          try {
+            const copy = this.readCredentials(copyDir)[file];
+            return !!copy && matchesInput(copy);
+          } catch { return false; }
+        });
+        if (!copies.length) return;
+        withCredentialWriteScope(() => {
+          for (const copyDir of copies) {
+            this.writeCredentials(copyDir, { [file]: bytes });
+            if (!this.readCredentials(copyDir)[file]?.equals(bytes)) throw new Error('未能确认账号副本已写回，已保留恢复记录');
+          }
+        });
       },
     });
   }
