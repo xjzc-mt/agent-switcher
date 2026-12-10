@@ -17,9 +17,7 @@
 
 ```bash
 npm ci
-npm run lint
-npm test
-npm run test:ui
+npm run verify:release
 npm run release:sign -- --sign-key /path/to/offline-private.pem --github-release v0.1.5 --publish
 ```
 

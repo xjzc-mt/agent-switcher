@@ -20,9 +20,11 @@
     "screenshots": "electron scripts/capture-screenshots.cjs",
     "site:build": "node scripts/build-site.cjs",
     "dev": "npm run build && node dist/index.js",
-    "lint": "tsc --noEmit && node --check renderer/app.js && node --check renderer/tray.js && node --check renderer/logos.js && node --check renderer/account-policy.js && node --check renderer/tooltips.js && node --check renderer/refresh-queue.js && node --check renderer/layout.js && node --check renderer/profile-name.js && node --check renderer/token-import.js && node --check scripts/release-checksums.cjs && node --check scripts/size-audit.cjs && node --check scripts/capture-screenshots.cjs && node --check scripts/build-windows-helpers.cjs && node --check scripts/build-update-patch.cjs && node --check scripts/build-site.cjs && node --check site/app.js",
+    "check:js": "node --check renderer/app.js && node --check renderer/tray.js && node --check renderer/logos.js && node --check renderer/account-policy.js && node --check renderer/tooltips.js && node --check renderer/refresh-queue.js && node --check renderer/layout.js && node --check renderer/profile-name.js && node --check renderer/token-import.js && node --check scripts/release-checksums.cjs && node --check scripts/size-audit.cjs && node --check scripts/capture-screenshots.cjs && node --check scripts/build-windows-helpers.cjs && node --check scripts/build-update-patch.cjs && node --check scripts/build-site.cjs && node --check scripts/verify-release.cjs && node --check site/app.js",
+    "lint": "tsc --noEmit && npm run check:js",
     "test": "npm run build && node --test tests/*.test.cjs",
-    "test:ui": "npm run build && electron tests/ui-runner.cjs"
+    "test:ui": "npm run build && electron tests/ui-runner.cjs",
+    "verify:release": "npm run build && npm run check:js && node scripts/verify-release.cjs"
   },
   "keywords": [
     "codex",

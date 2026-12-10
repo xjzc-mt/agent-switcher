@@ -26,12 +26,20 @@ jobs:
         with:
           node-version: '22.12.0'
           cache: npm
+      - name: Cache Electron runtime
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/Library/Caches/electron
+            ~/AppData/Local/electron/Cache
+          key: electron-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            electron-ci-${{ runner.os }}-${{ runner.arch }}-
       - run: npm ci
-      - run: npm run lint
       - if: runner.os == 'macOS'
-        run: npm test
-      - if: runner.os == 'macOS'
-        run: npm run test:ui
+        run: npm run verify:release
+      - if: runner.os == 'Windows'
+        run: npm run lint
       - if: runner.os == 'Windows'
         run: |
           npm run build
