@@ -2,7 +2,7 @@ import { hasPendingAntigravitySwitch } from '../antigravity-switch-recovery';
 import { recoverAntigravityQuota } from '../antigravity-quota-recovery';
 import { agentMetadata } from './metadata';
 import os from 'os';
-import { matchesQuotaIdentity, queryAccessTokenUsage, queryIsolatedUsage, querySharedUsage, AntigravityAccessRejected, AntigravityLoginRequired, antigravityCliGuide, antigravityCliStatus, resolveAntigravityCli } from '../antigravity-cli';
+import { matchesQuotaIdentity, queryAccessTokenPlan, queryAccessTokenUsage, queryIsolatedUsage, querySharedUsage, AntigravityAccessRejected, AntigravityLoginRequired, antigravityCliGuide, antigravityCliStatus, resolveAntigravityCli } from '../antigravity-cli';
 import { runningClients } from '../clients';
 import { windowsAntigravityVersion } from '../windows-desktop';
 import { hasWindowsAntigravityCredential } from '../antigravity-windows';
@@ -90,7 +90,9 @@ export class AntigravityAgent extends BaseAgent {
     if (!this.nativeEnabled) return super.readSwitchableCredentials();
     try { return { files: this.readCredentials() }; }
     catch (error) {
-      if (isRecoverableNativeError(error)) return { files: { [this.authFiles[0]]: null }, corrupted: true };
+      if (isRecoverableNativeError(error) || (error instanceof ConflictingNativeFileLogins && error.differentAccounts)) {
+        return { files: { [this.authFiles[0]]: null }, corrupted: true };
+      }
       throw error;
     }
   }
@@ -111,7 +113,10 @@ export class AntigravityAgent extends BaseAgent {
     if (!this.nativeEnabled) return [];
     let primaryBytes: Buffer | null = null;
     try { primaryBytes = this.readCredentials()[this.authFiles[0]]; }
-    catch (error) { if (requireAllReadable || !isRecoverableNativeError(error)) throw error; }
+    catch (error) {
+      const switchableConflict = error instanceof ConflictingNativeFileLogins && error.differentAccounts;
+      if (!switchableConflict && (requireAllReadable || !isRecoverableNativeError(error))) throw error;
+    }
     return readAuxiliaryNativeLogins(primaryBytes, requireAllReadable).flatMap(({ bytes, source }) => {
       const identity = this.identityFromBytes(bytes);
       return identity ? [{ source, identity, files: { [this.authFiles[0]]: bytes } }] : [];
@@ -136,7 +141,10 @@ export class AntigravityAgent extends BaseAgent {
     if (!this.nativeEnabled) return super.use(name, options);
     const unsupported = this.switchSupport();
     if (unsupported) throw new Error(unsupported);
-    if ((await sharedAntigravitySessions()).length) throw new Error('请先关闭共用认证的 agy 或 IDE 会话');
+    if ((await sharedAntigravitySessions()).length) {
+      stepDiagnostic('shared-session-busy');
+      throw new Error('请先关闭共用认证的 agy 或 IDE 会话');
+    }
     const files = this.credentials(profileDir(this.id, name));
     return this.commitSwitch(files, options, () => {
       const storage = writeNativeToken(files[this.authFiles[0]], {
@@ -305,10 +313,23 @@ export class AntigravityAgent extends BaseAgent {
         status: { available: true, account: identity.email, credentialRevision,
           state: error ? 'error' : 'unverified', extra: error?.message ?? antigravityRenewalHint },
       });
+      const readPlan = (current?: { accessToken: string; expiry?: string }) => options.includePlan && current
+        ? queryAccessTokenPlan(identity.email, current.accessToken, current.expiry).then(
+            plan => ({ plan, checked: true }), () => undefined)
+        : undefined;
+      const withPlan = (base: StatusResult, planResult?: { plan?: string; checked: boolean }): StatusResult => ({
+        ...base,
+        ...(planResult?.plan ? { plan: planResult.plan } : {}),
+        ...(planResult?.checked ? { planCheckedAt: new Date().toISOString() } : {}),
+        credentialRevision,
+      });
       const queryBearer = async (current: NonNullable<typeof bearer>): Promise<CredentialQuery> => {
-        const data = await queryAccessTokenUsage(identity.email, current.accessToken, current.expiry);
+        const [data, planResult] = await Promise.all([
+          queryAccessTokenUsage(identity.email, current.accessToken, current.expiry),
+          readPlan(current),
+        ]);
         if (!current.expiry) stepDiagnostic('access-valid');
-        return { status: { ...quotaFromUsage(data, identity.email), credentialRevision } };
+        return { status: withPlan(quotaFromUsage(data, identity.email), planResult) };
       };
       let rejected: AntigravityAccessRejected | undefined;
       if (bearer) {
@@ -335,7 +356,11 @@ export class AntigravityAgent extends BaseAgent {
         if (!renewed || renewed.accessToken === bearer?.accessToken) return status(rejected ?? new Error('Antigravity 尚未更新当前登录，稍后将重试额度查询。'));
         try { return await queryBearer(renewed); } catch (error) { return status(error as Error); }
       }
-      try { return { status: { ...quotaFromUsage(data ?? {}, identity.email), credentialRevision } }; }
+      try {
+        const base = quotaFromUsage(data ?? {}, identity.email);
+        const planResult = await readPlan(options.includePlan ? findQuotaBearer(parseNativeToken(current)) : undefined);
+        return { status: withPlan(base, planResult) };
+      }
       catch (error) { return status(error as Error); }
     }
     const result = await queryIsolatedUsage(original, identity.id, parsedOriginal.token.refresh_token);
@@ -352,7 +377,7 @@ export class AntigravityAgent extends BaseAgent {
     let status: StatusResult;
     try {
       if (result.error) throw result.error;
-      status = { ...quotaFromUsage(result.data || {}, email), plan: result.plan };
+      status = { ...quotaFromUsage(result.data || {}, email), plan: result.plan, planCheckedAt: new Date().toISOString() };
     } catch (error) {
       const expired = error instanceof AntigravityLoginRequired;
       status = { available: true, account: identity.email, state: expired ? 'expired' : 'error',

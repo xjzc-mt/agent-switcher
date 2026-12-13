@@ -258,12 +258,14 @@ app.whenReady().then(async () => {
   if (!app.isPackaged) app.dock?.setIcon(path.join(app.getAppPath(), 'packaging', 'app-icon.png'));
   try { await maintainCredentialStorage(); }
   catch (error) { dialog.showErrorBox('账号池安全存储需要处理', (error as Error).message + '\n已有文件已保留；请解锁系统安全存储或恢复备份后重试。'); }
-  let downloadsDir: string;
-  try { downloadsDir = app.getPath('downloads'); }
-  catch { downloadsDir = path.join(userDataDir, 'downloads'); }
+  const downloadsDir = path.join(userDataDir, 'updates');
+  const legacyDownloadsDirs: string[] = [];
+  try { legacyDownloadsDirs.push(app.getPath('downloads')); } catch {}
+  let desktopDir: string | undefined;
+  try { if (process.platform === 'win32') desktopDir = app.getPath('desktop'); } catch {}
   appUpdates = new AppUpdates({
-    currentVersion: app.getVersion(), userDataDir, downloadsDir,
-    platform: process.platform, arch: process.arch, isPackaged: app.isPackaged,
+    currentVersion: app.getVersion(), userDataDir, downloadsDir, legacyDownloadsDirs, desktopDir,
+    platform: process.platform, arch: process.arch, isPackaged: app.isPackaged, execPath: process.execPath,
     electronVersion: process.versions.electron,
     onChange: state => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('app-update-state', state); },
   });
@@ -382,7 +384,10 @@ handle('set-sidebar-layout', (collapsed: boolean, width: number) => updateWindow
 handle('save-settings', saveSettings);
 handle('copy-cleanup-prompt', () => { clipboard.writeText(CODEX_CLEANUP_PROMPT); return { ok: true }; });
 const getDashboard = () => withDashboardNativeSnapshot(!!resolveAgent('agy').sharedQuotaLogin, dashboard);
-handle('get-status', getDashboard);
+handle('get-status', (retry?: boolean) => {
+  if (retry === true) for (const agent of ALL_AGENTS) agent.retryCredentialAccess?.();
+  return getDashboard();
+});
 handle('copy-antigravity-cli', (mode: 'command' | 'prompt') => {
   const guide = antigravityCliGuide(antigravityAgent.management().cliStatus ?? { state: 'missing' });
   if (!guide) throw new Error('当前无需安装或更新 agy CLI');
@@ -397,7 +402,8 @@ handle('login-status', async (id: string) => (await isolatedLogin(id))?.status()
 handle('refresh-account', async (id: string, name?: string, force = false, source?: string) => {
   if (quitGuard.isClosing()) throw new Error('正在准备退出 AgentSwitcher，请稍后重试');
   if ((suspended || screenLocked) && (source === 'automatic' || source === 'on-open')) return { skipped: true };
-  const result: StatusResult = await refreshAccount(resolveAgent(id), name, force, source === 'on-open' || source === 'automatic' ? source : undefined);
+  const result: StatusResult = await refreshAccount(resolveAgent(id), name, force,
+    source === 'on-open' || source === 'automatic' || source === 'detail' ? source : undefined);
   if (result.authFailure) stepDiagnostic(result.authFailure);
   const outcome = result.state === 'ok' ? 'ok' : result.state === 'unsupported' ? 'unsupported' :
     result.state === 'expired' ? 'expired' : result.state === 'unverified' ? 'waiting' : 'failed';

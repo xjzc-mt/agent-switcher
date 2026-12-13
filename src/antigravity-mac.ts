@@ -1,5 +1,6 @@
 import { execFile, execFileSync } from 'child_process';
 import type { KeychainEntry } from './antigravity-keyring';
+import { stepDiagnostic } from './diagnostics';
 
 const JXA_KEYCHAIN_QUERY = [
   'ObjC.import("Foundation");ObjC.import("Security");ObjC.import("stdlib");',
@@ -19,8 +20,8 @@ const JXA_UNIQUE_ITEM = JXA_KEYCHAIN_QUERY + `
   q.setObjectForKey($.NSNumber.numberWithBool(true), $("r_Attributes"));
   q.setObjectForKey($("m_LimitAll"), $("m_Limit"));
   function uniqueItem() {
-    const results = copy(q);
-    if (Number(results.count) !== 1) $.exit(78);
+    const results = copy(q), count = Number(results.count);
+    if (count !== 1) $.exit(count > 1 ? 75 : 78);
     const item = results.objectAtIndex(0);
     const ref = item.objectForKey($("v_PersistentRef"));
     const date = item.objectForKey($("mdat")).timeIntervalSinceReferenceDate;
@@ -40,7 +41,8 @@ const JXA_UNLOCKED_ITEM = JXA_UNIQUE_ITEM + `
       $.CFGetTypeID(item[0]) !== $.SecKeychainItemGetTypeID() ||
       $.SecKeychainItemCopyKeychain(item[0], keychain) !== 0 ||
       $.CFGetTypeID(keychain[0]) !== $.SecKeychainGetTypeID() ||
-      $.SecKeychainGetStatus(keychain[0], flags) !== 0 || (Number(flags[0]) & 3) !== 3) $.exit(77);
+      $.SecKeychainGetStatus(keychain[0], flags) !== 0) $.exit(77);
+  if ((Number(flags[0]) & 3) !== 3) $.exit(76);
 `;
 const JXA_SHARED_REVISION = JXA_UNLOCKED_ITEM + '\n// AGS_SHARED_QUOTA_REVISION\nentry.revision;';
 const JXA_READ_ROUTE = JXA_UNLOCKED_ITEM + `
@@ -64,7 +66,7 @@ const JXA_READ_ROUTE = JXA_UNLOCKED_ITEM + `
     ObjC.bindFunction("SecACLCopyContents", ["int", ["id", "id *", "id *", "uint16_t *"]]);
     ObjC.bindFunction("SecTrustedApplicationCopyData", ["int", ["id", "id *"]]);
     const access = Ref();
-    if ($.SecKeychainItemCopyAccess(item[0], access) !== 0 || $.CFGetTypeID(access[0]) !== $.SecAccessGetTypeID()) $.exit(77);
+    if ($.SecKeychainItemCopyAccess(item[0], access) !== 0 || $.CFGetTypeID(access[0]) !== $.SecAccessGetTypeID()) $.exit(79);
     function contents(list, index) {
       const apps = Ref(), description = Ref(), prompt = Ref();
       if ($.SecACLCopyContents(list.objectAtIndex(index), apps, description, prompt) !== 0 || (Number(prompt[0]) & 1)) return;
@@ -85,13 +87,13 @@ const JXA_READ_ROUTE = JXA_UNLOCKED_ITEM + `
       return false;
     }
     const partitions = $.SecAccessCopyMatchingACLList(access[0], ObjC.castRefToObject($.kSecACLAuthorizationPartitionID));
-    if (Number(partitions.count) !== 1 || !permitsSecurity()) $.exit(77);
+    if (Number(partitions.count) !== 1 || !permitsSecurity()) $.exit(79);
     const acl = contents(partitions, 0);
-    if (!acl || !acl.description) $.exit(77);
+    if (!acl || !acl.description) $.exit(79);
     const hex = ObjC.unwrap(acl.description);
-    if (typeof hex !== "string" || hex.length > 65536 || !/^(?:[a-f0-9]{2})+$/i.test(hex)) $.exit(77);
+    if (typeof hex !== "string" || hex.length > 65536 || !/^(?:[a-f0-9]{2})+$/i.test(hex)) $.exit(79);
     const plist = $.NSPropertyListSerialization.propertyListWithDataOptionsFormatError($("<" + hex + ">").propertyList, 0, null, null);
-    if (!plist || !ObjC.deepUnwrap(plist).Partitions.includes("apple-tool:")) $.exit(77);
+    if (!plist || !ObjC.deepUnwrap(plist).Partitions.includes("apple-tool:")) $.exit(79);
     return "T" + entry.revision;
   }
   readRoute();
@@ -115,7 +117,23 @@ function keychainRetirementScript(nativeReader: boolean): string {
 }
 
 const keychainItem = ['-s', 'gemini', '-a', 'antigravity'];
-export const keychainAccessError = 'AGS 暂时无法读取 Antigravity 的当前登录。请确认登录钥匙串可访问后，回到 AGS 重试。';
+export const keychainAccessError = '无法读取钥匙串中的 Antigravity 登录项（gemini / antigravity），请确认授权后点击「重新核对」';
+function macKeychainError(code?: number): Error {
+  if (code === 76) {
+    stepDiagnostic('keychain-locked');
+    return new Error('无法读取钥匙串：macOS「登录」钥匙串已锁定，请解锁后点击「重新核对」');
+  }
+  if (code === 75) {
+    stepDiagnostic('keychain-duplicate');
+    return new Error('无法读取钥匙串：存在多条重复的 Antigravity 登录项（gemini / antigravity），请在「钥匙串访问」清理后点击「重新核对」');
+  }
+  if (code === 79) {
+    stepDiagnostic('keychain-acl-denied');
+    return new Error('无法读取钥匙串中的 Antigravity 登录项（gemini / antigravity，权限非官方格式），请在官方客户端重新登录或在「钥匙串访问」删除该项');
+  }
+  stepDiagnostic('keychain-unavailable');
+  return new Error(keychainAccessError);
+}
 export let keychainAccessBlocked = false;
 let noToolReadRevision: string | undefined;
 export let keychainWriteBlocked = false;
@@ -145,9 +163,9 @@ function* macKeychainRead(checkOnly = false): Generator<ReadRequest, KeychainEnt
     keychainAccessBlocked = false;
     return route.code === 44 ? { raw: null } : { raw: route.raw!.slice(1), nativeReadable: true };
   }
-  if (!route.raw?.startsWith('T') || route.raw.length === 1) throw new Error(keychainAccessError);
+  if (!route.raw?.startsWith('T') || route.raw.length === 1) throw macKeychainError(route.code);
   const revision = route.raw.slice(1);
-  if (noToolReadRevision === revision) throw new Error(keychainAccessError);
+  if (noToolReadRevision === revision) throw macKeychainError();
   if (checkOnly) return { raw: null };
   const result = yield ['/usr/bin/security', ['find-generic-password', ...keychainItem, '-w']];
   if (result.raw !== undefined || result.code === 44) {
@@ -159,11 +177,12 @@ function* macKeychainRead(checkOnly = false): Generator<ReadRequest, KeychainEnt
       return { raw: result.raw, sharedRevision: revision };
     }
     if (result.code === 44 && after.code === 44) { keychainAccessBlocked = false; return { raw: null }; }
+    throw macKeychainError(after.code);
   } else {
     noToolReadRevision = revision;
     keychainAccessBlocked = true;
   }
-  throw new Error(keychainAccessError);
+  throw macKeychainError();
 }
 
 function readMacKeychainSync(checkOnly: boolean): KeychainEntry {

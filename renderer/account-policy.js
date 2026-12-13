@@ -98,6 +98,17 @@
     return !!status?.authExpired || status?.state === 'expired' ||
       (status?.state === 'error' && ['authentication-rejected','account-unavailable','quota-recovery-required'].includes(status.authFailure));
   }
+  function errorLabel(status) {
+    if (status?.state !== 'error') return '';
+    const extra = typeof status.extra === 'string' ? status.extra : '';
+    if (/^额度查询未完成/.test(extra)) return '查询失败';
+    if (/429|请求过(?:于)?频繁|限制了额度查询/.test(extra)) return '接口限流';
+    if (/网络|代理|连接|超时/.test(extra)) return '网络异常';
+    if (/暂不可用|服务暂忙/.test(extra)) return '服务暂忙';
+    if (/订阅|工作区受限/.test(extra)) return '订阅受限';
+    if (/身份.*(?:冲突|不一致|不符)/.test(extra)) return '身份冲突';
+    return '查询失败';
+  }
   function quotaConfirmed(status, now = Date.now(), agent = 'codex', slots = quotaSlots(status, agent)) {
     return status?.available !== false && !invalidated(status, now, agent, slots) &&
       slots.length > 0 && slots.every(w => Number.isFinite(w.usedPercent));
@@ -217,7 +228,7 @@
     return { mode: manualDate ? 'date' : 'auto', days, detailDate: effDate, detailTag: tag, cardBadge: days <= 7 ? tag : undefined,
       defaultExpiresAt, hasManual: !!manualDate };
   }
-  const policy = { windows, resetText, modelBucket, plan, planInfo, defaultPlanRank, isFreePlan, isPaidCodexPlan, confirmedPaidAt, latestPaidAt, columns, quotaSlots, queryInvalidated, quotaWindowView, invalidated, stale, resetExpiryDays, validCalendarDate, savedAtTime, subscriptionInfo, needsCredentialUpdate, quotaConfirmed, compare };
+  const policy = { windows, resetText, modelBucket, plan, planInfo, defaultPlanRank, isFreePlan, isPaidCodexPlan, confirmedPaidAt, latestPaidAt, columns, quotaSlots, queryInvalidated, quotaWindowView, invalidated, stale, resetExpiryDays, validCalendarDate, savedAtTime, subscriptionInfo, needsCredentialUpdate, errorLabel, quotaConfirmed, compare };
   if (typeof module !== 'undefined' && module.exports) module.exports = policy;
   else root.AccountPolicy = policy;
 })(typeof globalThis === 'undefined' ? this : globalThis);

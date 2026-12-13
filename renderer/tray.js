@@ -33,13 +33,42 @@ function renderChoices(data) {
   const accounts = data?.alternates || [], hasQuota = !!data?.canRefresh;
   $('content').classList.toggle('no-quota', !hasQuota);
   $('choiceHeading').hidden = choices.hidden = !accounts.length;
-  $('choiceCount').textContent = '点选切换 (' + accounts.length + ')';
+  const runs = [];
+  for (let i = 0; i < accounts.length; i++) {
+    const account = accounts[i], title = account.group || account.plan || '其他';
+    const last = runs.at(-1);
+    if (last && last.title === title) { last.count++; last.free &&= !!account.free; }
+    else runs.push({ start: i, key: runs.length + ':' + title, title, count: 1, free: !!account.free, known: !!account.plan });
+  }
+  const showGroups = hasQuota && runs.length > 1;
+  const singlePlan = hasQuota && runs.length === 1 && runs[0].known ? ' · ' + runs[0].title : '';
+  $('choiceCount').textContent = `点选切换${singlePlan} (${accounts.length})`;
   $('add').hidden = !data || !!data.total;
   $('add').disabled = !!snapshot.switching;
   $('empty').hidden = !data?.total || !!accounts.length;
-  const rows = new Map([...choices.children].map(row => [row.accountName, row]));
+  const rows = new Map([...choices.querySelectorAll('.alternative')].map(row => [row.accountName, row]));
+  const headers = new Map([...choices.querySelectorAll('.plan-group')].map(el => [el.dataset.groupKey, el]));
   const focused = document.activeElement, scroll = choices.scrollTop;
+  const runStarts = showGroups ? new Map(runs.map(run => [run.start, run])) : null;
+  let cursor = 0;
+  const place = node => {
+    if (choices.children[cursor] !== node) choices.insertBefore(node, choices.children[cursor] || null);
+    cursor++;
+  };
   accounts.forEach((account, index) => {
+    const run = runStarts?.get(index);
+    if (run) {
+      let head = headers.get(run.key);
+      if (!head) {
+        head = element('div', 'plan-group');
+        head.dataset.groupKey = run.key;
+        head.setAttribute('role', 'presentation');
+      }
+      headers.delete(run.key);
+      head.toggleAttribute('data-free', run.free);
+      head.replaceChildren(element('span', 'plan-group-name', run.title), element('span', 'plan-group-count', String(run.count)));
+      place(head);
+    }
     let row = rows.get(account.name);
     if (!row) {
       row = element('button', 'alternative choice-grid');
@@ -48,8 +77,7 @@ function renderChoices(data) {
     }
     rows.delete(account.name);
     row.disabled = !!snapshot.switching;
-    const previous = accounts[index - 1];
-    row.classList.toggle('boundary', agent === 'codex' && previous?.plan === 'Pro' && account.plan !== previous.plan);
+    row.toggleAttribute('data-free', !!account.free);
     const identity = element('span', 'alt-identity');
     identity.append(element('span', 'alt-name', account.label));
     row.replaceChildren(identity);
@@ -61,7 +89,8 @@ function renderChoices(data) {
       identity.append(exp);
     }
     const description = slots.map(w => w.label + ' ' + w.text).join(' · ');
-    row.title = [account.label, description, (account.cached || slots.some(w => w.invalidated)) && '上次记录'].filter(Boolean).join(' · ');
+    const statusNote = account.errorLabel || ((account.cached || slots.some(w => w.invalidated)) && '上次记录');
+    row.title = [account.label, account.plan, description, statusNote].filter(Boolean).join(' · ');
     if (hasQuota) {
       if (slots.some(w => !['5h','7d'].includes(w.label)) || new Set(slots.map(w => w.label)).size !== slots.length) {
         const summary = element('span', 'unusual');
@@ -84,9 +113,10 @@ function renderChoices(data) {
         }
       }
     }
-    if (choices.children[index] !== row) choices.insertBefore(row, choices.children[index] || null);
+    place(row);
   });
   rows.forEach(row => row.remove());
+  headers.forEach(head => head.remove());
   if (focused?.classList.contains('alternative') && document.activeElement !== focused) {
     (focused.isConnected && !focused.disabled ? focused : $(agent)).focus({ preventScroll: true });
   }
@@ -130,7 +160,7 @@ function renderHome(content, data) {
       exp.dataset.expiry = account.expiry.level;
       identity.append(exp);
     }
-    if (slots.length && (account.cached || slots.some(w => w.invalidated))) identity.append(element('span', 'cached', '上次记录'));
+    if (slots.length && (account.errorLabel || account.cached || slots.some(w => w.invalidated))) identity.append(element('span', 'cached', account.errorLabel || '上次记录'));
     content.append(identity);
   }
   if (!account || account.expired) {
@@ -213,7 +243,7 @@ function cancelSwitch() {
   const name = switching?.name;
   switching = undefined;
   render();
-  ([...choices.children].find(row => row.accountName === name && !row.disabled) || $(agent)).focus({ preventScroll:true });
+  ([...choices.querySelectorAll('.alternative')].find(row => row.accountName === name && !row.disabled) || $(agent)).focus({ preventScroll:true });
 }
 function render() {
   nextQuotaReset = Infinity;
@@ -259,9 +289,13 @@ document.addEventListener('keydown', event => {
   }
   if (!['ArrowDown','ArrowUp'].includes(event.key) || switching || choices.hidden || snapshot.switching) return;
   event.preventDefault();
-  const row = document.activeElement, down = event.key === 'ArrowDown';
-  const next = choices.contains(row) && (down ? row.nextElementSibling : row.previousElementSibling);
-  (next || (down ? choices.firstElementChild : choices.lastElementChild)).focus();
+  const items = [...choices.querySelectorAll('.alternative:not(:disabled)')];
+  if (!items.length) return;
+  const index = items.indexOf(document.activeElement), down = event.key === 'ArrowDown';
+  const target = items[index < 0 ? (down ? 0 : items.length - 1) : (index + (down ? 1 : items.length - 1)) % items.length];
+  target.focus();
+  const head = target.previousElementSibling, top = head ? head.offsetTop - choices.offsetTop : 0;
+  if (head?.classList.contains('plan-group') && choices.scrollTop > top) choices.scrollTop = top;
 });
 const contentObserver = new ResizeObserver(fitPanel);
 function updateQuotaClock() {

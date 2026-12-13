@@ -15,6 +15,7 @@ import { listProfiles, profileDir } from './store';
 import { privateWindowsFile, writePrivateWindowsFile } from './antigravity-windows';
 import { beginSwitchRecovery, finishSwitchRecovery, hasPendingAntigravitySwitch, recoverPendingSwitch, type RecoveryFile } from './antigravity-switch-recovery';
 import { credentialStateFromFiles, CredentialChangedError } from './credential-state';
+import { stepDiagnostic } from './diagnostics';
 import type { StatusResult, LiveMutationJournal } from './agents/base';
 
 export { retryNativeKeychainAccess } from './antigravity-mac';
@@ -31,7 +32,9 @@ export interface NativeToken {
   token: { access_token?: string; refresh_token: string; expiry?: string };
 }
 interface ConsumerEntry { bytes: Buffer; token: NativeToken; id: string; expiry?: number; bearerRank: number }
-export class ConflictingNativeFileLogins extends Error {}
+export class ConflictingNativeFileLogins extends Error {
+  constructor(message: string, readonly differentAccounts = false) { super(message); }
+}
 type FallbackEntry =
   | { kind: 'absent'; path: string }
   | { kind: 'stub'; path: string; bytes: Buffer }
@@ -189,36 +192,36 @@ function hasUnsafeGeminiAncestor(file: string, requireOwner = false): boolean {
 }
 
 function inspectMarker(file: string): { exists: boolean; active: boolean; blocked?: string } {
-  if (hasUnsafeGeminiAncestor(file)) return { exists: true, active: false, blocked: `Antigravity 认证目录不能是符号链接（${file}）` };
+  if (hasUnsafeGeminiAncestor(file)) return { exists: true, active: false, blocked: `本机认证目录不能是符号链接，请恢复为普通目录（${file}）` };
   try {
     const stat = fs.lstatSync(file);
-    if (stat.isSymbolicLink() || !stat.isFile()) return { exists: true, active: false, blocked: `Antigravity 认证标记不是普通文件（${file}）` };
+    if (stat.isSymbolicLink() || !stat.isFile()) return { exists: true, active: false, blocked: `本机认证标记不是普通文件，请移走后重试（${file}）` };
     return { exists: true, active: Date.now() - stat.mtimeMs < MARKER_TTL_MS };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { exists: false, active: false };
-    return { exists: true, active: false, blocked: `无法读取 Antigravity 认证标记（${file}）` };
+    return { exists: true, active: false, blocked: `无法读取本机认证标记，请检查文件权限（${file}）` };
   }
 }
 
 function classifyFallback(file: string): FallbackEntry {
-  if (hasUnsafeGeminiAncestor(file)) return { kind: 'blocked', path: file, reason: 'Antigravity 认证目录不能是符号链接' };
+  if (hasUnsafeGeminiAncestor(file)) return { kind: 'blocked', path: file, reason: '本机认证目录不能是符号链接，请恢复为普通目录' };
   let bytes: Buffer;
   try {
     const stat = fs.lstatSync(file);
-    if (stat.isSymbolicLink() || !stat.isFile()) return { kind: 'blocked', path: file, reason: 'Antigravity 认证文件不是普通文件' };
+    if (stat.isSymbolicLink() || !stat.isFile()) return { kind: 'blocked', path: file, reason: '本机登录文件不是普通文件，请移走或恢复后重试' };
     bytes = fs.readFileSync(file);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { kind: 'absent', path: file };
-    return { kind: 'blocked', path: file, reason: '无法读取 Antigravity 认证文件' };
+    return { kind: 'blocked', path: file, reason: '无法读取本机登录文件，请检查文件权限' };
   }
   let parsed: unknown;
-  try { parsed = JSON.parse(bytes.toString()); } catch { return { kind: 'blocked', path: file, reason: 'Antigravity 凭据格式无效' }; }
+  try { parsed = JSON.parse(bytes.toString()); } catch { return { kind: 'blocked', path: file, reason: '本机登录文件格式无效，请退出客户端并移走该文件后重试' }; }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { kind: 'blocked', path: file, reason: 'Antigravity 凭据格式无效' };
+    return { kind: 'blocked', path: file, reason: '本机登录文件格式无效，请退出客户端并移走该文件后重试' };
   }
   const record = parsed as Record<string, unknown>;
   if (record.auth_method !== undefined && record.auth_method !== '' && record.auth_method !== 'consumer') {
-    return { kind: 'blocked', path: file, reason: '检测到非个人 Google 账号认证文件' };
+    return { kind: 'blocked', path: file, reason: '检测到本机非个人 Google 账号登录文件，暂不覆盖' };
   }
   const nested = record.token && typeof record.token === 'object' && !Array.isArray(record.token)
     ? record.token as Record<string, unknown> : undefined;
@@ -230,12 +233,20 @@ function classifyFallback(file: string): FallbackEntry {
   const hasToken = Boolean(nested?.refresh_token || nested?.access_token || record.refresh_token || record.access_token);
   if (!hasToken) {
     if (record.auth_method === undefined && Object.keys(record).some(k => k !== 'token')) {
-      return { kind: 'blocked', path: file, reason: '尚未支持此版本的 Antigravity 认证文件格式' };
+      return { kind: 'blocked', path: file, reason: '本机登录文件格式尚未支持，请退出客户端并移走该文件后重试' };
     }
     return { kind: 'stub', path: file, bytes };
   }
   try { return { kind: 'consumer', path: file, ...toConsumer(bytes) }; }
-  catch (error) { return { kind: 'blocked', path: file, reason: (error as Error).message }; }
+  catch (error) {
+    const message = (error as Error).message;
+    const reason = message === '仅支持包含身份和续期凭据的个人 Google 账号'
+      ? '本机登录文件缺少有效个人授权字段，请退出客户端并移走该文件后重试'
+      : message === 'Antigravity 凭据格式无效'
+        ? '本机登录文件格式无效，请退出客户端并移走该文件后重试'
+        : `本机登录文件异常：${message}`;
+    return { kind: 'blocked', path: file, reason };
+  }
 }
 
 function savedIdentityTokens(): NativeToken[] {
@@ -297,7 +308,7 @@ function readFallbacks(paths: ReturnType<typeof nativePaths>, keychain?: Keychai
 function decodeKeychain(encoded: string | null): KeychainState {
   if (encoded === null) return { kind: 'absent' };
   if (encoded === '') return { kind: 'corrupt', error: recoverableError('Antigravity 凭据格式无效') };
-  if (!encoded.startsWith(KEYRING_PREFIX)) return { kind: 'protected', error: new Error('尚未支持此版本的 Antigravity Keychain 格式') };
+  if (!encoded.startsWith(KEYRING_PREFIX)) return { kind: 'protected', error: new Error('钥匙串中的 Antigravity 登录项格式尚未支持，请在官方客户端重新登录或清理该项') };
   const rawBytes = Buffer.from(encoded.slice(KEYRING_PREFIX.length), 'base64');
   let parsed: unknown;
   try { parsed = JSON.parse(rawBytes.toString()); }
@@ -308,10 +319,10 @@ function decodeKeychain(encoded: string | null): KeychainState {
   const record = parsed as Record<string, unknown>;
   if (record.auth_method !== 'consumer') {
     if (record.auth_method !== undefined && record.auth_method !== '') {
-      return { kind: 'protected', error: new Error('检测到非个人 Google 账号的 Keychain 登录，暂不覆盖') };
+      return { kind: 'protected', error: new Error('检测到钥匙串中为非个人 Google 账号登录，暂不覆盖') };
     }
     if (Object.keys(record).length > 0) {
-      return { kind: 'protected', error: new Error('尚未支持此版本的 Antigravity Keychain 格式') };
+      return { kind: 'protected', error: new Error('钥匙串中的 Antigravity 登录项格式尚未支持，请在官方客户端重新登录或清理该项') };
     }
     return { kind: 'corrupt', error: recoverableError('Antigravity 凭据格式无效') };
   }
@@ -325,28 +336,37 @@ function resolvePrimary(
   cli: FallbackEntry,
   desktopMarkerActive: boolean,
 ): ConsumerEntry | null {
-  if (keychain.kind === 'protected' || keychain.kind === 'corrupt') throw keychain.error;
+  if (keychain.kind === 'protected') { stepDiagnostic('keychain-protected'); throw keychain.error; }
+  if (keychain.kind === 'corrupt') throw keychain.error;
   const kc = keychain.kind === 'consumer' ? keychain.consumer : undefined;
   const desktopConsumer = desktop.kind === 'consumer' ? desktop : undefined;
   const cliConsumer = cli.kind === 'consumer' ? cli : undefined;
   const preferred = desktopMarkerActive && desktopConsumer ? desktopConsumer : kc;
   if (preferred) return latestSessionCopy(preferred, [kc, desktopConsumer, cliConsumer]);
   if (desktopConsumer && cliConsumer) {
-    if (desktopConsumer.id !== cliConsumer.id) throw new ConflictingNativeFileLogins('检测到桌面端与 CLI 认证文件分别为不同账号，请先导入备份或在官方客户端统一登录');
-    if (!sameSession(desktopConsumer, cliConsumer)) throw new ConflictingNativeFileLogins('检测到同一账号的不同续期凭据，无法确认新旧，已保留原凭据');
+    if (desktopConsumer.id !== cliConsumer.id) {
+      stepDiagnostic('fallback-conflict');
+      const desktopEmail = tokenEmail(desktopConsumer.token), cliEmail = tokenEmail(cliConsumer.token);
+      const pair = desktopEmail && cliEmail ? `（${desktopEmail} / ${cliEmail}）` : '';
+      throw new ConflictingNativeFileLogins(`桌面端与 CLI 登录文件分别为不同账号${pair}，可点击下方目标账号「切换」统一登录`, true);
+    }
+    if (!sameSession(desktopConsumer, cliConsumer)) {
+      stepDiagnostic('fallback-conflict');
+      throw new ConflictingNativeFileLogins('桌面端与 CLI 登录文件存有同一账号的不同授权（~/.gemini），无法确认新旧；请退出客户端并移走冲突文件后再切换');
+    }
     return compareCopies(cliConsumer, desktopConsumer) > 0 ? cliConsumer : desktopConsumer;
   }
   if (desktopConsumer) return desktopConsumer;
   if (cliConsumer) return cliConsumer;
   const blocked = [desktop, cli].find((entry): entry is Extract<FallbackEntry, { kind: 'blocked' }> => entry.kind === 'blocked');
-  if (blocked) throw new Error(`${blocked.reason}（${blocked.path}）`);
+  if (blocked) { stepDiagnostic('fallback-blocked'); throw new Error(`${blocked.reason}（${blocked.path}）`); }
   return null;
 }
 
 const sharedObservations = new WeakMap<Buffer, { canonical: ConsumerEntry; revision: string }>();
 const observedFileLogins = new WeakSet<Buffer>();
 
-let readSnapshot: { entry?: KeychainEntry; failed?: boolean; saved?: NativeToken[] } | undefined;
+let readSnapshot: { entry?: KeychainEntry; error?: Error; saved?: NativeToken[] } | undefined;
 /** Only synchronous observations share a read. Revalidation after locks/awaits and all writes read afresh. */
 export function withNativeReadSnapshot<T>(observe: () => T): T {
   const previous = readSnapshot;
@@ -357,14 +377,14 @@ export async function withDashboardNativeSnapshot<T>(usesNativeLogin: boolean, b
   if (!usesNativeLogin || process.platform !== 'darwin' || !usingRealRead() || hasPendingAntigravitySwitch()) return buildDashboard();
   let snapshot: NonNullable<typeof readSnapshot>;
   try { snapshot = { entry: await readMacKeychainAsync() }; }
-  catch { snapshot = { failed: true }; }
+  catch (error) { snapshot = { error: error instanceof Error ? error : new Error(keychainAccessError) }; }
   const previous = readSnapshot;
   readSnapshot = snapshot;
   try { return buildDashboard(); } finally { readSnapshot = previous; }
 }
 
 function readKeychainEntry(observeShared = false): KeychainEntry {
-  if (readSnapshot?.failed) throw new Error(keychainAccessError);
+  if (readSnapshot?.error) throw readSnapshot.error;
   if (observeShared || !readSnapshot) return readKeychain();
   return readSnapshot.entry ??= readKeychain();
 }
@@ -472,7 +492,7 @@ export function readActiveDesktopQuotaFile(quotaCopies?: Buffer[]): Buffer | und
 export function readUnavailableDesktopQuotaFile(): Buffer | undefined {
   if (hasPendingAntigravitySwitch()) throw new Error('上次 Antigravity 切换中断，请从账号列表重新切换以核对并恢复登录');
   if (readSnapshot?.entry) return;
-  if (readSnapshot?.failed) return readActiveDesktopQuotaFile();
+  if (readSnapshot?.error) return readActiveDesktopQuotaFile();
   if (readActiveDesktopQuotaFile() && !canReadNormalQuotaLogin()) return readActiveDesktopQuotaFile();
 }
 
@@ -494,11 +514,15 @@ export function readAuxiliaryNativeLogins(primaryBytes?: Buffer | null, requireA
     kept.push({ entry, source });
   };
   const kc = usingRealRead() ? decodeKeychain(readRawKeychain()) : undefined;
+  if (kc?.kind === 'protected') stepDiagnostic('keychain-protected');
   if (kc?.kind === 'protected' || (requireAllReadable && kc?.kind === 'corrupt')) throw kc.error;
   const files = readFallbacks(paths, kc);
   if (kc?.kind === 'consumer') add(kc.consumer, '系统登录');
   for (const entry of files) {
-    if (requireAllReadable && entry.kind === 'blocked') throw new Error(entry.reason);
+    if (requireAllReadable && entry.kind === 'blocked') {
+      stepDiagnostic('fallback-blocked');
+      throw new Error(`${entry.reason}（${entry.path}）`);
+    }
     if (entry.kind === 'consumer') add(entry, entry.path === paths.cli ? 'CLI 登录' : '桌面登录');
   }
   return kept.map(({ entry, source }) => ({ bytes: entry.bytes, source }));
@@ -596,10 +620,10 @@ function switchStorage(encoded: string, previous: KeychainEntry, fallbacks: Fall
 
 function assertSwitchSources(fallbacks: FallbackEntry[], markers: ReturnType<typeof inspectMarker>[]): void {
   for (const marker of markers) {
-    if (marker.blocked) throw new Error(`${marker.blocked}，已保留原凭据，请先手动处理`);
+    if (marker.blocked) { stepDiagnostic('fallback-blocked'); throw new Error(marker.blocked); }
   }
   for (const entry of fallbacks) {
-    if (entry.kind === 'blocked') throw new Error(`${entry.reason}（${entry.path}），已保留原凭据，请先手动处理`);
+    if (entry.kind === 'blocked') { stepDiagnostic('fallback-blocked'); throw new Error(`${entry.reason}（${entry.path}）`); }
   }
 }
 
@@ -610,7 +634,7 @@ export function assertNativeSwitchReady(bytes: Buffer | null): 'files' | undefin
   const encoded = KEYRING_PREFIX + toConsumer(bytes).bytes.toString('base64');
   const previous = readKeychainEntry();
   const keychain = decodeKeychain(previous.raw);
-  if (keychain.kind === 'protected') throw keychain.error;
+  if (keychain.kind === 'protected') { stepDiagnostic('keychain-protected'); throw keychain.error; }
   const paths = nativePaths();
   const fallbacks = readFallbacks(paths, keychain);
   assertSwitchSources(fallbacks, [inspectMarker(paths.desktopMarker), inspectMarker(paths.cliMarker)]);
@@ -869,7 +893,7 @@ function prepareFileSwitch(entry: KeychainEntry, target: Buffer, files: FileSnap
       retireKeychain(entry, revision);
     } catch (error) {
       const status = (error as { status?: number }).status;
-      refused = status === 44 || status === 77 || status === 78;
+      refused = status === 44 || status === 75 || status === 77 || status === 78;
       // A timeout can follow a completed deletion. Check the observed backend in both cases.
     }
     let observed: string | null;
@@ -909,7 +933,10 @@ export function writeNativeToken(
   const previousEntry = readKeychainEntry();
   const previous = previousEntry.raw;
   const keychain = decodeKeychain(previous);
-  if (keychain.kind === 'protected' && (bytes !== null || previous !== null)) throw keychain.error;
+  if (keychain.kind === 'protected' && (bytes !== null || previous !== null)) {
+    stepDiagnostic('keychain-protected');
+    throw keychain.error;
+  }
 
   const fallbacks = readFallbacks(paths, keychain);
   const [desktop, cli] = fallbacks;

@@ -5,14 +5,17 @@ import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 
 type TrayAgent = 'codex' | 'agy';
-const panelWidth = 260;
+const panelWidth = 272;
 export interface TrayAccount {
   name: string;
   label: string;
+  group?: string;
   plan?: string;
+  free?: boolean;
   weeklyPro: boolean;
   windows: { label: string; usedPercent?: number; invalidated: boolean; resetsAt?: number }[];
   cached?: boolean;
+  errorLabel?: string;
   expired: boolean;
   expiry?: { text: string; level: 'soon' | 'urgent' | 'expired' };
 }

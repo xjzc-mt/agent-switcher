@@ -256,3 +256,116 @@ test('third-party flat Codex tasks, AT-less Antigravity records, SDK timestamps,
   assert.equal(agyConflict.items[0].state, 'error');
   assert.match(agyConflict.items[0].error, /邮箱或身份声明冲突/);
 });
+
+test('multi-agent ecosystem formats (Codex 0.172+/v1.JWT/Codex2API, Antigravity multi-line keyring/IDE/Gemini CLI/OpenCode/CLIProxyAPI/Manager) parse cleanly with zero cross-rule interference', async () => {
+  const { parseNativeToken } = require('../dist/antigravity-native');
+  const { jwtInfo } = require('../dist/utils');
+
+  // 1. Multi-line go-keyring-base64 (with '=' and '==' padding on line 1) must decode ALL lines and fail closed if any line is corrupt
+  const mkKeyring = (email, padExtra = '') => 'go-keyring-base64:' + Buffer.from(JSON.stringify({
+    auth_method: 'consumer', id_token_email: email,
+    token: { refresh_token: `1//0eMultiKeyring_${email.split('@')[0]}${padExtra}` },
+  })).toString('base64');
+  const threeLines = [mkKeyring('kr1@example.test', 'A'), mkKeyring('kr2@example.test', 'AB'), mkKeyring('kr3@example.test', 'ABC')].join('\n');
+  const multiKeyring = await parse(Buffer.from(threeLines), undefined, 'agy');
+  assert.deepEqual(multiKeyring.items.map(x => [x.state, x.email]), [
+    ['ready', 'kr1@example.test'], ['ready', 'kr2@example.test'], ['ready', 'kr3@example.test'],
+  ]);
+  await assert.rejects(parse(Buffer.from(mkKeyring('kr1@example.test') + '\ngo-keyring-base64:not-json===')), /JSON/);
+  // JSON array of go-keyring-base64 strings must not collide with outer multi-line unwrapping
+  const arrayKeyring = await parse(Buffer.from('[\n  ' + JSON.stringify(mkKeyring('arr1@example.test')) + ',\n  ' + JSON.stringify(mkKeyring('arr2@example.test')) + '\n]'), undefined, 'agy');
+  assert.deepEqual(arrayKeyring.items.map(x => [x.state, x.email]), [['ready', 'arr1@example.test'], ['ready', 'arr2@example.test']]);
+
+  // 2. OpenAI 4-segment v1.eyJ... access_token, case-insensitive auth_mode -> canonical lowercase, and flat { access_token, rt / token }
+  const expSec = 1796800000;
+  const v1Access = 'v1.' + jwt({
+    sub: 'sub-v1-user', exp: expSec,
+    'https://api.openai.com/profile': { email: 'v1user@example.test' },
+    'https://api.openai.com/auth': { chatgpt_account_id: 'ws-v1', chatgpt_plan_type: 'Pro' },
+  });
+  assert.equal(jwtInfo(v1Access).exp, expSec);
+  const codexEcosystem = await parse(document([
+    { auth_mode: 'ChatGPT', access_token: v1Access, rt: 'rt-0123456789abcdefghijklmnopqrstuvwxyzABCDEF', remark: 'Codex主力' },
+    { authMode: 'CHATGPT', accessToken: 'v1.' + accessToken('ws-v2', 'sub-v2', 'v2@example.test', '02'), token: 'rt.1.ScalarTokenCodex_02', nickname: '优先昵称', remark: '被忽略备注' },
+    { OPENAI_API_KEY: 'sk-proj-syntheticApiKey1234567890', auth_mode: 'APIKEY' },
+  ]), undefined, 'codex');
+  assert.deepEqual(codexEcosystem.items.map(x => [x.state, x.profile]), [
+    ['ready', 'Codex主力'], ['ready', '优先昵称'], ['ready', 'codex-账号'],
+  ]);
+  await commit(codexEcosystem);
+  const savedV1 = JSON.parse(readCredentialFile(path.join(store.profileDir('codex', 'Codex主力'), 'auth.json')));
+  assert.equal(savedV1.auth_mode, 'chatgpt');
+  assert.equal(savedV1.tokens.account_id, 'ws-v1');
+  assert.equal(codexAgent.identity(store.profileDir('codex', 'Codex主力')).email, 'v1user@example.test');
+  const savedApiKey = JSON.parse(readCredentialFile(path.join(store.profileDir('codex', 'codex-账号'), 'auth.json')));
+  assert.equal(savedApiKey.auth_mode, 'apikey');
+
+  // 3. Antigravity ecosystem: IDE *oauthToken, singular wrappers vs user map keys, Gemini CLI, OpenCode v3 pipe suffix, CLIProxyAPI/CC Switch expiry, Manager/Cockpit { rt, token, remark }
+  const tsMs = 1765400000000;
+  const agyEcosystem = await parse(document([
+    { 'antigravityUnifiedStateSync.oauthToken': mkKeyring('ide-sync@example.test') },
+    { account: { email: 'singular-acc@example.test', refresh_token: '1//04SingularAccToken' } },
+    { user: { profile: { email: 'singular-user@example.test', rt: '1//04SingularUserToken' } } },
+    { accounts: { '美区工作': { email: 'map-work@example.test', rt: '1//04MapWorkToken', notes: 'memo-never-becomes-name' } } },
+    {
+      platform: 'gemini', access_token: 'ya29.a0GeminiCliAccess', refresh_token: '1//04GeminiCliRefresh',
+      id_token: jwt({ email: 'geminicli@example.test', sub: 'g-cli-1' }), expiry_date: 1796727046000,
+    },
+    {
+      version: 3,
+      accounts: [
+        { email: 'opencode1@example.test', refreshToken: '1//04OpenCodeProj_1|my-gcp-project-123|managed-proj-456', addedAt: tsMs },
+        { email: 'opencode2@example.test', refreshToken: '1//04OpenCodeProj_2||managed-only-789' },
+      ],
+    },
+    { type: 'antigravity', email: 'cliproxy@example.test', access_token: 'ya29.cp', refresh_token: '1//0eCliProxyIso', expired: '2026-12-11T15:53:19Z' },
+    { type: 'antigravity', email: 'ccbool@example.test', access_token: 'ya29.cc1', refresh_token: '1//0eCcBoolFlag', timestamp: tsMs, expires_in: 3599, expired: false },
+    { type: 'antigravity', email: 'ccint@example.test', access_token: 'ya29.cc2', refresh_token: '1//0eCcIntFlag', expired: 1 },
+    { type: 'antigravity', email: 'cctsonly@example.test', access_token: 'ya29.cc3', refresh_token: '1//0eCcTsOnly', timestamp: tsMs },
+    { email: 'mgr@example.test', rt: '1//04MgrRtToken', remark: 'Manager备注' },
+    { email: 'cockpit@example.test', token: '1//04CockpitScalarToken', remark: '1234' },
+    { token: 'csrf-outer-wrapper-ignored', data: { email: 'under-csrf@example.test', token: '1//04InnerScalarToken', remark: '穿透外层token' } },
+    { id_token_email: 'double-enc@example.test', token: JSON.stringify({ access_token: 'ya29.dbl', refresh_token: '1//04DoubleEncodedObj' }) },
+  ]), undefined, 'agy');
+
+  assert.deepEqual(agyEcosystem.items.map(x => [x.state, x.profile, x.email]), [
+    ['ready', 'ide-sync', 'ide-sync@example.test'],
+    ['ready', 'singular-acc', 'singular-acc@example.test'],
+    ['ready', 'singular-user', 'singular-user@example.test'],
+    ['ready', '美区工作', 'map-work@example.test'],
+    ['ready', 'geminicli', 'geminicli@example.test'],
+    ['ready', 'opencode1', 'opencode1@example.test'],
+    ['ready', 'opencode2', 'opencode2@example.test'],
+    ['ready', 'cliproxy', 'cliproxy@example.test'],
+    ['ready', 'ccbool', 'ccbool@example.test'],
+    ['ready', 'ccint', 'ccint@example.test'],
+    ['ready', 'cctsonly', 'cctsonly@example.test'],
+    ['ready', 'Manager备注', 'mgr@example.test'],
+    ['ready', 'cockpit', 'cockpit@example.test'],
+    ['ready', '穿透外层token', 'under-csrf@example.test'],
+    ['ready', 'double-enc', 'double-enc@example.test'],
+  ]);
+
+  const byEmail = Object.fromEntries(agyEcosystem.items.map(item => [
+    item.email,
+    parseNativeToken(agyEcosystem.parsed.groups.get(item.key).get('jetski-standalone-oauth-token')),
+  ]));
+  assert.equal(byEmail['opencode1@example.test'].token.refresh_token, '1//04OpenCodeProj_1');
+  assert.equal(byEmail['opencode2@example.test'].token.refresh_token, '1//04OpenCodeProj_2');
+  assert.equal(byEmail['cliproxy@example.test'].token.expiry, '2026-12-11T15:53:19Z');
+  assert.equal(byEmail['ccbool@example.test'].token.expiry, new Date(tsMs + 3599 * 1000).toISOString());
+  assert.equal(byEmail['ccint@example.test'].token.expiry, undefined);
+  assert.equal(byEmail['cctsonly@example.test'].token.expiry, undefined);
+  assert.equal(byEmail['cockpit@example.test'].token.refresh_token, '1//04CockpitScalarToken');
+  assert.equal(byEmail['under-csrf@example.test'].token.refresh_token, '1//04InnerScalarToken');
+  assert.equal(byEmail['double-enc@example.test'].token.refresh_token, '1//04DoubleEncodedObj');
+
+  // 4. Adversarial conflict guards: rt vs token mismatch, accidental '1//a|1//b' join inside JSON string, and bare { rt: 'rt_...' } in mixed batch
+  const agyGuards = await parse(document([
+    { email: 'mismatch@example.test', rt: '1//04TokenOne', token: '1//04TokenTwo' },
+    { email: 'badpipe@example.test', refreshToken: '1//04AccOne|1//04AccTwo' },
+  ]), undefined, 'agy');
+  assert.deepEqual(agyGuards.items.map(x => x.state), ['error', 'error']);
+  assert.match(agyGuards.items[0].error, /冲突的凭据字段/);
+  assert.match(agyGuards.items[1].error, /格式无效/);
+});

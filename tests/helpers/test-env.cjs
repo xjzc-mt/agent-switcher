@@ -81,7 +81,10 @@ function mockKeychainCommands(initial) {
       if (args.at(-1).includes('AGS_SECURITY_READ_ROUTE')) {
         state.routeReads = (state.routeReads || 0) + 1;
         state.sharedScript = args.at(-1);
-        if (state.sharedUnavailable || state.ambiguous) throw Object.assign(new Error('unavailable fixture'), { status: state.ambiguous ? 78 : 77 });
+        if (state.sharedUnavailable || state.ambiguous || state.locked || state.aclDenied) {
+          const status = state.ambiguous ? 75 : state.locked ? 76 : state.aclDenied ? 79 : 77;
+          throw Object.assign(new Error('unavailable fixture'), { status });
+        }
         if (state.stored === null) throw Object.assign(new Error('missing'), { status: 44 });
         if (state.nativeReadable || state.allowNoUiRead) return 'N' + state.stored;
         return 'T' + state.itemRevision;

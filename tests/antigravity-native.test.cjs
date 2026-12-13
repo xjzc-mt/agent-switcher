@@ -1234,3 +1234,80 @@ test('A2 & A4: same-email independent tokens never merge/delete and rollback onl
     }
   });
 });
+
+test('authoritative Keychain causes, dual-file different-account convergence, local file guidance and switch diagnostics', { skip: process.platform !== 'darwin' }, async t => {
+  const { initializeDiagnostics, runDiagnostic, exportDiagnostics } = require('../dist/diagnostics');
+  const { previewTraySwitch } = require('../dist/accounts');
+  const diagDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ags-native-diag-'));
+  t.after(() => fs.rmSync(diagDir, { recursive: true, force: true }));
+  initializeDiagnostics(diagDir, '0.1.5+source');
+
+  await withMockKeychain(token('kc@example.test', 1), async ({ state, paths, writeFile }) => {
+    for (const p of listProfiles('agy')) fs.rmSync(profileDir('agy', p), { recursive: true, force: true });
+    atomicWrite(path.join(profileDir('agy', 'TARGET'), agent.authFiles[0]), token('target@example.test', 1));
+
+    // 1. Authoritative Keychain failure causes survive async dashboard snapshot and record switch diagnostic steps.
+    const asyncExec = t.mock.method(childProcess, 'execFile', (file, args, options, callback) => {
+      const cb = typeof options === 'function' ? options : callback;
+      setImmediate(() => {
+        try { cb(null, childProcess.execFileSync(file, args)); }
+        catch (error) { cb(Object.assign(error, { code: error.status })); }
+      });
+    });
+    for (const [flag, pattern, expectedStep] of [
+      ['locked', /已锁定/, 'keychain-locked'],
+      ['ambiguous', /多条重复/, 'keychain-duplicate'],
+      ['aclDenied', /权限非官方格式/, 'keychain-acl-denied'],
+    ]) {
+      state[flag] = true;
+      try {
+        await assert.rejects(native.withDashboardNativeSnapshot(true, async () => realReadNative()), pattern);
+        await assert.rejects(runDiagnostic('switch', 'agy', 'manual', 'TARGET', () => useAccount(agent, 'TARGET')), pattern);
+      } finally { delete state[flag]; }
+      assert.deepEqual(exportDiagnostics().operations.at(-1).steps.map(s => s.step), [expectedStep]);
+    }
+    asyncExec.mock.restore();
+
+    // 2. Empty Keychain + different valid personal accounts in desktop & CLI:
+    //    dashboard/save still report both emails, while explicit switch offers save/discard and converges cleanly.
+    state.stored = null;
+    const deskD = token('desk-d@example.test', 1), cliC = token('cli-c@example.test', 1);
+    writeFile(paths.desktop, deskD);
+    writeFile(paths.cli, cliC);
+    await assert.rejects(runDiagnostic('save', 'agy', 'manual', 'LIVE', () => saveAccount(agent, 'LIVE')),
+      /分别为不同账号（desk-d@example\.test \/ cli-c@example\.test）/);
+    assert.deepEqual(exportDiagnostics().operations.at(-1).steps.map(s => s.step), ['fallback-conflict']);
+
+    const notice = switchBackupNotice(agent, 'TARGET');
+    assert.match(notice.detail, /桌面登录 desk-d@example\.test 尚未保存/);
+    assert.match(notice.detail, /CLI 登录 cli-c@example\.test 尚未保存/);
+    const trayPreview = await previewTraySwitch(agent, 'TARGET');
+    assert.equal(trayPreview.state.unsaved.detail, notice.detail);
+
+    await useAccount(agent, 'TARGET', { saveUnmanaged: true, expectedBackupNotice: notice });
+    const savedEmails = listProfiles('agy').map(p => agent.identity(profileDir('agy', p))?.email).sort();
+    assert.deepEqual(savedEmails, ['cli-c@example.test', 'desk-d@example.test', 'target@example.test']);
+    assert.equal(fs.existsSync(paths.desktop), false);
+    assert.equal(fs.existsSync(paths.cli), false);
+    assert.equal(agent.identity().email, 'target@example.test');
+
+    // Discard choice also converges when two unmanaged accounts occupy desktop & CLI.
+    state.stored = null;
+    writeFile(paths.desktop, token('drop-1@example.test', 1));
+    writeFile(paths.cli, token('drop-2@example.test', 1));
+    await useAccount(agent, 'TARGET', { saveUnmanaged: false });
+    assert.equal(fs.existsSync(paths.desktop), false);
+    assert.equal(fs.existsSync(paths.cli), false);
+    assert.equal(agent.identity().email, 'target@example.test');
+
+    // 3. Flat / incomplete local fallback JSON blames local file (not target card), includes path across all exits, and logs fallback-blocked.
+    writeFile(paths.desktop, JSON.stringify({ refresh_token: 'flat-non-standard' }));
+    assert.throws(() => native.readAuxiliaryNativeLogins(null, true), err =>
+      /本机登录文件缺少有效个人授权字段/.test(err.message) && err.message.includes(paths.desktop));
+    await assert.rejects(runDiagnostic('switch', 'agy', 'manual', 'TARGET', () => useAccount(agent, 'TARGET', { saveUnmanaged: false })), err =>
+      /本机登录文件缺少有效个人授权字段/.test(err.message) && err.message.includes(paths.desktop));
+    const reportJson = JSON.stringify(exportDiagnostics());
+    assert.deepEqual(exportDiagnostics().operations.at(-1).steps.map(s => s.step), ['fallback-blocked']);
+    assert.ok(!reportJson.includes('desk-d@example.test') && !reportJson.includes(paths.desktop));
+  });
+});

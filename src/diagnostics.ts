@@ -13,7 +13,8 @@ const steps = ['cached','cooldown','live-session','read-only','access-valid','ac
   'query-start','query-end','query-limited','query-unavailable','query-network','query-access-rejected','query-login-prompt','credential-write','confirm','client-restart','status-read','storage-unavailable',
   'process-unknown','shared-renewal','shared-login-unchanged','rotation','recovery-found','recovery-complete','pending-commit','refresh-revoked','refresh-reused','refresh-expired',
   'recovery-writer','recovery-owner-unknown','recovery-missing','recovery-conflict','recovery-stored',
-  'refresh-invalid','authentication-rejected','account-unavailable','quota-recovery-required',...codexRpcSteps] as const;
+  'refresh-invalid','authentication-rejected','account-unavailable','quota-recovery-required',
+  'keychain-locked','keychain-duplicate','keychain-acl-denied','keychain-unavailable','keychain-protected','fallback-conflict','fallback-blocked','shared-session-busy','client-busy',...codexRpcSteps] as const;
 const results = ['ok','failed','waiting','timeout','expired','canceled','cached','unsupported','interrupted'] as const;
 type Op = typeof ops[number];
 type Trigger = typeof triggers[number];

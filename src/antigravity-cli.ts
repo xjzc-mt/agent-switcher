@@ -146,10 +146,10 @@ export function isolatedCli(directory: string, args: string[], original?: Buffer
   return cliLaunch(binary, args, root, true, inheritedEnv);
 }
 
-export function startAcpLogin(directory: string, allowBrowser = true) {
+export function startAcpLogin(directory: string, allowBrowser = true, original?: Buffer, inheritedEnv = process.env) {
   const windows = process.platform === 'win32';
   if (windows && allowBrowser) throw new Error('请在 Windows 官方客户端完成 Antigravity 登录后保存账号');
-  const launch = isolatedCli(directory, ['acp']);
+  const launch = isolatedCli(directory, ['acp'], original, inheritedEnv);
   const linkFile = path.join(directory, 'login-url');
   if (!windows) prepareMacLoginLink(directory);
   const child = withTemporaryProcess(directory, () => spawn(launch.command, launch.args, {
@@ -235,7 +235,7 @@ export function startAcpLogin(directory: string, allowBrowser = true) {
 
 type UsageLaunch = ReturnType<typeof cliLaunch>;
 
-function runUsage(launch: UsageLaunch, isolatedDirectory?: string): Promise<{ stdout: string; code: number | null }> {
+function runUsage(launch: UsageLaunch, isolatedDirectory?: string): Promise<{ stdout: string; stderr: string; code: number | null }> {
   const start = () => spawn(launch.command, launch.args, {
     ...launch.options, detached: process.platform !== 'win32', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -243,8 +243,8 @@ function runUsage(launch: UsageLaunch, isolatedDirectory?: string): Promise<{ st
   if (child.pid && isolatedDirectory) isolatedCliPids.add(child.pid);
   if (child.pid) stepDiagnostic('query-start');
   return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let size = 0, failure: Error | undefined, kill: NodeJS.Timeout | undefined;
+    const chunks: Buffer[] = [], errChunks: Buffer[] = [];
+    let size = 0, errSize = 0, failure: Error | undefined, kill: NodeJS.Timeout | undefined;
     const stop = (message: string) => {
       if (failure) return;
       failure = new Error(message);
@@ -275,6 +275,7 @@ function runUsage(launch: UsageLaunch, isolatedDirectory?: string): Promise<{ st
         }
         tail = text.slice(1 - loginPrompt.length);
         if (stream === child.stdout) chunks.push(chunk);
+        else if (errSize < 4096) { const part = chunk.subarray(0, 4096 - errSize); errChunks.push(part); errSize += part.length; }
       });
     }
     child.once('close', code => {
@@ -287,7 +288,7 @@ function runUsage(launch: UsageLaunch, isolatedDirectory?: string): Promise<{ st
           else if (code === 124) failure = isolatedLaunchFailed();
         }
         if (failure) reject(failure);
-        else resolve({ stdout: Buffer.concat(chunks).toString('utf8'), code });
+        else resolve({ stdout: Buffer.concat(chunks).toString('utf8'), stderr: Buffer.concat(errChunks).toString('utf8'), code });
       });
     });
   });
@@ -295,31 +296,43 @@ function runUsage(launch: UsageLaunch, isolatedDirectory?: string): Promise<{ st
 
 const usageArgs = ['-p', '/usage', '--output-format', 'json'];
 
+function classifyUsageError(raw: string): Error | undefined {
+  const reason = raw.replace(/https?:\/\/[^\s"'<>]+/gi, '');
+  if (/\b(?:429|RESOURCE_EXHAUSTED|too many requests|rate limit(?:ed| exceeded)?)\b/i.test(reason)) {
+    stepDiagnostic('query-limited');
+    return new Error('Antigravity 暂时限制了额度查询，请稍后重试');
+  }
+  if (/\b(?:50[0234]|service unavailable|bad gateway)\b/i.test(reason)) {
+    stepDiagnostic('query-unavailable');
+    return new Error('Antigravity 额度服务暂不可用，请稍后重试');
+  }
+  if (/(?:\b(?:connection refused|connection reset|no such host|network is unreachable|i\/o timeout|deadline exceeded|dial tcp|proxyconnect|temporary failure in name resolution|eof)\b|tls:)/i.test(reason)) {
+    stepDiagnostic('query-network');
+    return new Error('无法连接 Antigravity 额度服务，请检查网络后重试');
+  }
+}
+
 async function readUsage(launch: UsageLaunch, isolatedDirectory?: string): Promise<UsageData> {
-  const { stdout, code } = await runUsage(launch, isolatedDirectory);
+  const { stdout, stderr, code } = await runUsage(launch, isolatedDirectory);
+  const failedFallback = () => new Error(typeof code === 'number' && code !== 0
+    ? `官方 Antigravity CLI 额度查询失败（退出码 ${code}）` : '官方 Antigravity CLI 额度查询失败');
   let response;
   try { response = JSON.parse(stdout); }
-  catch { throw new Error(code === 0 ? '官方 CLI 额度格式无法识别' : '官方 Antigravity CLI 额度查询失败'); }
+  catch {
+    if (code === 0) throw new Error('官方 CLI 额度格式无法识别');
+    throw classifyUsageError(stderr) ?? failedFallback();
+  }
   if (code !== 0 || response?.status === 'ERROR') {
     // CLI diagnostics can contain identifiers and URLs. Return only recognized categories.
-    const reason = typeof response?.error === 'string' ? response.error.replace(/https?:\/\/[^\s"'<>]+/gi, '') : '';
-    if (/\b(?:429|RESOURCE_EXHAUSTED|too many requests|rate limit(?:ed| exceeded)?)\b/i.test(reason)) {
-      stepDiagnostic('query-limited');
-      throw new Error('Antigravity 暂时限制了额度查询，请稍后重试');
-    }
-    if (/\b(?:50[0234]|service unavailable|bad gateway)\b/i.test(reason)) {
-      stepDiagnostic('query-unavailable');
-      throw new Error('Antigravity 额度服务暂不可用，请稍后重试');
-    }
-    if (/\b(?:connection refused|connection reset|no such host|network is unreachable|i\/o timeout|deadline exceeded)\b/i.test(reason)) {
-      stepDiagnostic('query-network');
-      throw new Error('无法连接 Antigravity 额度服务，请检查网络后重试');
-    }
+    const raw = typeof response?.error === 'string' ? response.error : '';
+    const reason = raw.replace(/https?:\/\/[^\s"'<>]+/gi, '');
+    const classified = classifyUsageError(raw) ?? (code !== 0 ? classifyUsageError(stderr) : undefined);
+    if (classified) throw classified;
     if (response?.status === 'ERROR' && /\b(?:401|unauthenticated|invalid_token)\b/i.test(reason)) {
       stepDiagnostic('query-access-rejected');
       throw new AntigravityAccessRejected();
     }
-    throw new Error('官方 Antigravity CLI 额度查询失败');
+    throw failedFallback();
   }
   if (response?.status !== 'SUCCESS' || response.command?.name !== 'usage') throw new Error('官方 CLI 未返回额度');
   return response.command.data || {};
@@ -352,6 +365,15 @@ export async function queryAccessTokenUsage(email: string | undefined, accessTok
     // Keep network configuration while excluding alternate logins and client overrides.
     const launch = isolatedCli(directory, usageArgs, Buffer.from(JSON.stringify(token)), networkEnvironment());
     return await readUsage(launch, directory);
+  } finally { releaseTemporaryCredentials(directory); }
+}
+
+export async function queryAccessTokenPlan(email: string | undefined, accessToken: string, expiry?: string): Promise<string | undefined> {
+  const directory = createTemporaryCredentials('agy-quota');
+  try {
+    const token = { auth_method: 'consumer', id_token_email: email,
+      token: { access_token: accessToken, token_type: 'Bearer', expiry } };
+    return (await startAcpLogin(directory, false, Buffer.from(JSON.stringify(token)), networkEnvironment()).complete).plan;
   } finally { releaseTemporaryCredentials(directory); }
 }
 

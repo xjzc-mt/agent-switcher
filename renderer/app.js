@@ -91,7 +91,9 @@ function canUpdateCredentials(_profile, status) {
 }
 function queryWarning(status) {
   if(status?.state!=='error'||!windows(status).length)return '';
-  return `<span class="account-query-warning" role="img" aria-label="查询失败，显示上次额度" data-tooltip-instant data-tooltip="查询失败，暂显示上次额度；可右键刷新">${icon('warning')}</span>`;
+  const label = AccountPolicy.errorLabel(status) || '查询失败';
+  const tip = status.extra ? `${status.extra}（暂显示上次额度；可右键刷新）` : '查询失败，暂显示上次额度；可右键刷新';
+  return `<span class="account-query-warning" role="img" aria-label="${escapeHTML(label)}，显示上次额度" data-tooltip-instant data-tooltip="${escapeHTML(tip)}">${icon('warning')}</span>`;
 }
 function resetLabel(w) {
   const hasReset=Number.isFinite(w.resetsAt)&&w.resetsAt>0;
@@ -114,7 +116,7 @@ function quotaCells(status, agent = 'codex', current = false, row = false) {
   const wrap = content => row ? `<div class="row-windows ${pro?'pro-windows':''}">${content}${pro?planLabel(status,'plan-tier',agent):''}</div>` : content;
   if(credentialsExpired(status))return wrap(`<span class="account-state auth-expired" data-tooltip-instant data-tooltip="请更新此账号的凭据">${icon('warning')}凭据失效</span>`);
   const ws=AccountPolicy.windows(status, agent);
-  if(!ws.length&&status?.state==='error')return wrap(`<span class="account-state query-failed" data-tooltip-instant data-tooltip="${escapeHTML(status.extra||'暂时无法查询额度，请稍后重试')}">${icon('warning')}查询失败</span>`);
+  if(!ws.length&&status?.state==='error')return wrap(`<span class="account-state query-failed" data-tooltip-instant data-tooltip="${escapeHTML(status.extra||'暂时无法查询额度，请稍后重试')}">${icon('warning')}${escapeHTML(AccountPolicy.errorLabel(status)||'查询失败')}</span>`);
   if(!ws.length)return wrap(`<span class="quota-unavailable" data-tooltip="${escapeHTML(status?.extra||'刷新后查看额度')}">${escapeHTML(status?.state==='ok'?'额度未提供':stateLabels[status?.state]||'额度尚未查询')}</span>`);
   if (agent === 'agy') {
     const primary = AccountPolicy.modelBucket(status, 'gemini'), slots = AccountPolicy.quotaSlots(status, agent);
@@ -143,6 +145,9 @@ const ICON_PATHS = {
   chevron: 'm9 5 7 7-7 7',
   up: 'M12 20V4m-7 7 7-7 7 7',
   down: 'M12 4v16m-7-7 7 7 7-7',
+  shield: 'M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6l7-3zm-2.8 9 2 2 3.8-4',
+  globe: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18',
+  import: 'M12 16V4m-4 4 4-4 4 4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2',
 };
 function icon(name) {
   return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${ICON_PATHS[name]}"/></svg>`;
@@ -297,13 +302,14 @@ function renderCurrentSectionHtml(agent, current, status, statusTip) {
     const account = status.account || current.meta?.email || '未检测到登录账号';
     const title = current.meta?.label || current.name || agent.label;
     const problem = status.state === 'error' && !credentialsExpired(status);
+    const problemTip = problem ? (status.extra ? (windows(status).length ? `${status.extra}（当前显示上次额度）` : status.extra) : (statusTip || '暂时无法查询额度，请稍后重试')) : '';
     const activeChecked = exportSelection.has(profileKey(agent.id, current.name));
     const sub = profileSubscription(agent, current);
     return `
       <section class="current-section"><div class="section-caption">当前使用</div>
       <article class="active-session-card ${selecting && !current.unsaved ? 'selectable' : ''} ${selecting && activeChecked ? 'is-selected' : ''}" data-account-context data-agent="${agent.id}" data-profile="${escapeHTML(current.name)}" tabindex="0" ${selecting && !current.unsaved ? `data-action="toggleExport" role="button" aria-pressed="${activeChecked}"` : 'aria-haspopup="dialog" aria-keyshortcuts="Enter Shift+F10"'} aria-label="当前使用账号 ${escapeHTML(title)}">
         <div class="session-card-header">
-          <div class="session-meta-group"><div class="platform-logo-big">${agentLogo(agent.id, 'current')}</div><div class="session-title-group"><div class="detail-title"><strong class="account-name" data-tooltip-overflow data-tooltip="${escapeHTML(title)}">${escapeHTML(title)}</strong>${status.plan ? planLabel(status,'current-plan') : ''}${expiryPill(sub.cardBadge,sub.detailDate)}${problem ? `<span class="pill-badge pill-query-error" title="${escapeHTML(statusTip)}">${escapeHTML(stateLabels[status.state])}</span>` : ''}</div><div class="session-account-line"><span class="session-account-email" data-tooltip-overflow data-tooltip="${escapeHTML(account)}">${escapeHTML(account)}</span></div></div></div>
+          <div class="session-meta-group"><div class="platform-logo-big">${agentLogo(agent.id, 'current')}</div><div class="session-title-group"><div class="detail-title"><strong class="account-name" data-tooltip-overflow data-tooltip="${escapeHTML(title)}">${escapeHTML(title)}</strong>${status.plan ? planLabel(status,'current-plan') : ''}${expiryPill(sub.cardBadge,sub.detailDate)}${problem ? `<span class="pill-badge pill-query-error" data-tooltip-instant data-tooltip="${escapeHTML(problemTip)}">${escapeHTML(AccountPolicy.errorLabel(status) || stateLabels[status.state])}</span>` : ''}</div><div class="session-account-line"><span class="session-account-email" data-tooltip-overflow data-tooltip="${escapeHTML(account)}">${escapeHTML(account)}</span></div></div></div>
           ${creditBadge(status,true)}<div class="detail-header-actions">${resetTicket(agent,current,status)}${current.unsaved ? button('openSaveModal', '保存当前账号', agent.id) : selecting ? `<span class="selection-check ${activeChecked ? 'checked' : ''}" aria-hidden="true">${activeChecked ? '✓' : ''}</span>` : `${canUpdateCredentials(current, status) ? button('openCredentialUpdate', '更新', agent.id, current.name) : !status.available ? button('reloginAccount', '登录', agent.id, current.name) : ''}${['codex', 'agy'].includes(agent.id) ? button('handleRestartClient', `${icon('restart')} 重启客户端`, agent.id, undefined, 'btn btn-sm btn-restart-client') : ''}`}</div>
         </div>
         <div class="current-quota">${quotaCells(status, agent.id, true)}</div>
@@ -315,8 +321,31 @@ function renderCurrentSectionHtml(agent, current, status, statusTip) {
     <article class="active-session-card unassigned-session-card">
       <div class="session-card-header">
         <div class="session-meta-group"><div class="platform-logo-big unassigned-logo">${agentLogo(agent.id, 'current')}</div><div class="session-title-group"><div class="detail-title"><strong class="unassigned-title">${loginError ? '登录状态待核对' : '暂未激活账号'}</strong></div><div class="session-account-line"><span class="unassigned-tip">${escapeHTML(loginError || '当前未选择任何账号，请从下方备用账号列表中点击「切换」使用')}</span></div></div></div>
+        ${loginError ? `<div class="detail-header-actions">${button('recheckLogin', '重新核对', agent.id, undefined, 'btn btn-sm')}</div>` : ''}
       </div>
     </article></section>`;
+}
+
+function renderEmptyWorkbench(agent, status) {
+  const isAgy = agent.id === 'agy';
+  const detected = !!status.available && (canSaveLocal(agent) || hasIsolatedLogin(agent.id));
+  const loginText = agent.management?.loginLabel || (isAgy ? '登录 Antigravity 账号' : '通过官方浏览器登录');
+  const cliNotice = !hasQuota(agent) ? providerNotice(agent.management) : '';
+  const emblem = `<div class="empty-icon-wrap">${agentLogo(agent.id, 'current')}<span class="empty-gate-badge" aria-hidden="true"><img src="../assets/gate-mark.png" width="14" height="14" alt=""></span></div>`;
+  const trustBar = `<div class="empty-trust-bar"><span class="empty-trust-item">${icon('shield')} 零自建后端</span><span>·</span><span>本机 AES-256-GCM 加密</span><span>·</span><span>仅放行官方域名</span></div>`;
+  if (detected) {
+    const account = status.account || '当前客户端账号';
+    const plan = knownPlan(status) ? planLabel(status, 'empty-detected-plan', agent.id) : '';
+    return `<div class="platform-empty platform-empty-detected">${emblem}<h2>欢迎使用 AgentSwitcher</h2><p>把多个 ${escapeHTML(agent.label)} 账号收进同一窗口，余量一目了然，随时顺手切换。</p>
+      <div class="empty-detected-card"><div class="empty-detected-head"><div class="empty-detected-meta"><span class="empty-detected-status">检测到本机 ${escapeHTML(agent.label)} 已登录</span><strong class="empty-detected-email" data-tooltip-overflow data-tooltip="${escapeHTML(account)}">${escapeHTML(account)}</strong></div>${plan}</div>
+      <div class="empty-detected-actions">${button('openSaveModal', '一键保存为首个账号', agent.id, undefined, 'btn btn-primary')}${button('handleLaunchLogin', '登录其他号', agent.id, undefined, 'btn')}</div></div>
+      <button type="button" class="empty-import-link" data-action="openSaveModal" data-agent="${escapeHTML(agent.id)}" data-tab="session">或直接导入 .ags 备份 / Refresh Token</button>${cliNotice}${trustBar}</div>`;
+  }
+  const desc = isAgy
+    ? '添加多个 Google 个人号，集中对比 Gemini 与 Claude / GPT 模型组余量，一键切换不串号。'
+    : '把个人号、团队号或伙伴借用的账号收进同一窗口，谁还有余量一眼看清，点一下顺手切换。';
+  return `<div class="platform-empty">${emblem}<h2>添加你的第一个 ${escapeHTML(agent.label)} 账号</h2><p>${desc}</p>
+    <div class="empty-actions"><button type="button" class="btn btn-primary" data-action="openSaveModal" data-agent="${escapeHTML(agent.id)}" data-tab="local">${icon('globe')} ${escapeHTML(loginText)}</button><button type="button" class="btn" data-action="openSaveModal" data-agent="${escapeHTML(agent.id)}" data-tab="session">${icon('import')} 导入 .ags 备份或 Token</button></div>${cliNotice}${trustBar}</div>`;
 }
 
 function renderWorkbench() {
@@ -330,8 +359,8 @@ function renderWorkbench() {
   const allSelected = agent.profiles.length > 0 && agent.profiles.every(p => exportSelection.has(profileKey(agent.id, p.name)));
   $('btnRefresh').hidden = !hasQuota(agent) && !!agent.management?.cliStatus;
   $('btnRefresh').title = hasQuota(agent)?`刷新全部 ${agent.label} 账号额度；右键账号可在详情中单独刷新`:'刷新账号列表';
-  if (hasQuota(agent) && !agent.profiles.length && !status.available && status.state !== 'ok' && !(status.state === 'error' && status.extra)) {
-    container.innerHTML = `<div class="platform-empty"><div class="empty-icon-wrap">${agentLogo(agent.id, 'current')}</div><h2>尚未添加该智能体的账号凭据</h2><p>通过本地登录或导入添加 ${escapeHTML(agent.label)} 账号。</p>${button('openSaveModal', '+ 添加账号', agent.id, undefined, 'btn btn-primary')}</div>`;
+  if (!agent.profiles.length && !(status.state === 'error' && status.extra) && (hasQuota(agent) || canSaveLocal(agent) || hasIsolatedLogin(agent.id))) {
+    container.innerHTML = renderEmptyWorkbench(agent, status);
     syncRefreshUi();
     return;
   }
@@ -385,12 +414,17 @@ function trayAccount(agent, profile, positions, freshRows) {
     const privacyLabel = `账号 ${positions.get(profile)}`;
     nickname = nickname && !nickname.includes('@') ? `${nickname} · ${privacyLabel}` : privacyLabel;
   }
-  const plan = knownPlan(status) && AccountPolicy.planInfo(status,agent.id).label;
+  const groupInfo = AccountPolicy.planInfo(status, agent.id);
+  const plan = knownPlan(status) && groupInfo.label;
   const slots = hasQuota(agent) && !expired ? AccountPolicy.quotaSlots(status, agent.id) : [];
   const sub = !expired ? profileSubscription(agent, profile) : undefined;
+  const errorLabel = !expired && status?.state === 'error' ? (AccountPolicy.errorLabel(status) || '查询失败') : undefined;
   const row = {
     name: profile.name, label: nickname, expired,
+    ...(sub?.free ? { free: true } : {}),
     ...(sub?.cardBadge ? { expiry: sub.cardBadge } : {}),
+    ...(errorLabel ? { errorLabel } : {}),
+    group: typeof groupInfo.label === 'string' && !groupInfo.label.includes('@') ? groupInfo.label : undefined,
     plan: typeof plan === 'string' && !plan.includes('@') ? plan : undefined,
     weeklyPro: agent.id === 'codex' && plan === 'Pro' && slots.length === 1 && slots[0].windowMins === 10080 &&
       [status.quota.primaryWindow, status.quota.secondaryWindow].every(w => !w || w.windowMins === 10080),
@@ -595,7 +629,7 @@ function renderCards() {
     if (info !== invalidGroup) quotaStates.push(status);
     if (!groups.has(info.key)) groups.set(info.key, { info, profiles:[], samples:[] });
     const group = groups.get(info.key), slots = info === invalidGroup ? [] : AccountPolicy.quotaSlots(status,agent.id);
-    if (matches(p, plan, info === invalidGroup ? `${info.label} ${invalidCredentialLabel(status)}` : '')) group.profiles.push(p);
+    if (matches(p, plan, info === invalidGroup ? `${info.label} ${invalidCredentialLabel(status)}` : (status?.state === 'error' ? `查询失败 ${AccountPolicy.errorLabel(status)}` : ''))) group.profiles.push(p);
     if (slots.length) group.samples.push(slots);
   }
   for (const group of groups.values()) {
@@ -832,7 +866,7 @@ function accountDetailActions(id,p,status,dialog) {
 }
 function accountDetailStatus(status, id) {
   const expired = credentialsExpired(status);
-  const title = expired ? '凭据失效' : status?.state === 'error' ? '查询失败' : '';
+  const title = expired ? '凭据失效' : status?.state === 'error' ? (AccountPolicy.errorLabel(status) || '查询失败') : '';
   const row = title ? `<div class="detail-status-row"><span class="detail-status ${expired?'is-expired':'is-warning'}">${icon('warning')}${title}</span>${status?.quota?'<span class="detail-history-label">上次额度</span>':''}</div>` : '';
   let note = status?.extra;
   if (!title && !note) {
@@ -1062,7 +1096,7 @@ function requestRefresh(id,profile,force,priority,source = 'automatic') {
   const resolved=profile||agentsData.find(a=>a.id===id)?.profiles.find(p=>p.isActive)?.name;
   return refreshQueue.request(refreshKey(id,resolved),{id,profile:resolved,source},{force,priority,automatic:source === 'automatic' || source === 'on-open'});
 }
-async function refreshSelected(id = currentTab, profile, force = true, trigger, source = 'manual') {
+async function refreshSelected(id = currentTab, profile, force = true, trigger, source = 'detail') {
   if (!hasQuota(agentsData.find(a=>a.id===id))) { await loadStatus(); return; }
   const restoreFocus=trigger?.matches(':focus-visible');
   const previousCheckedAt=detailAccount(id,profile).status?.checkedAt;
@@ -1116,8 +1150,28 @@ function refreshAll(force = false, platform = currentTab, source = force ? 'manu
       } while (batch.requests.size !== count);
       if (batch.manual.size) {
         const done = (await Promise.all([...batch.manual].map(key => batch.requests.get(key)))).filter(o => !o.result?.skipped);
-        const failed = done.filter(o => o.error || o.result?.state !== 'ok').length;
-        if (done.length) showToast(failed ? `已检查 ${done.length} 个账号，${failed} 个未取得新额度` : `已检查 ${done.length} 个账号`, failed ? 'warn' : 'ok');
+        const failedItems = done.filter(o => o.error || o.result?.state !== 'ok');
+        const failed = failedItems.length;
+        if (done.length) {
+          let detail = '';
+          if (failed) {
+            const counts = new Map();
+            for (const item of failedItems) {
+              const label = item.error ? '查询失败' : credentialsExpired(item.result) ? '凭据失效'
+                : AccountPolicy.errorLabel(item.result) || stateLabels[item.result?.state] || '未取得额度';
+              counts.set(label, (counts.get(label) || 0) + 1);
+            }
+            if (counts.size === 1) {
+              const [[only]] = counts;
+              const hints = { 网络异常: '网络异常，请检查网络或代理', 接口限流: '接口限流，请稍后重试', 凭据失效: '凭据失效，请更新凭据', 服务暂忙: '官方服务暂忙，请稍后重试', 订阅受限: '订阅或工作区受限' };
+              const tag = !hints[only] && /（((?:RPC|HTTP|退出码)\s*[^）]+)）/.exec(failedItems[0].result?.extra || '')?.[1];
+              detail = `（${hints[only] || (tag ? `${only} · ${tag}` : only)}）`;
+            } else {
+              detail = `（${[...counts].map(([k, n]) => `${n} 个${k}`).join('，')}）`;
+            }
+          }
+          showToast(failed ? `已检查 ${done.length} 个账号，${failed} 个未取得新额度${detail}` : `已检查 ${done.length} 个账号`, failed ? 'warn' : 'ok');
+        }
       }
     }).finally(() => {
       cancelAnimationFrame(batch.frame);
@@ -1335,6 +1389,8 @@ function updateAddAction() {
   $('modalProfileInput').readOnly = activeDialog.login.updatable;
   $('modalProfileInput').hidden = hideName;
   $('addPanel-local').classList.toggle('saved-login', savedLogin);
+  const launchPrimary = officialOnly || savedLogin || !!activeDialog.login.betweenAccounts || (!!activeDialog.updateTarget && !activeDialog.login.ready);
+  $('btnModalLaunch').classList.toggle('btn-brand-soft', launchPrimary);
   $('btnModalLaunch').textContent=activeDialog.updateTarget?'重新登录':agent?.management?.loginLabel || (savedLogin ? '登录新账号' : '登录其他账号');
   $('btnModalLaunch').disabled = activeDialog.busy;
   $('btnCopyLoginLink').hidden = !isolatedLocal;
@@ -1366,7 +1422,7 @@ function updateAddAction() {
   $('credentialUpdateTarget').hidden = !activeDialog.updateTarget;
   $('credentialUpdateTarget').textContent = activeDialog.updateTarget ? `${activeDialog.updateTarget.profile}${activeDialog.updateTarget.email?' · '+activeDialog.updateTarget.email:''}` : '';
   $('saveModalOverlay').classList.toggle('credential-import-dialog',!!batch);
-  const tokenPrefix = activeDialog.agent === 'agy' ? '1//...' : 'rt_ / rt.';
+  const tokenPrefix = activeDialog.agent === 'agy' ? '1//...' : 'rt_ / rt. / rt-';
   $('sessionCredentials').placeholder = activeDialog.updateTarget
     ? `粘贴凭据 JSON 或一个 Refresh Token (${tokenPrefix})，或直接拖入 JSON 文件`
     : `粘贴凭据 JSON 或 Refresh Token (${tokenPrefix})，或直接拖入 .ags / .zip / .json 文件`;
@@ -1469,7 +1525,7 @@ async function selectAddTab(tab) {
     if (session === activeDialog.generation) { activeDialog.busy = false; updateAddAction(); pollLocalAccount(); }
   }
 }
-function openSaveModal(id, updateTarget) {
+function openSaveModal(id, updateTarget, initialTab) {
   if (!agentEnabled(id)) return;
   clearInterval(activeDialog.pollTimer);
   activeDialog = newAccountDialog(activeDialog.generation + 1);
@@ -1482,8 +1538,8 @@ function openSaveModal(id, updateTarget) {
   if (activeDialog.updateTarget) resetLocalDraft('等待重新登录'); else seedLocalDraft(activeDialog.agent);
   clearAddImport(); showAddError('');
   const local = hasIsolatedLogin(activeDialog.agent) || (!updateTarget && canSaveLocal(list.find(a=>a.id===activeDialog.agent)));
-  activeDialog.tab = local ? 'local' : 'session';
-  $('saveModalOverlay').showModal(); updateAddAction(); pollLocalAccount();
+  activeDialog.tab = initialTab === 'session' ? 'session' : local ? 'local' : 'session';
+  updateAddAction(); $('saveModalOverlay').showModal(); pollLocalAccount();
   $(activeDialog.tab==='session'?'sessionCredentials':$('modalProfileInput').hidden?'btnModalLaunch':'modalProfileInput').focus();
 }
 async function openCredentialUpdate(id,name,target) {
@@ -1800,7 +1856,8 @@ async function submitAddAccount(event) {
 }
 $('sessionCredentials').addEventListener('paste', event => {
   const pasted = event.clipboardData?.getData('text') || '';
-  if (/^\s*(?:[{\["`~]|go-keyring-base64:|(?:eyJ|ew|W3|Wy)[A-Za-z0-9+/=_-]{20,}\s*$)/.test(pasted) && !window.TokenImport.parseRefreshTokenInput(pasted)) {
+  const parsed = window.TokenImport.parseRefreshTokenInput(pasted);
+  if (window.TokenImport.isStructuredPaste(pasted) && !parsed?.tokens?.length) {
     setTimeout(() => $('addAccountForm').requestSubmit(), 0);
   }
 });
@@ -1898,7 +1955,7 @@ async function handleDeleteSelected() {
   finally { await loadStatus(); }
 }
 const actions = {
-  selectTab, openSaveModal: id=>openSaveModal(id), openCredentialUpdate, closeSaveModal, handleModalDetect,
+  selectTab, openSaveModal: (id, _profile, target) => openSaveModal(id, undefined, target?.dataset?.tab), openCredentialUpdate, closeSaveModal, handleModalDetect,
   handleLaunchLogin: id => handleLaunchLogin(id), privateLogin: id => handleLaunchLogin(id, 'private'), handleOfficialLogin, reloginAccount,
   handleSwitchProfile, handleDeleteProfile, cancelDeleteProfile, confirmDeleteProfile, handleExportProfile, handleDeleteSelected, handleRestartClient,
   editProfileExpiry, cancelProfileExpiry, toggleExpiryPerpetual, saveProfileExpiry,
@@ -1937,6 +1994,16 @@ const actions = {
         : '暂未确认 agy CLI 版本。如果刚完成更新，请稍等几秒再试。', 'warn');
     }
     finally { target.disabled = false; }
+  },
+  recheckLogin: async (id, _profile, target) => {
+    target.disabled = true;
+    if (loading) await loading;
+    try {
+      await loadStatus(false, () => window.api.getStatus(true));
+      if (statusRetryAt) return;
+      const status = agentsData.find(agent => agent.id === id)?.status;
+      showToast(status?.state === 'error' && status.extra ? status.extra : '当前登录状态已更新', status?.state === 'error' ? 'error' : 'ok');
+    } finally { target.disabled = false; }
   },
   loadStatus: () => hasQuota(agentsData.find(a=>a.id===currentTab))?refreshAll(true):loadStatus(),
   copyInstruction: async (_id, _profile, target) => {

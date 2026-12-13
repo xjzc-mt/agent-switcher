@@ -88,14 +88,19 @@ module.exports = suite(
     await run(`document.querySelector('[data-account-details]').dismissAccountDialog(false)`);
     const switchCheck = await run(`(() => {
       openSaveModal('codex');
-      const codex = { h: Math.round($('saveModalOverlay').getBoundingClientRect().height), hidden: $('modalProfileInput').hidden, text: $('modalAccountEmail').textContent };
+      const snap = () => ({ h: Math.round($('saveModalOverlay').getBoundingClientRect().height), hidden: $('modalProfileInput').hidden, text: $('modalAccountEmail').textContent, launchSoft: $('btnModalLaunch').classList.contains('btn-brand-soft'), launchPrimary: $('btnModalLaunch').classList.contains('btn-primary'), saveBg: getComputedStyle($('btnConfirmSave')).backgroundColor });
+      const codex = snap();
       document.querySelector('#modalPlatformSelect input[value=agy]').click();
-      const agy = { h: Math.round($('saveModalOverlay').getBoundingClientRect().height), hidden: $('modalProfileInput').hidden, text: $('modalAccountEmail').textContent };
+      const agy = snap();
       return { codex, agy };
     })()`);
     assert.equal(switchCheck.codex.hidden, true);
     assert.equal(switchCheck.agy.hidden, true);
     assert.equal(switchCheck.codex.h, switchCheck.agy.h);
+    assert.equal(switchCheck.codex.launchSoft, true);
+    assert.equal(switchCheck.agy.launchSoft, true);
+    assert.equal(switchCheck.codex.launchPrimary, false);
+    assert.equal(switchCheck.codex.saveBg, 'rgb(238, 242, 247)');
     assert.match(switchCheck.codex.text, /account-1@example\.test（已保存）/);
     assert.match(switchCheck.agy.text, /google-0@example\.test（已保存）/);
     await run(`selectAddTab('session')`);
@@ -111,6 +116,8 @@ module.exports = suite(
     assert.equal(await run(`activeDialog.login.isolated`),true);
     await run(`window.loginTestApi.complete('added-google@example.test');handleModalDetect()`);
     assert.equal(await run(`activeDialog.login.ready`),true);
+    assert.equal(await run(`$('btnModalLaunch').classList.contains('btn-brand-soft')`),false);
+    assert.deepEqual(await run(`$('modalProfileInput').focus();[document.activeElement.id,getComputedStyle($('modalProfileInput')).outlineStyle]`),['modalProfileInput','none']);
     await run(`document.querySelector('#modalProfileInput').value='Google C';confirmSaveProfile()`);
     assert.equal(await run(`agentsData.find(a=>a.id==='agy').active`),'Google A');
     assert.equal(await run(`agentsData.find(a=>a.id==='agy').profiles.some(p=>p.name==='Google C')`),true);
@@ -130,12 +137,27 @@ module.exports = suite(
     assert.ok(await run("document.querySelector('[data-profile=我] .account-main-name').getBoundingClientRect().width > 0"));
     const orderedNames = "trayGroups.find(group => group.id === 'agy').alternates.map(card => card.name)";
     assert.deepEqual(await run(orderedNames), [4,3,5,6,2,1,7,0].map(i => i === 1 ? '我' : groups[i]));
+    assert.deepEqual(await run("trayGroups.find(group => group.id === 'agy').alternates.filter(card => card.free).map(card => card.name)"), ['我']);
     await run("writeLayout('accountGroups.agy', JSON.stringify({order:['antigravity starter quota'],collapsed:['antigravity starter quota']}));setAccountLayout('rows')");
     assert.deepEqual(await run(groupNames), ['Starter', ...expected.filter(label => label !== 'Starter')]);
     assert.ok(await run(`document.querySelector('[data-family="antigravity starter quota"].is-collapsed') !== null`));
     await run("writeLayout('accountGroups.agy', '{}');setAccountLayout('cards')");
-    await run(`{ const a=agentsData.find(a=>a.id==='agy'); a.status={available:false,state:'error',extra:'上次 Antigravity 切换中断，请从账号列表重新切换以核对并恢复登录'};
+    await run(`{ const a=agentsData.find(a=>a.id==='agy'); a.status={available:false,state:'error',extra:'无法读取钥匙串中的 Antigravity 登录项（gemini / antigravity，权限非官方格式），请在官方客户端重新登录或在「钥匙串访问」删除该项'};
       a.profiles.forEach(p=>p.isActive=false); renderWorkbench(); }`);
-    assert.match(await run(`document.querySelector('.unassigned-tip').textContent`), /切换中断/);
+    assert.match(await run(`document.querySelector('.unassigned-tip').textContent`), /权限非官方格式/);
+    assert.equal(await run(`getComputedStyle(document.querySelector('.unassigned-tip')).userSelect`), 'text');
+    await run(`document.querySelector('[data-action=recheckLogin]').click()`);
+    await until(`testApi.calls().some(c => c.method === 'recheck-login') && document.body.innerText.includes('当前登录状态已更新')`);
+    assert.equal(await run(`getComputedStyle(document.querySelector('.toast-message')).userSelect`), 'text');
+    // Verify first-run onboarding empty states (blank & local detected) and Palette A bar token.
+    assert.deepEqual(await run(`(()=>['ample','low'].map(t=>{const el=document.createElement('div');el.dataset.tone=t;document.body.append(el);const s=getComputedStyle(el);const v=[s.getPropertyValue('--tone-bar').trim(),s.getPropertyValue('--tone-bar-fill').includes('linear-gradient')];el.remove();return v;}))()`), [['#1e9566',true],['#c47312',true]]);
+    await run(`{ const a=agentsData.find(x=>x.id==='codex'); a.profiles=[]; a.active=undefined; a.status={available:false,state:'signed-out'}; selectTab('codex'); renderWorkbench(); }`);
+    assert.match(await run(`document.querySelector('.platform-empty h2')?.textContent || ''`), /添加你的第一个 Codex 账号/);
+    assert.match(await run(`document.querySelector('.empty-trust-bar')?.textContent || ''`), /AES-256-GCM/);
+    await run(`document.querySelector('.platform-empty [data-tab="session"]').click()`);
+    assert.equal(await run(`$('saveModalOverlay').open && activeDialog.tab==='session'`), true);
+    await run(`closeSaveModal(); { const a=agentsData.find(x=>x.id==='codex'); a.status={available:true,state:'ok',account:'first@example.test',plan:'plus'}; renderWorkbench(); }`);
+    assert.match(await run(`document.querySelector('.empty-detected-email')?.textContent || ''`), /first@example\.test/);
+    assert.match(await run(`document.querySelector('.platform-empty h2')?.textContent || ''`), /欢迎使用 AgentSwitcher/);
   },
 );

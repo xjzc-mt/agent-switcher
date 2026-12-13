@@ -31,6 +31,7 @@ export interface StatusResult {
   consumedRefreshFingerprint?: string;
   state?: QueryState;
   checkedAt?: string;
+  planCheckedAt?: string;
   refreshFailures?: number;
   spareActivity?: { activeRounds: number; unchangedRounds: number };
   fetchedAt?: string;
@@ -45,7 +46,7 @@ export type CredentialFiles = Record<string, Buffer | null>;
 export interface AuxiliaryCredential { source: string; identity: Identity; files: Record<string, Buffer | null> }
 export type CredentialTracker = <T>(work: () => Promise<T>) => Promise<T>;
 export interface QueryOptions {
-  expectedEmail?: string; allowRefresh?: boolean; renewRejectedBearer?: boolean;
+  expectedEmail?: string; allowRefresh?: boolean; includePlan?: boolean; renewRejectedBearer?: boolean;
   quotaCopies?: Buffer[]; allowUndatedBearer?: boolean; reportRejectedBearer?: boolean; withSharedRenewal?: CredentialTracker;
 }
 export interface CredentialQuery { status: StatusResult; rotated?: Buffer; temporaryDirectory?: string; waitingForClient?: boolean }

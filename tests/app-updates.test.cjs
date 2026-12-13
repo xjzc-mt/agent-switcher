@@ -18,7 +18,7 @@ function signedManifest(version, overrides = {}, privateKey = key.privateKey) {
   const bytes = Buffer.from(JSON.stringify(['com.agent-switcher.app/release/v1', m.version, m.name, m.size, m.sha256]));
   return { ...m, signature: sign(null, bytes, privateKey).toString('base64') };
 }
-const opened = [], sessions = [], fixtures = [];
+const opened = [], shortcuts = [], sessions = [], fixtures = [];
 class Download extends EventEmitter {
   constructor(url) { super(); this.url = url; this.received = 0; }
   getURLChain() { return [this.url]; }
@@ -56,7 +56,16 @@ const load = Module._load;
 Module._load = function(name, ...args) {
   if (name === 'electron') return {
     session: { fromPartition: () => { const network = new Network(); sessions.push(network); return network; } },
-    shell: { openPath: async file => { opened.push(file); return ''; }, openExternal: async url => { opened.push(url); } },
+    shell: {
+      openPath: async file => { opened.push(file); return ''; },
+      openExternal: async url => { opened.push(url); },
+      writeShortcutLink: (shortcutPath, operation, details) => {
+        shortcuts.push({ shortcutPath, operation, details });
+        fs.mkdirSync(path.dirname(shortcutPath), { recursive: true });
+        fs.writeFileSync(shortcutPath, 'LNK');
+        return true;
+      },
+    },
   };
   return load.call(this, name, ...args);
 };
@@ -78,7 +87,7 @@ function fixture(overrides = {}) {
   fixtures.push(value);
   return value;
 }
-afterEach(() => { for (const f of fixtures.splice(0)) { f.updates.stop(); fs.rmSync(f.root, { recursive: true, force: true }); } opened.length = 0; });
+afterEach(() => { for (const f of fixtures.splice(0)) { f.updates.stop(); fs.rmSync(f.root, { recursive: true, force: true }); } opened.length = 0; shortcuts.length = 0; });
 async function until(updates, status) {
   for (let i = 0; i < 100 && updates.getState().status !== status; i++) await new Promise(resolve => setTimeout(resolve, 5));
   assert.equal(updates.getState().status, status);
@@ -960,4 +969,108 @@ test('Windows incremental patch verifies embedded helper SHA-256 manifest, rejec
   assert.equal(spawnMock.mock.callCount(), 1);
   spawnMock.mock.restore();
   await handoff.dispose();
+});
+
+test('startup sweeps orphan AgentSwitcher-update-* in updates and legacy Downloads plus stale ags-install-* stages while preserving active packages, recent/mounted stages, and user files', async t => {
+  const { pruneOrphanInstallStages } = require('../dist/update-handoff');
+  const f = await prepared({ platform: 'win32', arch: 'x64' });
+  const win120 = 'AgentSwitcher-Setup-1.2.0-x64.exe';
+  f.network.responses.push(response(release('1.2.0', true, [win120])));
+  f.network.manifestResponse = response(signedManifest('1.2.0', { name: win120 }));
+  await f.updates.check();
+  const keptFile = await completed(f);
+  f.updates.stop();
+
+  const legacyDownloads = path.join(f.root, 'LegacyDownloads');
+  const legacyOrphanDir = path.join(legacyDownloads, 'AgentSwitcher-update-CvqGm7');
+  fs.mkdirSync(legacyOrphanDir, { recursive: true });
+  fs.writeFileSync(path.join(legacyOrphanDir, 'AgentSwitcher-Setup-0.1.3-x64.exe'), 'old-exe');
+
+  const partialOrphanDir = path.join(f.options.downloadsDir, 'AgentSwitcher-update-JBU0YX');
+  fs.mkdirSync(partialOrphanDir, { recursive: true });
+  fs.writeFileSync(path.join(partialOrphanDir, 'AgentSwitcher-Patch-0.1.5-win-x64.zip.partial'), 'partial');
+
+  const mixedDir = path.join(legacyDownloads, 'AgentSwitcher-update-mixed');
+  fs.mkdirSync(mixedDir, { recursive: true });
+  fs.writeFileSync(path.join(mixedDir, 'AgentSwitcher-Setup-0.1.2-x64.exe'), 'old-exe-2');
+  fs.writeFileSync(path.join(mixedDir, 'my-notes.txt'), 'preserve-user-file');
+
+  // Set up Windows AGS-Temp stages: stale full exe, stale patch payload, fresh stage (< 60s), and stage with unexpected volume/file.
+  const localAppData = path.join(f.root, 'LocalAppData');
+  const agsTemp = path.join(localAppData, 'AGS-Temp');
+  const staleExeStage = path.join(agsTemp, 'ags-install-11111111-1111-4111-8111-111111111111');
+  const stalePatchStage = path.join(agsTemp, 'ags-install-22222222-2222-4222-8222-222222222222');
+  const freshStage = path.join(agsTemp, 'ags-install-33333333-3333-4333-8333-333333333333');
+  const mountedStage = path.join(agsTemp, 'ags-install-44444444-4444-4444-8444-444444444444');
+  fs.mkdirSync(staleExeStage, { recursive: true });
+  fs.writeFileSync(path.join(staleExeStage, 'AgentSwitcher-Setup-0.1.3-x64.exe'), 'staged');
+  fs.mkdirSync(path.join(stalePatchStage, 'payload/helpers'), { recursive: true });
+  fs.writeFileSync(path.join(stalePatchStage, 'payload/bundle.bin'), 'asar');
+  fs.writeFileSync(path.join(stalePatchStage, 'payload/helpers/AgySandbox.exe'), 'helper');
+  fs.mkdirSync(freshStage, { recursive: true });
+  fs.writeFileSync(path.join(freshStage, 'AgentSwitcher-Setup-0.1.5-x64.exe'), 'active');
+  fs.mkdirSync(path.join(mountedStage, 'volume'), { recursive: true });
+
+  const oldDate = new Date(Date.now() - 180_000);
+  for (const d of [staleExeStage, stalePatchStage, mountedStage]) fs.utimesSync(d, oldDate, oldDate);
+
+  const prevLocal = process.env.LOCALAPPDATA;
+  process.env.LOCALAPPDATA = localAppData;
+  t.after(() => { if (prevLocal === undefined) delete process.env.LOCALAPPDATA; else process.env.LOCALAPPDATA = prevLocal; });
+
+  const restarted = new AppUpdates({ ...f.options, legacyDownloadsDirs: [legacyDownloads] }, key.publicKey);
+  restarted.stop();
+  pruneOrphanInstallStages('win32');
+
+  assert.equal(fs.existsSync(keptFile), true, 'Active pending download must be kept');
+  assert.equal(fs.existsSync(legacyOrphanDir), false, 'Legacy Downloads orphan directory must be swept');
+  assert.equal(fs.existsSync(partialOrphanDir), false, 'Partial orphan directory must be swept');
+  assert.equal(fs.existsSync(path.join(mixedDir, 'AgentSwitcher-Setup-0.1.2-x64.exe')), false);
+  assert.equal(fs.readFileSync(path.join(mixedDir, 'my-notes.txt'), 'utf8'), 'preserve-user-file');
+  assert.equal(fs.existsSync(staleExeStage), false, 'Stale AGS-Temp installer stage must be swept');
+  assert.equal(fs.existsSync(stalePatchStage), false, 'Stale AGS-Temp patch payload stage must be swept');
+  assert.equal(fs.existsSync(freshStage), true, 'Recent AGS-Temp stage under 60s must stay untouched');
+  assert.equal(fs.existsSync(mountedStage), true, 'Stage with non-managed or volume directory must stay untouched');
+});
+
+test('Windows packaged startup restores a missing Desktop shortcut once, respects subsequent user deletion, and keeps explicit build.nsis config', () => {
+  const pkg = require('../package.json');
+  assert.deepEqual(pkg.build.nsis, {
+    oneClick: true,
+    perMachine: false,
+    createDesktopShortcut: 'always',
+    createStartMenuShortcut: true,
+  });
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ags-shortcut-'));
+  const desktopDir = path.join(root, 'OneDrive', '桌面');
+  const execPath = path.join(root, 'Programs', 'agent-switcher', 'AgentSwitcher.exe');
+  fs.mkdirSync(desktopDir, { recursive: true });
+  fs.mkdirSync(path.dirname(execPath), { recursive: true });
+  fs.writeFileSync(execPath, 'MZ');
+
+  try {
+    const baseOpts = {
+      currentVersion: '0.1.6', platform: 'win32', arch: 'x64', isPackaged: true,
+      execPath, desktopDir, userDataDir: root, downloadsDir: path.join(root, 'updates'),
+      autoDownload: false, onChange: () => {},
+    };
+    const first = new AppUpdates(baseOpts, key.publicKey);
+    first.stop();
+    const lnk = path.join(desktopDir, 'AgentSwitcher.lnk');
+    assert.equal(fs.existsSync(lnk), true);
+    assert.equal(shortcuts.length, 1);
+    assert.equal(shortcuts[0].operation, 'create');
+    assert.equal(shortcuts[0].details.target, execPath);
+    assert.equal(shortcuts[0].details.appUserModelId, 'com.agent-switcher.app');
+
+    // User intentionally removes the desktop icon; future launches/upgrades must not nag-recreate it.
+    fs.rmSync(lnk);
+    const second = new AppUpdates({ ...baseOpts, currentVersion: '0.1.7' }, key.publicKey);
+    second.stop();
+    assert.equal(fs.existsSync(lnk), false);
+    assert.equal(shortcuts.length, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

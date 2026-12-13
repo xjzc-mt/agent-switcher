@@ -2,11 +2,11 @@ import { replacePrivateFile } from './private-files';
 import fs from 'fs';
 import path from 'path';
 import { createHash, KeyObject } from 'crypto';
-import { session, DownloadItem, Session } from 'electron';
+import { session, shell, DownloadItem, Session } from 'electron';
 import { pipeline } from 'node:stream/promises';
 import {
-  installMode, InvalidMacBundle, InvalidPatchBundle, patchableRuntimeId,
-  prepareHandoff, privateInstallStage, type InstallEnvironment, type UpdateHandoff,
+  installMode, InvalidMacBundle, InvalidPatchBundle, MANAGED_UPDATE_ASSET_RE, patchableRuntimeId,
+  prepareHandoff, privateInstallStage, pruneOrphanInstallStages, type InstallEnvironment, type UpdateHandoff,
 } from './update-handoff';
 import {
   manifestName, PatchReleaseManifest, releaseAssetName, releasePatchAssetName,
@@ -17,7 +17,7 @@ const REPO = 'https://github.com/xjzc-mt/agent-switcher';
 const API = 'https://api.github.com/repos/xjzc-mt/agent-switcher/releases/latest';
 const DAY = 24 * 60 * 60 * 1000;
 const DIRECTORY_PREFIX = 'AgentSwitcher-update-';
-const MANAGED_ASSET_RE = /^AgentSwitcher-(?:Patch-|Setup-)?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-(?:arm64|x64|win-x64)\.(?:dmg|exe|zip)$/;
+const MANAGED_ASSET_RE = MANAGED_UPDATE_ASSET_RE;
 const RETIRED_VERSIONS = new Set(['1.0.0', '1.0.1']);
 const stableVersion = (value: unknown): value is string => typeof value === 'string' && value.length < 80 && /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(value);
 export function newerVersion(version: string, current: string): boolean {
@@ -47,6 +47,7 @@ interface ReleaseRecord {
 }
 interface Options extends InstallEnvironment {
   currentVersion: string; userDataDir: string; downloadsDir: string;
+  legacyDownloadsDirs?: string[]; desktopDir?: string;
   arch: string; autoDownload?: boolean; onChange: (state: UpdateState) => void;
 }
 interface ActiveDownload {
@@ -87,6 +88,7 @@ export class AppUpdates {
   private retryAt = 0;
   private timer?: ReturnType<typeof setInterval>;
   private stopped = false;
+  private desktopShortcutEnsured = false;
   private readonly file: string;
   private readonly network: Session;
   private readonly onWillDownload = (event: Electron.Event, item: DownloadItem) => this.acceptDownload(event, item);
@@ -98,6 +100,9 @@ export class AppUpdates {
       autoCheck: true, autoDownload: options.autoDownload ?? true, installMode: installMode(options),
     };
     this.readCache();
+    this.pruneOrphanDownloads();
+    pruneOrphanInstallStages(options.platform);
+    this.ensureDesktopShortcutOnce();
     this.network = session.fromPartition('ags-app-updates');
     this.network.on('will-download', this.onWillDownload);
   }
@@ -113,19 +118,67 @@ export class AppUpdates {
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     replacePrivateFile(this.file, JSON.stringify({
       autoCheck: this.state.autoCheck, autoDownload: this.state.autoDownload,
+      ...(this.desktopShortcutEnsured ? { desktopShortcutEnsured: true } : {}),
       lastCheckedAt: this.state.lastCheckedAt, nextAutomaticCheck: this.nextAutomaticCheck,
       retryAt: this.retryAt, record: this.record, downloadedPath: this.downloadedPath,
     }));
   }
+  private ownedRoots(): string[] {
+    return [...new Set([this.options.downloadsDir, ...(this.options.legacyDownloadsDirs || [])].map(d => path.resolve(d)))];
+  }
   private ownedFile(file: unknown, name: string): file is string {
     if (typeof file !== 'string' || path.basename(file) !== name) return false;
     const directory = path.dirname(file);
-    if (path.dirname(directory) !== path.resolve(this.options.downloadsDir) || !path.basename(directory).startsWith(DIRECTORY_PREFIX)) return false;
-    try { return fs.lstatSync(directory).isDirectory() && fs.lstatSync(file).isFile(); } catch { return false; }
+    if (!this.ownedRoots().includes(path.dirname(directory)) || !path.basename(directory).startsWith(DIRECTORY_PREFIX)) return false;
+    try {
+      const dirStat = fs.lstatSync(directory), fileStat = fs.lstatSync(file);
+      return !dirStat.isSymbolicLink() && dirStat.isDirectory() && !fileStat.isSymbolicLink() && fileStat.isFile();
+    } catch { return false; }
   }
   private pruneManagedFile(file: unknown) {
     if (typeof file !== 'string' || !MANAGED_ASSET_RE.test(path.basename(file)) || !this.ownedFile(file, path.basename(file))) return;
     try { fs.rmSync(file, { force: true }); fs.rmdirSync(path.dirname(file)); } catch { /* Leave non-empty directories intact. */ }
+  }
+  private pruneOrphanDownloads() {
+    const keptDir = this.downloadedPath ? path.resolve(path.dirname(this.downloadedPath)) : undefined;
+    for (const root of this.ownedRoots()) {
+      let entries: string[];
+      try {
+        const stat = fs.lstatSync(root, { throwIfNoEntry: false });
+        if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) continue;
+        entries = fs.readdirSync(root);
+      } catch { continue; }
+      for (const entry of entries) {
+        if (!entry.startsWith(DIRECTORY_PREFIX)) continue;
+        const dir = path.join(root, entry);
+        if (path.resolve(dir) === keptDir) continue;
+        try {
+          const stat = fs.lstatSync(dir);
+          if (stat.isSymbolicLink() || !stat.isDirectory()) continue;
+          for (const child of fs.readdirSync(dir)) {
+            const assetName = child.endsWith('.partial') ? child.slice(0, -8) : child;
+            if (!MANAGED_ASSET_RE.test(assetName)) continue;
+            const childPath = path.join(dir, child);
+            const cStat = fs.lstatSync(childPath);
+            if (!cStat.isSymbolicLink() && cStat.isFile()) fs.rmSync(childPath, { force: true });
+          }
+          fs.rmdirSync(dir);
+        } catch { /* Preserve non-empty or busy directories. */ }
+      }
+    }
+  }
+  private ensureDesktopShortcutOnce() {
+    if (this.options.platform !== 'win32' || !this.options.isPackaged || this.desktopShortcutEnsured) return;
+    const desktop = this.options.desktopDir, target = this.options.execPath || process.execPath;
+    if (!desktop || !target || !path.isAbsolute(target)) return;
+    const shortcut = path.join(desktop, 'AgentSwitcher.lnk');
+    try {
+      const ok = fs.existsSync(shortcut) || (typeof shell?.writeShortcutLink === 'function' && shell.writeShortcutLink(shortcut, 'create', {
+        target, cwd: path.dirname(target), appUserModelId: 'com.agent-switcher.app',
+        description: 'Multi-account & quota manager for AI coding agents',
+      }));
+      if (ok) { this.desktopShortcutEnsured = true; this.save(); }
+    } catch { /* Never block startup if Desktop is unavailable. */ }
   }
   private usingPatch(record = this.record): boolean {
     return !!record?.patch && !record.patchDisabled && record.info.name === record.patch.name;
@@ -145,6 +198,7 @@ export class AppUpdates {
   private readCache() {
     try {
       const cached = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+      this.desktopShortcutEnsured = cached.desktopShortcutEnsured === true;
       this.state.autoCheck = cached.autoCheck !== false;
       this.state.autoDownload = typeof cached.autoDownload === 'boolean' ? cached.autoDownload : (this.options.autoDownload ?? true);
       if (Number.isFinite(cached.lastCheckedAt)) this.state.lastCheckedAt = cached.lastCheckedAt;
@@ -477,7 +531,7 @@ export class AppUpdates {
       this.active = undefined;
       this.changed({ status: 'downloaded', progress: undefined, message: undefined });
       try { this.save(); }
-      catch { this.changed({ message: '安装包已下载，可正常打开；下载记录未能保存，重启后可在下载目录中找到' }); }
+      catch { this.changed({ message: '安装包已下载，可立即安装；下载记录未能保存，重启后需重新下载' }); }
     } catch (error) { this.failDownload(active, (error as Error).message, true); }
   }
   cancel(userInitiated = true) {

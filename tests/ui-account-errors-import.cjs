@@ -19,16 +19,22 @@ module.exports = suite(
         return {expired:expired.querySelector('.auth-expired')?.textContent,expiredColor:getComputedStyle(expired.querySelector('.auth-expired')).color,
           expiredQuotas:expired.querySelectorAll('.quota-cell,.credit-corner,.credit-badge,.reset-ticket').length,
           action:expired.querySelector('.card-actions button').dataset.action,
-          warning:!!cached.querySelector('.account-query-warning'),cachedQuotas:cached.querySelectorAll('.quota-cell[data-tone="cached"]').length,
+          warning:!!cached.querySelector('.account-query-warning'),warningTip:cached.querySelector('.account-query-warning')?.dataset.tooltip,
+          cachedQuotas:cached.querySelectorAll('.quota-cell[data-tone="cached"]').length,
           missing:missing.querySelector('.query-failed')?.textContent,missingColor:getComputedStyle(missing.querySelector('.query-failed')).color,
           overflow:[expired,cached,missing].some(e=>e.scrollWidth>e.clientWidth+1)};
       })()`);
       assert.equal(view.expired,'凭据失效');assert.equal(view.expiredQuotas,0);assert.equal(view.action,'openCredentialUpdate');
       assert.equal(await run(`document.querySelector('[data-profile="工作账号"] [data-action="openCredentialUpdate"]').textContent`),'更新');
-      assert.equal(view.warning,true);assert.equal(view.cachedQuotas,2);assert.equal(view.missing,'查询失败');
+      assert.equal(view.warning,true);assert.match(view.warningTip,/请检查网络或代理后点击刷新重试/);assert.equal(view.cachedQuotas,2);assert.equal(view.missing,'查询失败');
       assert.notEqual(view.expiredColor,view.missingColor);assert.equal(view.overflow,false);
       await capture(`account-errors-${layout}.png`);
     }
+    await run(`agentsData[0].status={...agentsData[0].status,state:'error',extra:'请检查网络或代理后点击刷新重试'};agentsData[0].profiles[3].meta.snapshot.extra='官方接口请求过于频繁（429）';renderWorkbench()`);
+    assert.equal(await run(`document.querySelector('.pill-query-error')?.textContent`),'网络异常');
+    assert.match(await run(`document.querySelector('.pill-query-error')?.dataset.tooltip||''`),/请检查网络或代理/);
+    assert.equal(await run(`document.querySelector('[data-profile="备用账号"] .query-failed')?.textContent`),'接口限流');
+    await run(`agentsData[0].status={...agentsData[0].status,state:'ok',extra:undefined};delete agentsData[0].profiles[3].meta.snapshot.extra;renderWorkbench()`);
     await run(`agentsData[0].profiles[3].meta.snapshot.authFailure='authentication-rejected';renderWorkbench()`);
     await run(`document.querySelector('[data-profile="备用账号"] .card-actions button').click()`);
     assert.equal(await run(`$('saveModalOverlay').open`),true);

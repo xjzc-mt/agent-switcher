@@ -26,13 +26,16 @@ test('Codex failures preserve the RPC stage and disclosed status across restart,
     stop() { queueMicrotask(handlers.onClose); },
   }));
   for (failure of [
-    { id:1, message:'workspace routing discovery failed', guidance:/刷新重试/ },
+    { id:1, message:'workspace routing discovery failed', guidance:/网络或代理/ },
+    { id:1, message:'error sending request for url (https://chatgpt.com/backend-api/' + secret + ')', guidance:/网络或代理/ },
+    { id:1, message:'unclassified internal failure ' + secret, guidance:/额度查询未完成（RPC -32603）/ },
     { id:2, message:'failed to fetch codex rate limits: GET https://example.test/' + secret + ' failed: 429 Too Many Requests; body=token_revoked ' + secret, guidance:/请求过于频繁/ },
     { id:2, status:403, message:'unauthorized: ' + secret, guidance:/确认订阅状态/ },
     { id:2, message:'getaddrinfo ENOTFOUND ' + secret, guidance:/网络或代理/ },
   ]) {
     await assert.rejects(runDiagnostic('refresh','codex','manual',secret,() => agent.queryLiveRpc(dir, false)), error => {
       assert.match(error.message, failure.guidance);
+      assert.doesNotMatch(error.message, /更新凭据/);
       assert.equal(error.authFailure, undefined);
       assert.ok(!error.message.includes(secret));
       return true;
@@ -44,7 +47,8 @@ test('Codex failures preserve the RPC stage and disclosed status across restart,
   assert.ok(!JSON.stringify(ops).includes(secret));
   const errors = ops.flatMap(op => op.steps).filter(step => step.rpcCode === -32603);
   assert.deepEqual(errors.map(s => [s.step,s.httpStatus,s.reason]).sort(),
-    [['rpc-account-read',undefined,'workspace-routing'],['rpc-rate-limits',undefined,undefined],
+    [['rpc-account-read',undefined,undefined],['rpc-account-read',undefined,undefined],
+      ['rpc-account-read',undefined,'workspace-routing'],['rpc-rate-limits',undefined,undefined],
       ['rpc-rate-limits',403,undefined],['rpc-rate-limits',429,undefined]]);
 });
 

@@ -10,7 +10,8 @@ import type { StatusResult } from './agents/base';
 export const STORE_DIR = path.join(os.homedir(), '.agent-switcher');
 const META_FILE = path.join(STORE_DIR, 'meta.json');
 export const PENDING_RENAME_FILE = path.join(STORE_DIR, '.pending-rename.json');
-export interface Meta { version: number; activeProfiles: Record<string, string> }
+export interface LiveSnapshot { identity: string; status: StatusResult }
+export interface Meta { version: number; activeProfiles: Record<string, string>; liveSnapshots?: Record<string, LiveSnapshot> }
 export interface PendingCaseRename {
   agentId: string;
   oldName: string;
@@ -158,6 +159,19 @@ export function clearActiveProfile(id: string): void {
   const meta = readMeta(); delete meta.activeProfiles[id]; writeMeta(meta);
 }
 export function getActiveProfile(id: string): string | undefined { return readMeta().activeProfiles[id]; }
+export function getLiveSnapshot(id: string): LiveSnapshot | undefined {
+  if (!fs.existsSync(META_FILE)) return undefined;
+  try { return readMeta().liveSnapshots?.[id]; } catch { return undefined; }
+}
+export function setLiveSnapshot(id: string, value?: LiveSnapshot): void {
+  const meta = readMeta();
+  if (value) (meta.liveSnapshots ??= {})[id] = value;
+  else if (meta.liveSnapshots) {
+    delete meta.liveSnapshots[id];
+    if (!Object.keys(meta.liveSnapshots).length) delete meta.liveSnapshots;
+  }
+  writeMeta(meta);
+}
 export function profileExists(id: string, name: string): boolean {
   return fs.existsSync(profileDir(id, name));
 }

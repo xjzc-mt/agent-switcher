@@ -35,7 +35,7 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.on('app-quit-state', listener);
     return () => ipcRenderer.removeListener('app-quit-state', listener);
   },
-  getStatus: () => ipcRenderer.invoke('get-status'),
+  getStatus: (retry?: boolean) => ipcRenderer.invoke('get-status', retry),
   copyAntigravityCli: (mode: 'command' | 'prompt') => ipcRenderer.invoke('copy-antigravity-cli', mode),
   recheckAntigravityCli: () => ipcRenderer.invoke('recheck-antigravity-cli'),
   setSidebarLayout: (collapsed: boolean, width: number) => ipcRenderer.invoke('set-sidebar-layout', collapsed, width),

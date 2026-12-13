@@ -99,8 +99,10 @@ contextBridge.exposeInMainWorld('nameTestApi',{
   blockNext:()=>{blockNextRename=true;},
   release:()=>releaseRename?.(),
 });
-let statusReads = 0, failStatusReads = false;
+let statusReads = 0, failStatusReads = false, refreshSources = [];
 contextBridge.exposeInMainWorld('refreshTestApi', {
+  sources:()=>refreshSources,
+  clearSources:()=>{refreshSources=[];},
   blockAll:()=>{refreshBarrier=new Promise(resolve=>{releaseRefreshBarrier=resolve;});},
   releaseAll:()=>{refreshBarrier=undefined;releaseRefreshBarrier?.();releaseRefreshBarrier=undefined;},
   reuseNext:()=>{reuseNextRefresh=true;},
@@ -122,8 +124,9 @@ contextBridge.exposeInMainWorld('refreshTestApi', {
   nextCredit:balance=>{nextRefreshCredit=balance;},
 });
 contextBridge.exposeInMainWorld('testApi', {calls:()=>calls, clearInjection:()=>{profiles[2].meta.snapshot.plan='plus';}, setImportMode:value=>{importMode=value;}, blockNextRefresh:name=>{blockNextRefresh=name || true;}, releaseRefresh:()=>releaseRefresh?.(), spendingCredits:()=>{ const activity={lastDecreaseAt:new Date().toISOString(),previousBalance:'12.5',currentBalance:'11.5'}; profiles[0].meta.snapshot.creditActivity=activity; profiles[0].meta.snapshot.quota.credits.balance='11.5'; profiles[1].meta.snapshot.creditActivity={...activity,previousBalance:'4.2',currentBalance:'3.2'}; profiles[1].meta.snapshot.quota.credits.balance='3.2'; }, rename:()=>{data[0].profiles[2].name="O'Reilly & <team>";}, inject:()=>{data[0].profiles[2].meta.snapshot.plan='<img src=x onerror="window.injected=true">';}});
-async function fixtureDashboard() {
+async function fixtureDashboard(retry) {
    statusReads++;
+   if (retry === true) calls.push({ method: 'recheck-login' });
    if(failStatusReads)throw new Error('模拟账号列表读取失败');
    const mins = { '1m':1, '3m':3, '5m':5, '15m':15, '30m':30, manual:Infinity };
    const live = mins[settings.liveRefreshInterval], spare = mins[settings.spareRefreshInterval];
@@ -213,9 +216,10 @@ contextBridge.exposeInMainWorld('api', {
    pendingCredentialUpdate=undefined;return {ok:true,agent:id,profile:name};
  },
  cancelImport:async()=>{calls.push({method:'cancel-import'});},
- refreshAccount:async(id,name,force)=>{
+ refreshAccount:async(id,name,force,source)=>{
    if(typeof force!=='boolean')throw new Error('force must be a boolean');
    calls.push({method:'refresh',id,name,force});
+   refreshSources.push({id,name,force,source});
    if(refreshBarrier)await refreshBarrier;
    if(blockNextRefresh===true || blockNextRefresh===name){blockNextRefresh=false;await new Promise(resolve=>{releaseRefresh=resolve;});releaseRefresh=undefined;}
    if(failNextRefresh){failNextRefresh=false;return {ok:false,error:'fixture query failed'};}

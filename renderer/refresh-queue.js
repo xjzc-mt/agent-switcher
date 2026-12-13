@@ -25,6 +25,7 @@
         job.force ||= force;
         if (job.state === 'queued' && job.priority < priority) {
           job.priority = priority;
+          job.payload = payload;
           // Preserve the foreground list order for promoted and newly enqueued rows alike.
           this.jobs.delete(key);
           this.jobs.set(key, job);

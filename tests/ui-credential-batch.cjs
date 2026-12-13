@@ -24,6 +24,41 @@ module.exports = suite(
     await run(`$('sessionCredentials').value='["rt.1.synthetic_dot_one", "rt_synthetic_two"]'; $('sessionCredentials').dispatchEvent(new Event('input'));`);
     assert.equal(await run("$('tokenImportCount').textContent"), '已识别 2 个 Token');
     assert.equal(await run("$('btnConfirmSave').textContent"), '导入 2 个账号');
+    // Browser-side regressions: standalone '----' token, conflicting refresh aliases, mixed keyring+RT array, and indented array bare Base64 ('Wwog...')
+    await run(`$('sessionCredentials').value='rt_uiAlpha----uiBeta'; $('sessionCredentials').dispatchEvent(new Event('input'));`);
+    assert.equal(await run("$('tokenImportCount').textContent"), '已识别 1 个 Token');
+    await run(`$('sessionCredentials').value='alpha@example.test----rt-LongStartA01----restMoreThan32Chars1234123451234567890'; $('sessionCredentials').dispatchEvent(new Event('input'));`);
+    assert.equal(await run("$('tokenImportCount').textContent"), '已识别 1 个 Token');
+    for (const [badJson, errRe] of [
+      ['{"refresh_token":"rt_ui_1","rt":"rt_ui_2"}', /冲突的凭据字段/],
+      ['{"tokens":{"refresh_token":"rt_Inner"},"token":"rt_Outer"}', /冲突的凭据字段/],
+      ['{"refresh_token":"rt_DupA","refresh_token":"rt_DupB"}', /重复字段/],
+      ['// 备用账号\n{"refresh_token":"rt_First","refresh_token":"rt_Last"}', /重复字段/],
+    ]) {
+      await run(`$('addAccountError').textContent=''; $('sessionCredentials').value=${JSON.stringify(badJson)}; $('sessionCredentials').dispatchEvent(new Event('input'));`);
+      assert.equal(await run("$('tokenImportCount').hidden"), true, badJson);
+      await run("submitAddAccount({preventDefault(){}})");
+      assert.match(await run("$('addAccountError').textContent"), errRe, badJson);
+      assert.equal(await run("testApi.calls().some(c=>c.method==='import-tokens'||c.method==='preview-credentials')"), false, badJson);
+    }
+    await run(`$('addAccountError').textContent=''; $('sessionCredentials').value='{"refresh_token":"rt_Unfinished"'; $('sessionCredentials').dispatchEvent(new Event('input'));`);
+    assert.equal(await run("$('tokenImportCount').hidden"), true);
+    await run("submitAddAccount({preventDefault(){}})");
+    assert.equal(await run("testApi.calls().some(c=>c.method==='import-tokens')"), false);
+    assert.match(await run("$('addAccountError').textContent"), /客户端凭据 JSON/);
+    await run(`$('addAccountError').textContent=''; $('sessionCredentials').value='{"rt":"rt_SyntheticFixtureWork12345","remark":"[工作] 备用"}'; $('sessionCredentials').dispatchEvent(new Event('input'));`);
+    assert.equal(await run("$('tokenImportCount').textContent"), '已识别 1 个 Token');
+    assert.equal(await run("$('btnConfirmSave').textContent"), '导入 1 个账号');
+    assert.equal(await run(`window.TokenImport.isStructuredPaste('// 注释头\\n{"email":"a@example.test","rt":"1//04abc", // 尾逗号\\n}')`), true);
+    const prettyB64 = Buffer.from(JSON.stringify([{ tokens: { refresh_token: 'rt_pretty' } }], null, 2)).toString('base64');
+    assert.equal(await run(`window.TokenImport.isEncodedJsonPayload(${JSON.stringify(prettyB64)})`), true);
+    assert.equal(await run(`window.TokenImport.isEncodedJsonPayload(${JSON.stringify(prettyB64 + 'EXTRA')})`), false);
+    const mixedUi = JSON.stringify(['go-keyring-base64:' + Buffer.from('{"tokens":{"refresh_token":"rt_kr"}}').toString('base64'), 'rt_bare_ui']);
+    await run(`$('addAccountError').textContent=''; $('sessionCredentials').value=${JSON.stringify(mixedUi)}; $('sessionCredentials').dispatchEvent(new Event('input'));`);
+    assert.equal(await run("$('tokenImportCount').hidden"), true);
+    await run("submitAddAccount({preventDefault(){}})");
+    assert.equal(await run("testApi.calls().some(c=>c.method==='import-tokens')"), false);
+    assert.equal(await run("testApi.calls().at(-1)?.method"), 'preview-credentials');
     await run(`$('sessionCredentials').value='"access_token": "ya29.a0SyntheticShortLivedToken123456",'; $('sessionCredentials').dispatchEvent(new Event('input'));`);
     assert.equal(await run("$('tokenImportCount').hidden"), true);
     await run("submitAddAccount({preventDefault(){}})");

@@ -48,14 +48,15 @@ try { fs.readFileSync(path.join(realHome,'.agent-switcher/probe'));process.exit(
 try { fs.writeFileSync(path.join(realHome,'outside'),'unexpected');process.exit(22); } catch {}
 try { cp.execFileSync('/usr/bin/security',['help'],{stdio:'pipe'});process.exit(23); } catch {}
 if(process.env.GEMINI_API_KEY||process.env.SSH_TTY||process.env.AGY_LLM_GATEWAY_API_KEY)process.exit(24);
-if(mode==='access-only'||mode==='access-undated') {
+if(mode==='access-only'||mode==='access-undated'||mode==='access-plan') {
  const auth=JSON.parse(fs.readFileSync(file,'utf8'));
  const keys=mode==='access-undated'?'access_token,token_type':'access_token,expiry,token_type';
- if(!process.argv.includes('/usage')||process.env.AGY_LLM_GATEWAY_API_KEY||
+ const expectedArg=mode==='access-plan'?'acp':'/usage';
+ if(!process.argv.includes(expectedArg)||process.env.AGY_LLM_GATEWAY_API_KEY||
    Object.keys(auth).sort().join()!=='auth_method,id_token_email,token'||
    Object.keys(auth.token).sort().join()!==keys||
    auth.id_token_email!=='readonly@example.test'||auth.token.access_token!=='fixture-readonly'||
-   (mode==='access-only'&&!(Date.parse(auth.token.expiry)>Date.now())))process.exit(25);
+   (mode!=='access-undated'&&!(Date.parse(auth.token.expiry)>Date.now())))process.exit(25);
 }
 if(process.argv.includes('/usage')) {
  if(mode==='unchanged-usage-failure'&&!JSON.parse(fs.readFileSync(file)).token.refresh_token)process.exit(3);
@@ -69,6 +70,10 @@ if(process.argv.includes('/usage')) {
  if(mode.startsWith('usage-error-')) {
    console.log(JSON.stringify({status:'ERROR',error:'Eligibility check failed: '+mode.slice('usage-error-'.length)}));
    process.exit(1);
+ }
+ if(mode.startsWith('stderr-error-')) {
+   process.stderr.write(mode.slice('stderr-error-'.length)+'\\n');
+   process.exit(7);
  }
  if(mode==='usage-error')process.exit(3);
  console.log(JSON.stringify({status:'SUCCESS',response:'Authentication required. Please visit the URL to log in:',num_turns:0,command:{name:'usage',data:{groups:[{name:'Gemini Models',buckets:[{id:'g-5h',name:'Five hours',window:'5h',remaining_fraction:.8}]}]}}}));
@@ -84,6 +89,7 @@ rl.on('line',line=>{
  if(mode==='lost-auth-reply')process.exit(19);
  if(mode==='invalid')return send({id:msg.id,error:{message:'invalid_grant'}});
  if(mode==='unchanged-usage-failure')return send({id:msg.id,result:{}});
+ if(mode==='access-plan')return send({id:msg.id,result:{_meta:{antigravity:{tier:{name:'Google AI Ultra',id:'g1-ultra-tier'}}}}});
  if(fs.existsSync(file)&&mode!=='login-after-authenticate') {
   const auth=JSON.parse(fs.readFileSync(file));auth.token.access_token='fixture-rotated';auth.token.expiry='2027-01-01T00:00:00Z';
   if(mode==='import-token') {
@@ -309,6 +315,14 @@ test('a running client reads its own renewed token and never opens a second logi
       assert.ok(!status.authExpired);
       await assert.rejects(usage.mock.calls.at(-1).result, err => (err instanceof cli.AntigravityAccessRejected) === (reason === '401'));
     }
+  }
+  for (const [reason, expected] of [['dial tcp 127.0.0.1:443: i/o timeout', /检查网络/], ['401 raw panic https://fixture.invalid/secret', /退出码 7/]]) {
+    fs.writeFileSync(behaviorFile, 'stderr-error-' + reason);
+    const { status } = await agent.queryCredential(renewed, { allowRefresh: false, withSharedRenewal: work => work() });
+    assert.equal(status.state, 'error');
+    assert.match(status.extra, expected);
+    assert.ok(!status.extra.includes('fixture.invalid'));
+    await assert.rejects(usage.mock.calls.at(-1).result, err => !(err instanceof cli.AntigravityAccessRejected));
   }
   for (const mode of ['login-on-stderr', 'login-on-stdout']) {
     fs.writeFileSync(behaviorFile, mode);
@@ -608,4 +622,21 @@ test('isolated official login can be canceled, saved, and used to update only th
     await assert.rejects(login.update('new',wrong.attempt),/不属于/);
     assert.equal(agent.identity(profileDir('agy','new')).email,'new@example.test');assert.deepEqual(live,before);
   } finally { cli.startAcpLogin=originalStart; }
+});
+
+test('read-only ACP plan query omits refresh tokens, strips overrides and cleans up its directory', { skip: process.platform !== 'darwin' }, async t => {
+  const previous = process.env.AGY_LLM_GATEWAY_API_KEY;
+  t.after(() => {
+    if (previous === undefined) delete process.env.AGY_LLM_GATEWAY_API_KEY;
+    else process.env.AGY_LLM_GATEWAY_API_KEY = previous;
+  });
+  process.env.AGY_LLM_GATEWAY_API_KEY = 'unused-fixture';
+  fs.writeFileSync(behaviorFile, 'access-plan');
+  const temp = require('../dist/temporary-credentials'), create = temp.createTemporaryCredentials;
+  const made = t.mock.method(temp, 'createTemporaryCredentials', create);
+  const expiry = new Date(Date.now() + 3600000).toISOString();
+  const plan = await cli.queryAccessTokenPlan('readonly@example.test', 'fixture-readonly', expiry);
+  assert.equal(plan, 'Google AI Ultra 20×');
+  assert.equal(made.mock.callCount(), 1);
+  assert.equal(fs.existsSync(made.mock.calls[0].result), false);
 });

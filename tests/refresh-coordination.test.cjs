@@ -161,6 +161,28 @@ test('failed queries retain quota history and back off; manual recovery clears f
   agent.queryLiveRpc = async () => success();
   const recovered = await accounts.refreshAccount(agent, 'A', true);
   assert.equal(recovered.state, 'ok'); assert.equal(recovered.refreshFailures, undefined);
+
+  // Non-429 transient errors permit manual retry after 2s, while 429 rate limits keep the full 30s manual guard.
+  t.mock.timers.tick(30000);
+  agent.queryLiveRpc = async () => { queries++; throw new Error('网络连接或官方服务响应异常，无需重新登录，请检查网络或代理后点击刷新重试'); };
+  assert.equal((await accounts.refreshAccount(agent, 'A', true)).state, 'error');
+  const afterNetFail = queries;
+  t.mock.timers.tick(2000);
+  agent.queryLiveRpc = async () => { queries++; return success(); };
+  assert.equal((await accounts.refreshAccount(agent, 'A', true)).state, 'ok');
+  assert.equal(queries, afterNetFail + 1);
+
+  t.mock.timers.tick(30000);
+  agent.queryLiveRpc = async () => { queries++; throw new Error('官方接口请求过于频繁（429），无需重新登录'); };
+  assert.equal((await accounts.refreshAccount(agent, 'A', true)).state, 'error');
+  const afterRateLimit = queries;
+  t.mock.timers.tick(2000);
+  agent.queryLiveRpc = async () => { queries++; return success(); };
+  assert.equal((await accounts.refreshAccount(agent, 'A', true)).state, 'error');
+  assert.equal(queries, afterRateLimit);
+  t.mock.timers.tick(28000);
+  assert.equal((await accounts.refreshAccount(agent, 'A', true)).state, 'ok');
+  assert.equal(queries, afterRateLimit + 1);
 });
 
 test('renaming an account and restarting the backend preserve the cooldown', async () => {
@@ -371,4 +393,93 @@ test('a switch backup and a newer same-email login refresh their own credentials
   assert.equal(reads.at(-1), 'access-first-renewed');
   assert.equal(renewals, 1);
   assert.equal(shared.mock.callCount(), 1, 'The spare never runs a query against the official login');
+});
+
+test('detail refresh queries read-only ACP tier and persists live plan across token rotation and restart', async t => {
+  const native = require('../dist/antigravity-native');
+  const cli = require('../dist/antigravity-cli');
+  const { AntigravityAgent } = require('../dist/agents/antigravity');
+  const agy = new AntigravityAgent(() => 'unified', true, () => ({ state: 'ready' }));
+  const providers = accounts.ALL_AGENTS.splice(0, accounts.ALL_AGENTS.length, agy);
+  t.after(() => accounts.ALL_AGENTS.splice(0, 1, ...providers));
+  const makeToken = (grant, access, minutes = 60) => Buffer.from(JSON.stringify({
+    auth_method: 'consumer', id_token_email: 'me@example.test',
+    token: { access_token: access, refresh_token: grant, expiry: new Date(Date.now() + minutes * 60000).toISOString() },
+  }));
+
+  // Saved profile holds an older grant and a stale Starter snapshot.
+  let live = makeToken('old-grant', 'old-access');
+  t.mock.method(native, 'readNativeToken', () => live);
+  t.mock.method(native, 'writeNativeToken', bytes => { live = bytes; });
+  t.mock.method(native, 'sharedAntigravitySessions', async () => []);
+  t.mock.method(require('../dist/clients'), 'runningClients', async () => ['Antigravity']);
+  await accounts.saveAccount(agy, '我');
+  store.writeProfileMeta('agy', '我', {
+    ...store.readProfileMeta('agy', '我'),
+    snapshot: {
+      available: true, account: 'me@example.test', state: 'ok', plan: 'Antigravity Starter Quota',
+      checkedAt: new Date(Date.now() - 86400000).toISOString(), fetchedAt: new Date(Date.now() - 86400000).toISOString(),
+      quota: { buckets: [{ id: 'Gemini Models', label: 'Gemini', windows: [{ usedPercent: 0, windowMins: 10080 }] }] },
+    },
+  });
+
+  // User re-logs in on the running desktop client after upgrading to Ultra 20x.
+  live = makeToken('new-grant', 'new-access-1');
+  const paidUsage = {
+    groups: [
+      { name: 'Gemini Models', buckets: [{ id: 'g5', name: '5h', window: '5h', remaining_fraction: 0.75 }, { id: 'gw', name: '7d', window: 'weekly', remaining_fraction: 0.84 }] },
+      { name: 'Claude and GPT models', buckets: [{ id: 'c5', name: '5h', window: '5h', remaining_fraction: 1 }, { id: 'cw', name: '7d', window: 'weekly', remaining_fraction: 1 }] },
+    ],
+  };
+  let usageCalls = 0, planCalls = 0, remoteTier = 'Google AI Ultra 20×';
+  t.mock.method(cli, 'queryAccessTokenUsage', async () => { usageCalls++; return paidUsage; });
+  t.mock.method(cli, 'queryAccessTokenPlan', async () => { planCalls++; return remoteTier; });
+
+  // Normal refreshAll / automatic refresh only runs /usage (0 ACP calls).
+  const routine = await accounts.refreshAccount(agy, '我', true);
+  assert.equal(usageCalls, 1);
+  assert.equal(planCalls, 0);
+  assert.equal(routine.plan, 'Antigravity Starter Quota');
+
+  // Right-click detail refresh penetrates the 30s /usage cooldown once to fetch the authoritative ACP tier.
+  t.mock.timers.tick(5000);
+  const detailed = await accounts.refreshAccount(agy, '我', true, 'detail');
+  assert.equal(usageCalls, 2);
+  assert.equal(planCalls, 1);
+  assert.equal(detailed.plan, 'Google AI Ultra 20×');
+
+  // Repeating detail refresh within 30s hits the planCheckedAt cooldown (no ACP spam).
+  t.mock.timers.tick(5000);
+  const repeated = await accounts.refreshAccount(agy, '我', true, 'detail');
+  assert.equal(usageCalls, 2);
+  assert.equal(planCalls, 1);
+  assert.equal(repeated.checkedAt, detailed.checkedAt);
+
+  // Tier change between paid tiers (Ultra 20x -> Ultra 5x) after 30s is picked up on detail refresh.
+  t.mock.timers.tick(26000);
+  remoteTier = 'Google AI Ultra 5×';
+  const changedTier = await accounts.refreshAccount(agy, '我', true, 'detail');
+  assert.equal(planCalls, 2);
+  assert.equal(changedTier.plan, 'Google AI Ultra 5×');
+
+  // Client rotates access_token 1h later: routine /usage refresh and fresh backend process both keep Ultra 5x, never reverting to old Starter.
+  t.mock.timers.tick(3600000);
+  live = makeToken('new-grant', 'new-access-2');
+  assert.equal(accounts.dashboard()[0].status.plan, 'Google AI Ultra 5×');
+  const afterRotation = await accounts.refreshAccount(agy, '我', true);
+  assert.equal(planCalls, 2);
+  assert.equal(afterRotation.plan, 'Google AI Ultra 5×');
+
+  const script = `
+    require('node:os').homedir = () => process.argv[1];
+    require('./tests/helpers/test-env.cjs').installMockKeychain();
+    const native = require('./dist/antigravity-native');
+    native.readNativeToken = () => Buffer.from(process.argv[2]);
+    const { AntigravityAgent } = require('./dist/agents/antigravity');
+    const accounts = require('./dist/accounts');
+    const agy = new AntigravityAgent(() => 'unified', true, () => ({ state: 'ready' }));
+    accounts.ALL_AGENTS.splice(0, accounts.ALL_AGENTS.length, agy);
+    require('node:assert/strict').equal(accounts.dashboard()[0].status.plan, 'Google AI Ultra 5×');
+  `;
+  execFileSync(process.execPath, ['-e', script, root, live.toString()], { cwd: path.join(__dirname, '..'), stdio: 'pipe' });
 });

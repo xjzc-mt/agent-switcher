@@ -1,5 +1,5 @@
 const invalid = () => new Error('凭据 JSON 语法不完整或分隔方式无法识别，请检查括号、引号及对象之间的内容');
-class DuplicateFieldError extends Error {
+export class DuplicateFieldError extends Error {
   constructor() { super('同一个 JSON 对象中出现重复字段，无法确定应使用哪份内容，请拆分为独立账号'); }
 }
 
@@ -110,14 +110,22 @@ function source(text: string): unknown {
   return sequence(clean);
 }
 
-function decodeBase64Json(raw: string): string | undefined {
+export function decodeBase64Json(raw: string): string | undefined {
+  if (/[\r\n]/.test(raw)) return undefined;
   const clean = raw.replace(/^["']|["'],?$/g, '').trim();
-  const payload = clean.startsWith('go-keyring-base64:') ? clean.slice(18).trim()
-    : /^(?:eyJ|ew|W3|Wy)[A-Za-z0-9+/=_-]{20,}$/.test(clean) ? clean : undefined;
-  if (!payload || payload.includes('.')) return undefined;
+  const hasPrefix = clean.startsWith('go-keyring-base64:');
+  const payload = hasPrefix ? clean.slice(18).trim() : clean;
+  if (payload.length < (hasPrefix ? 4 : 16) || payload.length % 4 === 1) return undefined;
+  const isUrl = /[-_]/.test(payload);
+  if (isUrl && /[+/]/.test(payload)) return undefined;
+  if (!(isUrl ? /^[A-Za-z0-9_-]+={0,2}$/ : /^[A-Za-z0-9+/]+={0,2}$/).test(payload)) return undefined;
+  if (payload.includes('=') && payload.length % 4 !== 0) return undefined;
+  const stripped = payload.replace(/=+$/, '');
+  const bytes = Buffer.from(stripped, isUrl ? 'base64url' : 'base64');
+  if (bytes.toString(isUrl ? 'base64url' : 'base64').replace(/=+$/, '') !== stripped) return undefined;
   try {
-    const decoded = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(payload, 'base64')).trim();
-    return /^[\[{][\s\S]*[\]}]$/.test(decoded) ? decoded : undefined;
+    const body = new TextDecoder('utf-8', { fatal: true }).decode(bytes).replace(/^\uFEFF/, '').trim();
+    return (body.startsWith('{') && body.endsWith('}')) || (body.startsWith('[') && body.endsWith(']')) ? body : undefined;
   } catch { return undefined; }
 }
 

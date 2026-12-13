@@ -25,12 +25,15 @@ interface RateLimit {
 interface Account { email?: string; planType?: string; type?: string }
 type AuthFailure = NonNullable<StatusResult['authFailure']>;
 export class CodexQueryError extends Error {
-  constructor(message: string, readonly authFailure?: AuthFailure) { super(message); }
+  constructor(message: string, readonly authFailure?: AuthFailure, readonly unknown = false) { super(message); }
 }
 const failedExchange = /access token could not be refreshed/i;
 const expiredGuidance = '登录凭据已失效，请点击「更新凭据」重新登录';
 const networkGuidance = '网络连接或官方服务响应异常，无需重新登录，请检查网络或代理后点击刷新重试';
-const unknownGuidance = '暂时无法读取额度，可点击刷新重试；若多次失败请切换验证或更新凭据';
+function unknownQueryGuidance(rpcCode?: number, httpStatus?: number): string {
+  const tag = httpStatus ? `HTTP ${httpStatus}` : rpcCode !== undefined ? `RPC ${rpcCode}` : '';
+  return `额度查询未完成${tag ? `（${tag}）` : ''}，多为网络或服务瞬断，请稍后刷新重试`;
+}
 // The CLI may append arbitrary response bodies or include a URL in a transport error.
 const errorHeader = (text: string) => text.slice(0, 4096).split(/;\s*(?:content-type|body)=|\r?\n/, 1)[0].replace(/https?:\/\/\S+/gi, '<url>');
 
@@ -63,7 +66,7 @@ function quotaGuidance(status: number | undefined, text: string): string | undef
     return '官方接口请求过于频繁（429），无需重新登录。稍后可手动刷新，已开启自动刷新的账号会按设置重试';
   if (status === 402 || status === 403 || (!status && /forbidden|deactivated|subscription/i.test(text)))
     return '账号暂无可用订阅或工作区受限，请在网页端确认订阅状态或重新登录';
-  if ((status && (status >= 500 || status === 407 || status === 408)) || (!status && /timed?\s*out|econn|enotfound|tls|ssl|dns|proxy|network|fetch failed|connection/i.test(text)))
+  if ((status && (status >= 500 || status === 407 || status === 408)) || (!status && /timed?\s*out|econn|enotfound|tls|ssl|dns|proxy|network|fetch failed|connection|trying to connect|error sending request|lookup address|workspace routing|broken pipe|channel closed|\beof\b/i.test(text)))
     return networkGuidance;
 }
 
@@ -74,18 +77,21 @@ function queryError(id: number | 'refresh-log', error: unknown, allowRefresh: bo
   const status = [value.status, value.statusCode, value.httpStatusCode, data.status, data.statusCode, data.httpStatusCode, value.code, data.code]
     .find(s => (typeof s === 'number' && Number.isInteger(s) && s >= 400 && s < 600) || (typeof s === 'string' && /^[45]\d\d$/.test(s)));
   const header = errorHeader(message);
-  const reason = header === 'workspace routing discovery failed' ? 'workspace-routing' : failedExchange.test(header) ? 'token-refresh-failed' : undefined;
+  const reason = /^workspace routing discovery failed\b/i.test(header) ? 'workspace-routing' : failedExchange.test(header) ? 'token-refresh-failed' : undefined;
   const match = /(?:^|(?:failed|failed to refresh token):\s*|\b(?:HTTP(?:\/\d(?:\.\d)?| (?:error|status)(?: code)?)?|status(?: code)?)\s*[:=]?\s*)([45]\d\d)\b/i.exec(header);
   const httpStatus = status !== undefined ? Number(status) : match ? Number(match[1]) : undefined;
+  const rpcCode = typeof value.code === 'number' && Number.isSafeInteger(value.code) && value.code >= -32768 && value.code <= 999 ? value.code : undefined;
   if (id !== 'refresh-log') stepDiagnostic(codexRpcSteps[id], { rpcCode:typeof value.code === 'number' ? value.code : undefined, httpStatus, reason });
   const detail = isRecord(data.error) ? data.error : {};
   const guidance = quotaGuidance(httpStatus, [message,value.code,data.code,data.message,data.error,detail.code,detail.message]
     .filter((v): v is string => typeof v === 'string').map(errorHeader).join(' '));
-  if (guidance || (httpStatus && httpStatus !== 400 && httpStatus !== 401)) return new CodexQueryError(guidance ?? unknownGuidance);
+  if (guidance) return new CodexQueryError(guidance);
+  if (httpStatus && httpStatus !== 400 && httpStatus !== 401) return new CodexQueryError(unknownQueryGuidance(rpcCode, httpStatus), undefined, true);
   let auth = codexAuthFailure(error) ?? (httpStatus === 401 || (id === 'refresh-log' && httpStatus === 400) ? 'authentication-rejected' : undefined);
   if (auth && (!allowRefresh || (id === 2 && reason !== 'token-refresh-failed'))) auth = 'authentication-rejected'; // A quota rejection alone cannot invalidate the grant.
   else if (auth === 'authentication-rejected' && (id === 'refresh-log' || id === 3 || reason === 'token-refresh-failed')) auth = 'refresh-invalid';
-  return new CodexQueryError(auth?.startsWith('refresh-') ? expiredGuidance : auth ? '认证请求未通过，请刷新重试' : unknownGuidance, auth);
+  if (auth) return new CodexQueryError(auth.startsWith('refresh-') ? expiredGuidance : '认证请求未通过，请刷新重试', auth);
+  return new CodexQueryError(unknownQueryGuidance(rpcCode, httpStatus), undefined, true);
 }
 
 export function parseQuota(response?: RateResponse | null): QuotaDetail | undefined {
@@ -342,7 +348,7 @@ export class CodexAgent extends BaseAgent {
         const marker = /failed to refresh token|(?:refresh|access) token could not be refreshed/i.exec(errorHeader(line));
         if (!marker) return;
         const error = queryError('refresh-log', marker.input.slice(marker.index), allowRefresh);
-        if (error.authFailure || error.message !== unknownGuidance) refreshFailure = error;
+        if (error.authFailure || !error.unknown) refreshFailure = error;
       };
       let account: Account | null | undefined;
       let outcome: { error?: Error; rates?: RateResponse } | undefined;
@@ -370,7 +376,7 @@ export class CodexAgent extends BaseAgent {
           observeRefreshLog(stderrTail);
           // stdout and stderr can finish in either order. A successful account read supersedes earlier log lines.
           const error = outcome?.error;
-          const inconclusive = !outcome || error === disconnected || (error instanceof CodexQueryError && (error.authFailure || error.message === unknownGuidance));
+          const inconclusive = !outcome || error === disconnected || (error instanceof CodexQueryError && (error.authFailure || error.unknown));
           if (refreshFailure && inconclusive && !(refreshAttempted && account)) reject(refreshFailure);
           else if (!outcome) reject(new Error('Codex 查询进程提前退出'));
           else if (outcome.error) reject(outcome.error);

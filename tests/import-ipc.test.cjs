@@ -199,6 +199,396 @@ test('dropped files preview offline and pasted renewal uses only the official ad
   const noCliWithEmail = await invoke('import-refresh-tokens', 'win-no-cli@example.test----SecretPass----1//0eWinNoCliToken', 'agy');
   assert.equal(noCliWithEmail.ok, true);
   assert.deepEqual(noCliWithEmail.imported, ['agy/win-no-cli']);
+
+  // AGS-0040: First-principles layered RT lexer preserves leading/trailing '-', internal '---', quoted '----', OpenAI 'rt-<opaque>', and Google legacy '1/<32+>' while rejecting ordinary words/URLs
+  const boundaryTokens = [
+    ['codex', 'rt_-0123456789abcdefghijklmnopqrstuvwxyzABCDEF-'],
+    ['codex', 'rt.1.-ADb1pPe---1sgxapPoal9QuE3NO7ULM35zbEeWFk9LK5ODZ4rqAquNxKYkZUTM-'],
+    ['codex', 'rt-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'],
+    ['agy', '1//-ewQ3w---9recCgYIARAAGA4SSQF-L9IrPFBgVvKMN16SvZ2NokwUBpP0nyYriGtYk3yGLhLFN-'],
+    ['agy', '1/fFAGRNJru1FTz70BzhT3Zg_0ewQ3wLPa9recCgYIARAAGA4SSQFL9IrPFBgVvKMN16SvZ2Nokw'],
+  ];
+  for (const [expectedPlatform, tok] of boundaryTokens) {
+    const bare = parseRefreshTokenInput(tok);
+    assert.deepEqual([bare?.tokens?.[0]?.platform, bare?.tokens?.[0]?.token, bare?.errors?.length], [expectedPlatform, tok, 0], tok);
+    const splicedRow = parseRefreshTokenInput(`edge@example.test----Secret!----${tok}`);
+    assert.deepEqual([splicedRow?.tokens?.[0]?.email, splicedRow?.tokens?.[0]?.token, splicedRow?.errors?.length], ['edge@example.test', tok, 0], tok);
+    const asJson = parseRefreshTokenInput(JSON.stringify({ refresh_token: tok }));
+    assert.deepEqual([asJson?.tokens?.[0]?.platform, asJson?.tokens?.[0]?.token, asJson?.errors?.length], [expectedPlatform, tok, 0], tok);
+  }
+  const quotedFourDash = 'rt.1.AADb----QuotedFourDashPreserved-';
+  assert.equal(parseRefreshTokenInput(`export REFRESH_TOKEN="${quotedFourDash}"`)?.tokens?.[0]?.token, quotedFourDash);
+  for (const noise of [
+    'rt-config',
+    'rt-linux-kernel',
+    'rt-auto-refresh-interval',
+    '1/shortToken12345',
+    'https://example.com/1/fFAGRNJru1FTz70BzhT3Zg_0ewQ3wLPa9recCgYIARAAGA4SSQFL9Ir',
+    '/Users/demo/1/fFAGRNJru1FTz70BzhT3Zg_0ewQ3wLPa9recCgYIARAAGA4SSQFL9Ir/file',
+  ]) {
+    assert.equal(parseRefreshTokenInput(noise), null, noise);
+  }
+  const { parseCredentialDocument } = require('../dist/credential-document');
+  const flatOpaqueCodex = parseCredentialDocument(Buffer.from(JSON.stringify({
+    access_token: `${Buffer.from('{"alg":"RS256"}').toString('base64url')}.${Buffer.from('{"sub":"u-rt-dash","email":"rtdash@example.test"}').toString('base64url')}.sig`,
+    refresh_token: 'rt-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ',
+  })));
+  assert.equal(flatOpaqueCodex.entries[0].agent, 'codex');
+  const legacySingleSlashAgy = '1/fFAGRNJru1FTz70BzhT3Zg_0ewQ3wLPa9recCgYIARAAGA4SSQFL9IrPFBgVvKMN16SvZ2Nokw';
+  assert.equal(parseRefreshTokenInput(JSON.stringify({ email: 'legacy-slash@example.test', refresh_token: legacySingleSlashAgy })), null);
+  const flatLegacyAgy = parseCredentialDocument(Buffer.from(JSON.stringify({
+    email: 'legacy-slash@example.test', refresh_token: legacySingleSlashAgy,
+  })));
+  assert.equal(flatLegacyAgy.entries[0].agent, 'agy');
+
+  // AGS-0041: Complementary partition & zero cross-rule interference between TokenImport and preview-credentials across multi-agent tools
+  const v1JwtWithEmail = 'v1.' + Buffer.from('{"alg":"RS256"}').toString('base64url') + '.' + Buffer.from('{"email":"v1agy@example.test"}').toString('base64url') + '.sig';
+  for (const [platform, fullPayload] of [
+    ['agy', JSON.stringify({ email: 'mgr-rt@example.test', rt: '1//04MgrOfflineRtToken', remark: '离线RT备注' })],
+    ['agy', JSON.stringify({ email: 'cockpit-tok@example.test', token: '1//04CockpitOfflineScalarToken', remark: '离线Token备注' })],
+    ['agy', JSON.stringify({ version: 3, accounts: [{ email: 'oc-full@example.test', refreshToken: '1//04OpenCodeOffline|gcp-proj-1|managed-2' }] })],
+    ['agy', JSON.stringify({ id_token: v1JwtWithEmail, rt: '1//04V1IdTokenOffline' })],
+    ['agy', JSON.stringify({ id_token_email: 'ser@example.test', token: JSON.stringify({ access_token: 'ya29.ser', refresh_token: '1//04SerializedObj' }) })],
+    ['agy', '[\n  "go-keyring-base64:' + Buffer.from(JSON.stringify({ auth_method: 'consumer', id_token_email: 'arr-kr@example.test', token: { refresh_token: '1//04ArrKr' } })).toString('base64') + '"\n]'],
+  ]) {
+    assert.equal(parseRefreshTokenInput(fullPayload), null, fullPayload);
+    const previewRes = await invoke('preview-credentials', fullPayload, platform);
+    assert.equal(previewRes.ok !== false && previewRes.items?.[0]?.state, 'ready', fullPayload);
+    await invoke('cancel-import');
+  }
+
+  // Lightweight RT JSONs (Codex2API { rt, remark }, email-less OpenCode { refreshToken: '1//...|proj' }, custom single-object key, dictionary map, outer csrf wrapper)
+  const lightweightBatch = parseRefreshTokenInput(JSON.stringify([
+    { rt: 'rt_codex2api_primary_01', remark: 'Codex主力' },
+    { token: 'rt.1.codex2api_secondary_02', email: 'c2@example.test', name: '显式名称优先', remark: '次选备注' },
+    { refreshToken: '1//04OpenCodeNoEmail_03|proj-alpha|managed-beta', remark: '无邮箱OpenCode' },
+    { email: 'custom-field@example.test', custom_oauth_rt: '1//04CustomKey_04', remark: '自定义字段不抢名' },
+    { token: 'csrf-ignore-me', data: { rt: 'rt-0123456789abcdefghijklmnopqrstuvwxyzABCDEF_05', remark: '穿透外层token' } },
+    { '字典一号': 'rt_dict_one_06', '字典二号': 'rt_dict_two_07' },
+  ]));
+  assert.equal(lightweightBatch?.errors?.length, 0);
+  assert.deepEqual(lightweightBatch?.tokens?.map(t => [t.platform, t.label, t.email || null, t.token]), [
+    ['codex', 'Codex主力', null, 'rt_codex2api_primary_01'],
+    ['codex', '显式名称优先', 'c2@example.test', 'rt.1.codex2api_secondary_02'],
+    ['agy', '无邮箱OpenCode', null, '1//04OpenCodeNoEmail_03'],
+    ['agy', '自定义字段不抢名', 'custom-field@example.test', '1//04CustomKey_04'],
+    ['codex', '穿透外层token', null, 'rt-0123456789abcdefghijklmnopqrstuvwxyzABCDEF_05'],
+    ['codex', '字典一号', null, 'rt_dict_one_06'],
+    ['codex', '字典二号', null, 'rt_dict_two_07'],
+  ]);
+
+  // Plain-text 'email: ... rt: ...' key-value lines & pipe tables must not mistake reserved keys for remarks or corrupt pipe columns
+  const kvAndPipe = parseRefreshTokenInput([
+    'email: kvuser@example.test, rt: 1//04KvLineCleanToken',
+    'rt: rt_bare_kv_codex_token',
+    'pipeuser@example.test | PassWord! | 1//04PipeTableCleanToken',
+  ].join('\n'));
+  assert.equal(kvAndPipe?.errors?.length, 0);
+  assert.deepEqual(kvAndPipe?.tokens?.map(t => [t.platform, t.label || null, t.email || null, t.token]), [
+    ['agy', 'kvuser', 'kvuser@example.test', '1//04KvLineCleanToken'],
+    ['codex', null, null, 'rt_bare_kv_codex_token'],
+    ['agy', 'pipeuser', 'pipeuser@example.test', '1//04PipeTableCleanToken'],
+  ]);
+
+  // Short-lived v1.eyJ... 4-part JWT, scalar { token: 'ya29...' }, and accidental '1//a|1//b' inside JSON string are deterministically caught
+  assert.match(parseRefreshTokenInput('v1.eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1MSJ9.c2lnbmF0dXJlMTIz')?.errors?.[0]?.error || '', /短期 Access Token/);
+  assert.match(parseRefreshTokenInput(JSON.stringify({ token: 'ya29.a0ShortLivedScalarToken123456' }))?.errors?.[0]?.error || '', /ya29/);
+  assert.equal(parseRefreshTokenInput(JSON.stringify({ refreshToken: '1//04First|1//04Second' }))?.errors?.length, 1);
+
+  // Independent review regressions (AGS-0040 & AGS-0041):
+  // 1) Standalone & 'email----token' last-column tokens containing '----' pass intact to renewal/pool; ambiguous multi-column '----' fails closed without truncation
+  const seenCodexTokens = [];
+  const codexAdapter = require('../dist/agents/codex').codexAgent;
+  const origCompleteCodex = codexAdapter.completeImportedLogin;
+  codexAdapter.completeImportedLogin = async (dir, tok) => {
+    seenCodexTokens.push(tok);
+    const slug = seenCodexTokens.length === 1 ? 'fourdash' : `mock-${seenCodexTokens.length}`;
+    const idJwt = `${Buffer.from('{"alg":"RS256"}').toString('base64url')}.${Buffer.from(JSON.stringify({ sub: `sub-${slug}`, email: `${slug}@example.test` })).toString('base64url')}.sig`;
+    fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({
+      auth_mode: 'chatgpt',
+      tokens: { access_token: idJwt, refresh_token: tok, id_token: idJwt, account_id: `ws-${slug}` },
+    }));
+    return 'plus';
+  };
+  try {
+    const fourDashCodex = 'rt_fixtureAlpha----fixtureBeta';
+    const codexFourDashRes = await invoke('import-refresh-tokens', fourDashCodex, 'codex');
+    assert.equal(codexFourDashRes.ok, true);
+    assert.deepEqual(seenCodexTokens, [fourDashCodex]);
+    const savedCodexFourDash = JSON.parse(readCredentialFile(path.join(store.profileDir('codex', 'fourdash'), 'auth.json')));
+    assert.equal(savedCodexFourDash.tokens.refresh_token, fourDashCodex);
+
+    const fourDashAgy = '1//fixtureAlpha----fixtureBeta';
+    const agyFourDashRes = await invoke('import-refresh-tokens', `fixture@example.test----${fourDashAgy}`, 'agy');
+    assert.equal(agyFourDashRes.ok, true);
+    assert.deepEqual(agyFourDashRes.imported, ['agy/fixture']);
+    const savedAgyFourDash = JSON.parse(readCredentialFile(path.join(store.profileDir('agy', 'fixture'), 'jetski-standalone-oauth-token')));
+    assert.equal(savedAgyFourDash.token.refresh_token, fourDashAgy);
+
+    // Quoted multi-column and .env unquoted also preserve '----'
+    assert.equal(parseRefreshTokenInput('REFRESH_TOKEN=rt_envAlpha----envBeta')?.tokens?.[0]?.token, 'rt_envAlpha----envBeta');
+    assert.equal(parseRefreshTokenInput('q@example.test----Pass!----"1//quotedAlpha----quotedBeta"')?.tokens?.[0]?.token, '1//quotedAlpha----quotedBeta');
+
+    // Ambiguous column ownership fails closed with zero CLI calls and zero pool writes
+    const callsBeforeAmbig = seenCodexTokens.length;
+    for (const ambigLine of [
+      'ambig1@example.test----Pass!----1//ambigAlpha----ambigBeta',
+      '1//ambigAlpha----ambigBeta----ambig2@example.test',
+      '备注----rt_ambigAlpha----ambigBeta',
+      'ambig3@example.test----1//paddedAlpha==----ambigBeta',
+    ]) {
+      const ambigParsed = parseRefreshTokenInput(ambigLine);
+      assert.equal(ambigParsed?.tokens?.length, 0, ambigLine);
+      assert.match(ambigParsed?.errors?.[0]?.error || '', /加上引号|JSON/, ambigLine);
+    }
+    const ambigImport = await invoke('import-refresh-tokens', '备注----rt_ambigAlpha----ambigBeta', 'codex');
+    assert.equal(ambigImport.ok, false);
+    assert.match(ambigImport.error, /加上引号|JSON/);
+    assert.equal(seenCodexTokens.length, callsBeforeAmbig);
+
+    // 2) Conflicting refresh aliases in the same JSON object fail closed across BOTH online and offline entry points with zero renewal/writes
+    for (const conflictObj of [
+      { refresh_token: 'rt_conf_a', rt: 'rt_conf_b' },
+      { refresh_token: 'rt_conf_c', refreshToken: 'rt_conf_d' },
+      { tokens: { refresh_token: 'rt_conf_inner' }, rt: 'rt_conf_outer' },
+      { email: 'conf-agy@example.test', refresh_token: '1//04ConfOne', rt: '1//04ConfTwo' },
+    ]) {
+      const payload = JSON.stringify(conflictObj);
+      const onlineRes = await invoke('import-refresh-tokens', payload, 'codex');
+      assert.equal(onlineRes.ok, false, payload);
+      assert.match(onlineRes.error, /冲突的凭据字段/, payload);
+      const offlineRes = await invoke('preview-credentials', payload, 'codex');
+      assert.equal(offlineRes.ok, false, payload);
+      assert.match(offlineRes.error, /冲突的凭据字段/, payload);
+    }
+    const partialConflict = await invoke('import-refresh-tokens', JSON.stringify([
+      { refresh_token: 'rt_row1_a', rt: 'rt_row1_b' },
+      { rt: 'rt_row2_clean' },
+    ]), 'codex');
+    assert.equal(partialConflict.ok, true);
+    assert.equal(partialConflict.failed.length, 1);
+    assert.match(partialConflict.failed[0].error, /冲突的凭据字段/);
+    assert.deepEqual(seenCodexTokens.slice(-1), ['rt_row2_clean']);
+
+    // 3) Mixed JSON array containing go-keyring-base64 (or bare Base64 JSON) + bare RT routes to offline preview without dropping the full account
+    const mixedFullKr = 'go-keyring-base64:' + Buffer.from(JSON.stringify({
+      auth_method: 'consumer', id_token_email: 'mixed-full@example.test',
+      token: { access_token: 'ya29.mixedFull', refresh_token: '1//04MixedFullAccount' },
+    })).toString('base64');
+    const mixedPayload = JSON.stringify([mixedFullKr, '1//04MixedBareOnly']);
+    assert.equal(parseRefreshTokenInput(mixedPayload), null);
+    const mixedPreview = await invoke('preview-credentials', mixedPayload, 'agy');
+    assert.deepEqual(mixedPreview.items.map(x => [x.state, x.email || null]), [
+      ['ready', 'mixed-full@example.test'],
+      ['error', null],
+    ]);
+    assert.match(mixedPreview.items[1].error, /单独粘贴/);
+    const mixedCommit = await invoke('commit-import', mixedPreview.id, [mixedPreview.items[0].key], { [mixedPreview.items[0].key]: 'mixed-full' });
+    assert.deepEqual(mixedCommit.imported, ['agy/mixed-full']);
+
+    // 4) Pretty-printed indented JSON array as bare Base64 ('Wwog...') previews & imports cleanly, while trailing chars after '=' block the entire multi-line batch
+    const { isEncodedJsonPayload } = require('../renderer/token-import.js');
+    const prettyArrayB64 = Buffer.from(JSON.stringify([
+      { email: 'pretty-b64-1@example.test', rt: '1//04PrettyB64One' },
+      { email: 'pretty-b64-2@example.test', rt: '1//04PrettyB64Two' },
+    ], null, 2)).toString('base64');
+    assert.match(prettyArrayB64, /^Ww/);
+    assert.equal(isEncodedJsonPayload(prettyArrayB64), true);
+    assert.equal(parseRefreshTokenInput(prettyArrayB64), null);
+    const prettyPreview = await invoke('preview-credentials', prettyArrayB64, 'agy');
+    assert.deepEqual(prettyPreview.items.map(x => [x.state, x.email]), [
+      ['ready', 'pretty-b64-1@example.test'],
+      ['ready', 'pretty-b64-2@example.test'],
+    ]);
+    await invoke('cancel-import');
+
+    const padLine1 = Buffer.from(JSON.stringify({ email: 'pad1@example.test', rt: '1//04PadLineOne_A' })).toString('base64');
+    const padLine2 = Buffer.from(JSON.stringify({ email: 'pad2@example.test', rt: '1//04PadLineTwo_' })).toString('base64');
+    assert.ok(padLine2.endsWith('='));
+    for (const badBatch of [
+      `${padLine1}\n${padLine2}ABCD`,
+      `go-keyring-base64:${padLine1}\ngo-keyring-base64:${padLine2}ABCD`,
+      `${padLine1}\n${padLine2}==`,
+    ]) {
+      assert.equal(isEncodedJsonPayload(badBatch), false, badBatch);
+      const badRes = await invoke('preview-credentials', badBatch, 'agy');
+      assert.equal(badRes.ok, false, badBatch);
+    }
+
+    // 5) Round-2 independent review regressions:
+    // 5a) Full 72-combination matrix (6 prefixes x 6 input forms x internal '---' / '----') behaves identically in single-line, batch, and file drop
+    const matrixPrefixes = [
+      ['codex', sep => `rt_ShortA01${sep}restMoreThan32Chars1234123451234567890`],
+      ['codex', sep => `rt.1.ShortA01${sep}restMoreThan32Chars1234123451234567890`],
+      ['codex', sep => `rt-1-ShortA01${sep}restMoreThan32Chars1234123451234567890`],
+      ['codex', sep => `rt-LongStartA01${sep}restMoreThan32Chars1234123451234567890`],
+      ['agy', sep => `1//04ShortA01${sep}restMoreThan32Chars1234123451234567890`],
+      ['agy', sep => `1/LongStartA01${sep}restMoreThan32Chars1234123451234567890`],
+    ];
+    for (const [plat, buildTok] of matrixPrefixes) {
+      for (const sep of ['---', '----']) {
+        const tok = buildTok(sep);
+        const forms = [
+          tok,
+          `alpha@example.test----${tok}`,
+          `export REFRESH_TOKEN="${tok}"`,
+          JSON.stringify({ refresh_token: tok }),
+          `// jsonc\n{\n  "rt": ${JSON.stringify(tok)},\n}`,
+          `${JSON.stringify({ rt: tok })}\n${JSON.stringify({ rt: plat === 'agy' ? '1//04CompanionToken' : 'rt_CompanionToken' })}`,
+        ];
+        for (const sample of forms) {
+          const singleParsed = parseRefreshTokenInput(sample);
+          assert.equal(singleParsed?.errors?.length, 0, sample);
+          assert.equal(singleParsed?.tokens?.[0]?.platform, plat, sample);
+          assert.equal(singleParsed?.tokens?.[0]?.token, tok, sample);
+        }
+        // Single-line file drop on email----rt- / email----1/ loads tokenText cleanly (same as batch)
+        const singleDropFile = path.join(root, `single-${plat}-${sep.length}.txt`);
+        fs.writeFileSync(singleDropFile, `alpha@example.test----${tok}\n`);
+        const singleDropped = await invoke('preview-import', 'auto', plat, singleDropFile);
+        assert.equal(singleDropped.tokenText?.trim(), `alpha@example.test----${tok}`);
+      }
+      // Ambiguous multi-column with early '----' inside <20 / <32 char prefix still fails closed on single line
+      const earlyAmbig = `备注----${buildTok('----')}`;
+      assert.equal(parseRefreshTokenInput(earlyAmbig)?.tokens?.length, 0, earlyAmbig);
+      assert.match(parseRefreshTokenInput(earlyAmbig)?.errors?.[0]?.error || '', /加上引号|JSON/, earlyAmbig);
+    }
+
+    // 5b) Nested tokens + outer scalar token conflict AND duplicate JSON keys fail closed across paste, file drop, import-refresh-tokens, and preview-credentials with zero renewals/writes
+    const callsBeforeRound2 = seenCodexTokens.length;
+    for (const [badPlat, badRaw, expectedPattern] of [
+      ['codex', '{"tokens":{"refresh_token":"rt_Inner"},"token":"rt_Outer"}', /冲突的凭据字段/],
+      ['agy', '{"token":{"refresh_token":"1//04Inner"},"rt":"1//04Outer"}', /冲突的凭据字段/],
+      ['codex', '{"tokens":{"refresh_token":"rt_Inner"},"token":{"refresh_token":"rt_Other"}}', /冲突的凭据字段/],
+      ['codex', '{"refresh_token":"rt_A","refresh_token":"rt_B"}', /重复字段/],
+      ['codex', '[{"rt":"rt_CleanBefore"},{"refresh_token":"rt_Dup1","refresh_token":"rt_Dup2"}]', /重复字段/],
+      ['codex', '{"data":"{\\"rt\\":\\"rt_StrA\\",\\"rt\\":\\"rt_StrB\\"}"}', /重复字段/],
+    ]) {
+      const parsedBad = parseRefreshTokenInput(badRaw);
+      assert.equal(parsedBad?.tokens?.length || 0, 0, badRaw);
+      assert.match(parsedBad?.errors?.[0]?.error || '', expectedPattern, badRaw);
+
+      const onlineBad = await invoke('import-refresh-tokens', badRaw, badPlat);
+      assert.equal(onlineBad.ok, false, badRaw);
+      assert.match(onlineBad.error, expectedPattern, badRaw);
+
+      const offlineBad = await invoke('preview-credentials', badRaw, badPlat);
+      assert.equal(offlineBad.ok, false, badRaw);
+      assert.match(offlineBad.error, expectedPattern, badRaw);
+
+      const badFile = path.join(root, 'bad-conflict-or-dup.json');
+      fs.writeFileSync(badFile, badRaw);
+      const droppedBad = await invoke('preview-import', 'auto', badPlat, badFile);
+      assert.equal(droppedBad.tokenText, undefined, badRaw);
+      if (droppedBad.ok === false) assert.match(droppedBad.error, expectedPattern, badRaw);
+      else {
+        assert.equal(droppedBad.items?.[0]?.state, 'error', badRaw);
+        assert.match(droppedBad.items?.[0]?.error || '', expectedPattern, badRaw);
+        await invoke('cancel-import');
+      }
+    }
+    assert.equal(seenCodexTokens.length, callsBeforeRound2);
+    // Benign outer token: 'csrf' alongside nested tokens continues to work without false conflict
+    assert.equal(parseRefreshTokenInput('{"tokens":{"refresh_token":"rt_BenignInner"},"token":"csrf"}')?.tokens?.[0]?.token, 'rt_BenignInner');
+
+    // 6) Round-3 independent review regressions:
+    // 6a) JSONC (leading '//' or '/*' comments, trailing comma followed by comment) & truncated/malformed JSON never fall back to line-by-line scavenging
+    const callsBeforeRound3 = seenCodexTokens.length;
+    for (const [badPlat, badDoc, expectedRe] of [
+      ['codex', '// 备用账号\n{"refresh_token":"rt_First","refresh_token":"rt_Last"}', /重复字段/],
+      ['codex', '/* 头部注释 */\n{"tokens":{"refresh_token":"rt_Inner"},"token":"rt_Outer"}', /冲突的凭据字段/],
+      ['codex', '{"refresh_token":"rt_Unfinished"', /JSON 语法不完整/],
+      ['codex', '// 残缺 JSONC\n{"refresh_token":"rt_UnfinishedJsonc"', /JSON 语法不完整/],
+      ['codex', '[{"rt":"rt_ArrayUnfinished"', /JSON 语法不完整/],
+      ['codex', '/* 未闭合注释\n{"rt":"rt_UnclosedComment"}', /JSON 语法不完整/],
+      ['codex', '```json\n{"rt":"rt_UnclosedFence"}', /JSON 语法不完整/],
+      ['codex', '# 非法井号头\n{"refresh_token":"rt_HashA","refresh_token":"rt_HashB"}', /JSON 语法不完整/],
+    ]) {
+      const parsedDoc = parseRefreshTokenInput(badDoc);
+      assert.equal(parsedDoc?.tokens?.length || 0, 0, badDoc);
+      if (parsedDoc !== null) assert.match(parsedDoc?.errors?.[0]?.error || '', expectedRe, badDoc);
+
+      const onlineDoc = await invoke('import-refresh-tokens', badDoc, badPlat);
+      assert.equal(onlineDoc.ok, false, badDoc);
+      assert.match(onlineDoc.error, expectedRe, badDoc);
+
+      const offlineDoc = await invoke('preview-credentials', badDoc, badPlat);
+      assert.equal(offlineDoc.ok, false, badDoc);
+      assert.match(offlineDoc.error, expectedRe, badDoc);
+
+      const docFile = path.join(root, 'round3-bad.jsonc');
+      fs.writeFileSync(docFile, badDoc);
+      const droppedDoc = await invoke('preview-import', 'auto', badPlat, docFile);
+      assert.equal(droppedDoc.tokenText, undefined, badDoc);
+      if (droppedDoc.ok === false) assert.match(droppedDoc.error, expectedRe, badDoc);
+      else {
+        assert.equal(droppedDoc.items?.[0]?.state, 'error', badDoc);
+        assert.match(droppedDoc.items?.[0]?.error || '', expectedRe, badDoc);
+        await invoke('cancel-import');
+      }
+    }
+    assert.equal(seenCodexTokens.length, callsBeforeRound3);
+
+    // Valid JSONC with leading comment + trailing comma before line comment preserves Antigravity email/remark in desktop-only offline preview (no agy CLI needed)
+    const validAgyJsonc = [
+      '// Antigravity 个人账号 JSONC',
+      '{',
+      '  "email": "jsonc-agy@example.test",',
+      '  "rt": "1//04JsoncAgyPersonalToken",',
+      '  "remark": "[工作] 美区JSONC", // 尾随逗号后接行注释',
+      '}',
+    ].join('\n');
+    assert.equal(parseRefreshTokenInput(validAgyJsonc), null);
+    const jsoncFile = path.join(root, 'personal-agy.jsonc');
+    fs.writeFileSync(jsoncFile, validAgyJsonc);
+    for (const preview of [
+      await invoke('preview-credentials', validAgyJsonc, 'agy'),
+      await invoke('preview-import', 'auto', 'agy', jsoncFile),
+    ]) {
+      assert.equal(preview.tokenText, undefined);
+      assert.equal(preview.items?.[0]?.state, 'ready');
+      assert.equal(preview.items?.[0]?.email, 'jsonc-agy@example.test');
+      assert.equal(preview.items?.[0]?.profile, '[工作] 美区JSONC');
+      await invoke('cancel-import');
+    }
+    const jsoncPreviewToSave = await invoke('preview-credentials', validAgyJsonc, 'agy');
+    const jsoncCommit = await invoke('commit-import', jsoncPreviewToSave.id, [jsoncPreviewToSave.items[0].key], { [jsoncPreviewToSave.items[0].key]: jsoncPreviewToSave.items[0].profile });
+    assert.deepEqual(jsoncCommit.imported, ['agy/[工作] 美区JSONC']);
+    const savedJsoncAgy = JSON.parse(readCredentialFile(path.join(store.profileDir('agy', '[工作] 美区JSONC'), 'jetski-standalone-oauth-token')));
+    assert.equal(savedJsoncAgy.id_token_email, 'jsonc-agy@example.test');
+
+    // Plain-text lists with '//' or '#' comments and single-line JSON field snippets continue to work
+    const commentedPlainList = parseRefreshTokenInput('// 第一组\nrt_CommentListOne\n# 第二组\n"refresh_token": "1//04SingleFieldSnippet",');
+    assert.equal(commentedPlainList?.errors?.length, 0);
+    assert.deepEqual(commentedPlainList?.tokens?.map(t => t.token), ['rt_CommentListOne', '1//04SingleFieldSnippet']);
+
+    // 6b) Bracket/brace/tilde display names and remarks ('[工作] 备用', '[1]', '{主力}', '~备用') never alter import mode and preserve naming priority across paste, file drop, and commit
+    for (const [field, displayVal, tokenVal] of [
+      ['remark', '[工作] 备用', 'rt_SyntheticFixtureWork12345'],
+      ['name', '[工作] 正式名', 'rt_SyntheticBracketName23456'],
+      ['remark', '[1]', 'rt_SyntheticNumericBracket345'],
+      ['name', '{主力} 节点', 'rt_SyntheticBraceName456789'],
+      ['remark', '~波浪备注', 'rt_SyntheticTildeRemark56789'],
+    ]) {
+      const specialJson = JSON.stringify({ rt: tokenVal, [field]: displayVal });
+      const specialParsed = parseRefreshTokenInput(specialJson);
+      assert.equal(specialParsed?.errors?.length, 0, specialJson);
+      assert.equal(specialParsed?.tokens?.[0]?.token, tokenVal, specialJson);
+      assert.equal(specialParsed?.tokens?.[0]?.label, displayVal, specialJson);
+
+      const specialFile = path.join(root, 'special-name.json');
+      fs.writeFileSync(specialFile, specialJson);
+      const droppedSpecial = await invoke('preview-import', 'auto', 'codex', specialFile);
+      assert.equal(droppedSpecial.tokenText, specialJson);
+    }
+    const bracketImportRes = await invoke('import-refresh-tokens', JSON.stringify({ rt: 'rt_SyntheticFixtureWork12345', remark: '[工作] 备用' }), 'codex');
+    assert.equal(bracketImportRes.ok, true);
+    assert.deepEqual(bracketImportRes.imported, ['codex/[工作] 备用']);
+    const priorityParsed = parseRefreshTokenInput(JSON.stringify({ name: '[优先] 名称', remark: '[次选] 备注', rt: 'rt_PriorityBracketCheck' }));
+    assert.equal(priorityParsed?.tokens?.[0]?.label, '[优先] 名称');
+  } finally {
+    codexAdapter.completeImportedLogin = origCompleteCodex;
+  }
 });
 
 test('unsupported account switching is rejected before inspecting or quitting running clients',async()=>{

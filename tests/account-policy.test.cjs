@@ -254,3 +254,21 @@ test('Antigravity ranks named plans above unknown and keeps the Starter group ke
   assert.equal(policy.isFreePlan({ plan:plans[5] }, 'agy'), true);
   assert.equal(policy.isFreePlan({ plan:plans[4] }, 'agy'), false);
 });
+
+test('errorLabel derives four-character categories without misclassifying unknown fallback guidance', () => {
+  assert.equal(policy.errorLabel({ state: 'ok', extra: '网络连接异常' }), '');
+  for (const [extra, expected] of [
+    ['网络连接或官方服务响应异常，无需重新登录，请检查网络或代理后点击刷新重试', '网络异常'],
+    ['无法连接 Antigravity 额度服务，请检查网络后重试', '网络异常'],
+    ['Antigravity 额度查询超时，请稍后重试', '网络异常'],
+    ['官方接口请求过于频繁（429），无需重新登录', '接口限流'],
+    ['Antigravity 暂时限制了额度查询，请稍后重试', '接口限流'],
+    ['Antigravity 额度服务暂不可用，请稍后重试', '服务暂忙'],
+    ['账号暂无可用订阅或工作区受限，请在网页端确认订阅状态或重新登录', '订阅受限'],
+    ['Codex 凭据与登记身份或工作区冲突，已保留原凭据', '身份冲突'],
+    ['额度查询未完成（RPC -32603），多为网络或服务瞬断，请稍后刷新重试', '查询失败'],
+    [undefined, '查询失败'],
+  ]) {
+    assert.equal(policy.errorLabel({ state: 'error', extra }), expected, String(extra));
+  }
+});

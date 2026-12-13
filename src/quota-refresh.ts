@@ -3,7 +3,16 @@ import type { QuotaWindow, StatusResult } from './agents/base';
 import type { LiveRefreshInterval, SpareRefreshInterval } from './settings';
 
 export const MIN_REFRESH_INTERVAL_MS = 30000;
+export const MANUAL_RETRY_INTERVAL_MS = 2000;
 export type RefreshInterval = LiveRefreshInterval | SpareRefreshInterval;
+
+export function manualRefreshCooldownMs(status?: StatusResult): number {
+  if ((status?.state === 'error' || status?.state === 'unverified') &&
+      !/429|请求过(?:于)?频繁|限制了额度查询/.test(status.extra || '')) {
+    return MANUAL_RETRY_INTERVAL_MS;
+  }
+  return MIN_REFRESH_INTERVAL_MS;
+}
 
 export const refreshPeriodMs: Record<RefreshInterval, number> = {
   '1m': 60000, '3m': 180000, '5m': 300000,

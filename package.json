@@ -1,6 +1,6 @@
 {
   "name": "agent-switcher",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Multi-account & quota manager for AI coding agents",
   "main": "dist/main.js",
   "bin": {
@@ -80,6 +80,12 @@
       ],
       "icon": "packaging/app-icon.png",
       "artifactName": "AgentSwitcher-Setup-${version}-${arch}.${ext}"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "createDesktopShortcut": "always",
+      "createStartMenuShortcut": true
     },
     "electronLanguages": [
       "en",

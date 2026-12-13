@@ -106,8 +106,18 @@ module.exports = suite(
     await context('.active-session-card');
     assert.equal(await run(`document.querySelector('dialog[data-account-details]').dataset.profile`),'个人主力');
     const beforeCurrent=(await calls()).length;
-    await run(`document.querySelector('dialog [data-refresh-account]').click()`);await idle();
+    await run(`window.refreshTestApi.clearSources();document.querySelector('dialog [data-refresh-account]').click()`);await idle();
     assert.deepEqual((await calls()).slice(beforeCurrent),[{method:'refresh',id:'codex',name:'个人主力',force:true}]);
+    assert.deepEqual(await run(`window.refreshTestApi.sources()`),[{id:'codex',name:'个人主力',force:true,source:'detail'}]);
+    await close();
+    await run(`window.refreshTestApi.clearSources();window.refreshTestApi.blockAll();refreshAll(true);void 0`);
+    await until(`refreshQueue.running===3&&refreshQueue.jobs.size===4`);
+    const queuedName = await run(`[...refreshQueue.jobs.values()].find(j=>j.state==='queued').payload.profile`);
+    await context(`[data-profile="${queuedName}"].account-card`);
+    await run(`document.querySelector('dialog [data-refresh-account]').click();window.refreshTestApi.releaseAll()`);await idle();
+    const batchSources = await run(`window.refreshTestApi.sources()`);
+    assert.equal(batchSources.find(s=>s.name===queuedName).source,'detail','Detail refresh promotes a queued batch job to detail source');
+    assert.ok(batchSources.filter(s=>s.name!==queuedName).every(s=>s.source==='manual'));
     await close();
     await run(`agentsData[0].profiles.forEach(p=>p.isActive=false);renderWorkbench()`);
     await context('.active-session-card');
@@ -139,7 +149,7 @@ module.exports = suite(
     await run(`window.refreshTestApi.failNext();refreshAll(true)`);await idle();
     assert.equal((await calls()).length,beforeFail+4);
     assert.equal(await run(`window.refreshTestApi.statusReads()`),beforeReads+1,'A batch with a partial failure reloads the account list once');
-    assert.match(await run(`document.querySelector('#toastBox').textContent`),/1 个未取得新额度/);
+    assert.match(await run(`document.querySelector('#toastBox').textContent`),/1 个未取得新额度（.+）/);
     assert.equal(await run(`document.querySelector('#btnRefresh').disabled`),false);
     await run(`refreshSelected('codex','个人主力',true)`);await idle();
 

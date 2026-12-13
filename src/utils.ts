@@ -60,8 +60,10 @@ export function readJsonFile<T>(file: string): T | null { return parseJsonBytes<
 
 export function jwtInfo(token?: string): Record<string, unknown> & { sub?: string; email?: string; name?: string } {
   if (typeof token !== 'string' || !token) return {};
+  const parts = (token.startsWith('v1.') ? token.slice(3) : token).split('.');
+  if (parts.length !== 3) return {};
   try {
-    const parsed = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString());
+    const parsed = JSON.parse(Buffer.from(parts[1], 'base64url').toString());
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
     for (const claim of ['sub', 'email', 'name']) {
       if (typeof parsed[claim] !== 'string') delete parsed[claim];

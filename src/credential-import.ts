@@ -7,11 +7,12 @@ import { resolveAgent, CredentialUpdateTarget, credentialUpdateTarget, isSameIde
 import { ParsedBackup, emptyCredentialBackup, appendCredentialEntry, installBackup, installCredentialUpdate, ImportResult } from './backup';
 import { profileNameError, profileNameKey, profileDir, withStoreLock, writeProfileMeta } from './store';
 import { parseCredentialDocument } from './credential-document';
-const { parseRefreshTokenInput, INVALID_HINT } = require('../renderer/token-import.js') as {
+const { parseRefreshTokenInput, isStructuredPaste, INVALID_HINT } = require('../renderer/token-import.js') as {
   parseRefreshTokenInput: (raw: string) => {
     tokens: Array<{ label?: string; email?: string; fromEmail?: boolean; token: string; platform: 'codex' | 'agy'; sourceIndex: number }>;
     errors: Array<{ sourceIndex: number; error: string }>;
   } | null;
+  isStructuredPaste: (raw: string) => boolean;
   INVALID_HINT: string;
 };
 
@@ -189,7 +190,9 @@ export async function importRefreshTokens(text: unknown, id: string, profile?: s
   if (typeof text !== 'string' || Buffer.byteLength(text) > 256 * 1024) throw new Error('请输入有效的登录 Token');
   if (id !== 'codex' && id !== 'agy') throw new Error('此平台暂不支持 Token 导入');
   const parsed = parseRefreshTokenInput(text);
-  if (!parsed || (!parsed.tokens.length && !parsed.errors.length)) throw new Error(INVALID_HINT);
+  if (!parsed || (!parsed.tokens.length && !parsed.errors.length)) {
+    throw new Error(isStructuredPaste(text) ? '凭据 JSON 语法不完整或分隔方式无法识别，请检查括号、引号及对象之间的内容' : INVALID_HINT);
+  }
   if (!parsed.tokens.length && parsed.errors.length) throw new Error(parsed.errors[0].error);
   const totalCount = new Set(parsed.tokens.map(item => item.token)).size + parsed.errors.length;
   if (totalCount > (profile ? 1 : 50)) throw new Error(profile ? '更新凭据只接受一个 Token' : '一次可导入 1 至 50 个 Token');
@@ -207,7 +210,7 @@ export async function importRefreshTokens(text: unknown, id: string, profile?: s
   assertCredentialWriteReady(path.join(profileDir(agent.id, 'backup-' + Date.now()), authFile));
   for (const { label, email, fromEmail, token, platform, sourceIndex } of parsed.tokens) {
     if (platform !== id) {
-      result.failed.push({ sourceIndex, error: `Token 与所选平台不匹配（${platform === 'agy' ? '1// 请切换到 Antigravity' : 'rt_ / rt. 请切换到 Codex'}）` });
+      result.failed.push({ sourceIndex, error: `Token 与所选平台不匹配（${platform === 'agy' ? '1// 请切换到 Antigravity' : 'rt_ / rt. / rt- 请切换到 Codex'}）` });
       continue;
     }
     if (seen.has(token)) continue;

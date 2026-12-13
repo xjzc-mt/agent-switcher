@@ -97,6 +97,7 @@ module.exports = suite(
       a.status.fetchedAt = statuses[1].fetchedAt = new Date(0).toISOString();
       statuses[1].quota.secondaryWindow.usedPercent = 12;
       statuses[2].quota.primaryWindow.resetsAt = Math.floor(Date.now()/1000)-1;
+      statuses[4].plan='free';
       statuses[4].quota.secondaryWindow.windowMins=43200;
       statuses[5].state='error';
       syncTray(true);
@@ -129,20 +130,24 @@ module.exports = suite(
       const chips=[...document.querySelectorAll('.chip[data-tone]')];
       return {count:rows.length,width:document.documentElement.scrollWidth,height:innerHeight,visibleRows:box('#choices').height/box('.alternative').height,
         aligned:rows.every(row=>[...row.querySelectorAll('.chip')].every((chip,i)=>chip.offsetLeft===headers[i].offsetLeft)),
-        chipSize:chips.every(chip=>chip.offsetWidth===44&&chip.offsetHeight===19), tones:[...new Set(chips.map(chip=>chip.dataset.tone))].sort(),
+        sharpRows:rows.every(row=>getComputedStyle(row).borderRadius==='0px'),
+        chipSize:chips.every(chip=>chip.offsetWidth===46&&chip.offsetHeight===20), tones:[...new Set(chips.map(chip=>chip.dataset.tone))].sort(),
         nameClipped:name.scrollWidth>name.clientWidth, pro:[pro.querySelector('.alt-identity .plan').textContent,pro.children[1].textContent,pro.children[2].textContent],
         limit:[box('.unlimited').width,box('.unlimited').height,getComputedStyle(pro.children[1]).borderStyle],
-        missing:rows.some(row=>row.lastChild.textContent==='—'), boundary:!!document.querySelector('.alternative.boundary'),
-        unusual:document.querySelector('.unusual').textContent, private:!document.body.innerText.includes('@'),
+        missing:rows.some(row=>row.lastChild.textContent==='—'), groups:[...document.querySelectorAll('.plan-group')].map(g=>g.textContent),
+        unusual:document.querySelector('.unusual').textContent,
+        freeUnboxed:getComputedStyle(document.querySelector('.alternative[data-free] .unusual > span')).backgroundColor==='rgba(0, 0, 0, 0)' && !document.querySelector('.alternative[data-free] .plan'),
+        paidBoxed:getComputedStyle(document.querySelector('.alternative:not([data-free]) .chip[data-tone]')).backgroundColor!=='rgba(0, 0, 0, 0)',
+        private:!document.body.innerText.includes('@'),
         hero:box('#current').height, amount:getComputedStyle(document.querySelector('.amount')).fontSize, meter:box('.meter').height,
         reset:document.querySelector('.period-reset').textContent};
     })()`);
-    assert.equal(geometry.count,20);assert.equal(geometry.height,396);assert.equal(geometry.width,260);assert.equal(geometry.visibleRows,8.5);
-    assert.ok(geometry.aligned && geometry.chipSize && geometry.nameClipped && geometry.private);
+    assert.equal(geometry.count,20);assert.equal(geometry.height,443);assert.equal(geometry.width,272);assert.equal(geometry.visibleRows,8.5);
+    assert.ok(geometry.aligned && geometry.sharpRows && geometry.chipSize && geometry.freeUnboxed && geometry.paidBoxed && geometry.nameClipped && geometry.private);
     assert.deepEqual(geometry.tones,['ample','cached','low','normal','zero']);
-    assert.deepEqual(geometry.pro,['PRO','不限','9%']);assert.deepEqual(geometry.limit,[44,18,'dashed']);
-    assert.ok(geometry.missing && geometry.boundary);assert.match(geometry.unusual,/30d 40%/);
-    assert.equal(geometry.amount,'17px');assert.equal(geometry.meter,4);assert.match(geometry.reset,/天/);
+    assert.deepEqual(geometry.pro,['PRO','不限','9%']);assert.deepEqual(geometry.limit,[46,20,'dashed']);
+    assert.ok(geometry.missing);assert.deepEqual(geometry.groups,['Pro1','Plus18','Free1']);assert.match(geometry.unusual,/30d 40%/);
+    assert.equal(geometry.hero,76);assert.equal(geometry.amount,'17.5px');assert.equal(geometry.meter,4);assert.match(geometry.reset,/天/);
     const trayQuotas = () => panelRun(`Object.fromEntries([...document.querySelectorAll('.alternative')].filter(row => !row.querySelector('.unusual')).map(row =>
       [row.accountName, [...row.querySelectorAll('.chip:not(.unlimited)')].map(chip => [chip.textContent, chip.dataset.tone, getComputedStyle(chip).color])]))`);
     const expected = await trayQuotas();
@@ -176,6 +181,7 @@ module.exports = suite(
     await panelRun("document.querySelector('#codex').focus()");key('End');
     await panelUntil("document.querySelector('#agy').getAttribute('aria-selected')==='true' && document.querySelectorAll('.period').length===2");
     assert.equal(await panelRun("choices.clientHeight===choices.scrollHeight"),true);
+    assert.deepEqual(await panelRun("[$('choiceCount').textContent,document.querySelectorAll('.plan-group').length]"),['点选切换 · Pro (1)',0]);
     assert.equal(await panelRun("document.querySelector('#current').offsetHeight"),geometry.hero);
     key('Home');await panelUntil("document.querySelector('#codex').getAttribute('aria-selected')==='true'");
     key('Escape');
@@ -185,8 +191,11 @@ module.exports = suite(
     const chosen = snapshot.groups.find(g=>g.id==='codex').alternates.at(-1).name;
     async function chooseLast() {
       await panelRun("document.querySelector('#codex').focus()");
-      key('Down');await panelUntil("document.activeElement.matches('.alternative:first-child')");
       key('Up');await panelUntil("document.activeElement.matches('.alternative:last-child') && document.querySelector('#choices').scrollTop>0");
+      await panelRun("document.querySelectorAll('.alternative')[1].focus()");
+      key('Up');await panelUntil("document.activeElement.matches('.alternative:first-of-type') && document.querySelector('#choices').scrollTop===0");
+      key('Down');await panelUntil("document.activeElement===document.querySelectorAll('.alternative')[1]");
+      key('Up');key('Up');await panelUntil("document.activeElement.matches('.alternative:last-child') && document.querySelector('#choices').scrollTop>0");
       const previous = await panelRun("document.querySelector('#choices').scrollTop");
       host.update(); await pause(50);
       assert.equal(await panelRun("document.activeElement.matches('.alternative:last-child') && document.querySelector('#choices').scrollTop"),previous);
@@ -210,7 +219,7 @@ module.exports = suite(
     await run("accountTestApi.trayConfirmation({token:'test',clients:['Codex'],unsaved:{detail:'CLI 登录 fixture@example.test 尚未保存。',saveByDefault:true},migration:true,interrupted:true})");
     await openPanel();
     const prompt = async () => {
-      await panelRun("document.querySelector('#codex').click(); choices.firstElementChild.click()");
+      await panelRun("document.querySelector('#codex').click(); choices.querySelector('.alternative').click()");
       await panelUntil("document.activeElement.id==='confirmSwitch'");
     };
     await prompt();

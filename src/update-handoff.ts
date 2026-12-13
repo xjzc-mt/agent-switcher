@@ -13,6 +13,10 @@ const exec = promisify(execFile);
 const rawFs: typeof fs = (() => { try { return require('original-fs'); } catch { return fs; } })();
 const MAX_PATCH_BYTES = 64 * 1024 * 1024;
 const WIN_HELPERS = ['AgySandbox', 'AntigravityCredential', 'DesktopWindows'] as const;
+export const MANAGED_UPDATE_ASSET_RE = /^AgentSwitcher-(?:Patch-|Setup-)?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-(?:arm64|x64|win-x64)\.(?:dmg|exe|zip)$/;
+const INSTALL_STAGE_RE = /^ags-install-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const PAYLOAD_FILES = new Set(['bundle.bin', 'Info.plist']);
+const HELPER_FILES = new Set<string>(WIN_HELPERS.map(name => `${name}.exe`));
 const adhocCache = new Map<string, boolean>();
 
 export class InvalidMacBundle extends Error {
@@ -114,6 +118,66 @@ export function privateInstallStage(): string {
   return dir;
 }
 
+function pruneManagedPayload(payloadDir: string): boolean {
+  const stat = fs.lstatSync(payloadDir, { throwIfNoEntry: false });
+  if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return false;
+  const entries = fs.readdirSync(payloadDir);
+  if (entries.some(name => name !== 'helpers' && !PAYLOAD_FILES.has(name))) return false;
+  if (entries.includes('helpers')) {
+    const helpersDir = path.join(payloadDir, 'helpers');
+    const hStat = fs.lstatSync(helpersDir, { throwIfNoEntry: false });
+    if (!hStat || hStat.isSymbolicLink() || !hStat.isDirectory()) return false;
+    const helpers = fs.readdirSync(helpersDir);
+    if (helpers.some(name => !HELPER_FILES.has(name) || !fs.lstatSync(path.join(helpersDir, name)).isFile())) return false;
+    for (const name of helpers) fs.rmSync(path.join(helpersDir, name), { force: true });
+    fs.rmdirSync(helpersDir);
+  }
+  for (const name of entries.filter(n => n !== 'helpers')) {
+    const file = path.join(payloadDir, name);
+    if (!fs.lstatSync(file).isFile()) return false;
+    fs.rmSync(file, { force: true });
+  }
+  fs.rmdirSync(payloadDir);
+  return true;
+}
+
+export function pruneOrphanInstallStages(platform: string = process.platform, now = Date.now()): void {
+  const win = platform === 'win32';
+  const minAge = win ? 60_000 : 3600_000;
+  const roots = new Set<string>();
+  try {
+    const local = win && process.env.LOCALAPPDATA;
+    if (local && path.isAbsolute(local) && fs.existsSync(local)) roots.add(path.join(fs.realpathSync(local), 'AGS-Temp'));
+    const tmp = fs.realpathSync(os.tmpdir());
+    roots.add(win ? path.join(tmp, 'AGS-Temp') : tmp);
+  } catch { /* Best-effort orphan stage discovery. */ }
+  for (const root of roots) {
+    let names: string[];
+    try {
+      if (!fs.lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) continue;
+      names = fs.readdirSync(root);
+    } catch { continue; }
+    for (const name of names) {
+      if (!INSTALL_STAGE_RE.test(name)) continue;
+      const stage = path.join(root, name);
+      try {
+        const stat = fs.lstatSync(stage);
+        if (stat.isSymbolicLink() || !stat.isDirectory() || now - stat.mtimeMs < minAge) continue;
+        if (!win && typeof process.getuid === 'function' && stat.uid !== process.getuid()) continue;
+        const items = fs.readdirSync(stage);
+        if (items.some(item => item !== 'payload' && !MANAGED_UPDATE_ASSET_RE.test(item))) continue;
+        if (items.includes('payload') && !pruneManagedPayload(path.join(stage, 'payload'))) continue;
+        for (const item of items.filter(i => i !== 'payload')) {
+          const file = path.join(stage, item);
+          if (!fs.lstatSync(file).isFile()) continue;
+          fs.rmSync(file, { force: true });
+        }
+        fs.rmdirSync(stage);
+      } catch { /* Busy or modified directories remain untouched until a later launch. */ }
+    }
+  }
+}
+
 function detached(file: string, args: string[], env = process.env): Promise<void> {
   return new Promise((resolve, reject) => {
     const child = spawn(file, args, { detached: true, stdio: 'ignore', windowsHide: true, env, cwd: os.tmpdir() });
@@ -201,10 +265,10 @@ try {
 } finally {
   if ($null -ne $installer) { $installer.Dispose() }
   $stage = Split-Path -Parent $env:AGS_UPDATE_FILE
-  for ($attempt = 1; $attempt -le 4; $attempt++) {
+  for ($attempt = 1; $attempt -le 20; $attempt++) {
     Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
-    if ($attempt -eq 4 -or !(Test-Path -LiteralPath $stage -ErrorAction SilentlyContinue)) { break }
-    Start-Sleep -Milliseconds 250
+    if ($attempt -eq 20 -or !(Test-Path -LiteralPath $stage -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 500
   }
 }`;
 
@@ -257,10 +321,10 @@ try {
   if ($env:AGS_ORIGINAL_APP) { Start-Process -FilePath $env:AGS_ORIGINAL_APP -ErrorAction SilentlyContinue }
   exit 1
 } finally {
-  for ($attempt = 1; $attempt -le 4; $attempt++) {
+  for ($attempt = 1; $attempt -le 20; $attempt++) {
     Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
-    if ($attempt -eq 4 -or !(Test-Path -LiteralPath $stage -ErrorAction SilentlyContinue)) { break }
-    Start-Sleep -Milliseconds 250
+    if ($attempt -eq 20 -or !(Test-Path -LiteralPath $stage -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 500
   }
 }`;
 
