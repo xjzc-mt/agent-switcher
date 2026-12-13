@@ -482,20 +482,42 @@ button:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-v
   gap:12px; padding:0 24px 0 max(132px,calc(var(--sidebar-width,152px) + 16px));
 }
 .sidebar-toggle { -webkit-app-region:no-drag; position:absolute; top:11px; left:max(88px,calc(var(--sidebar-width,152px) - 42px)); width:30px; height:30px; }
-[data-window-chrome="win32-overlay"] .workspace-topbar {
-  padding:0 max(154px,calc(100% - env(titlebar-area-width,100%) + 16px)) 0 calc(var(--sidebar-width,152px) + 16px);
+[data-window-chrome="win32-overlay"] body {
+  grid-template-rows: 44px minmax(0, 1fr);
+  font-family: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, Roboto, "Helvetica Neue", Arial, sans-serif;
 }
+[data-window-chrome="win32-overlay"] .workspace-topbar {
+  height:44px;
+  justify-content:flex-start;
+  gap:10px;
+  padding:0 max(154px,calc(100% - env(titlebar-area-width,100%) + 16px)) 0 calc(var(--sidebar-width,152px) + 16px);
+  background:linear-gradient(
+    to right,
+    var(--sidebar-bg) 0,
+    var(--sidebar-bg) calc(var(--sidebar-width,152px) - 1px),
+    var(--border) calc(var(--sidebar-width,152px) - 1px),
+    var(--border) var(--sidebar-width,152px),
+    #ffffff var(--sidebar-width,152px)
+  );
+}
+[data-window-chrome="win32-overlay"] .topbar-left { flex:0 1 auto; }
+[data-window-chrome="win32-overlay"] .topbar-actions .btn-sm { height:26px; padding:0 10px; font-size:11.5px; }
 [data-window-chrome="win32-overlay"] .workspace-topbar::before {
-  content:''; position:absolute; left:16px; top:17px; width:18px; height:18px;
+  content:''; position:absolute; left:14px; top:13px; width:18px; height:18px;
   background:url('../assets/gate-mark.png') center / 18px 18px no-repeat; pointer-events:none;
 }
-[data-window-chrome="win32-overlay"] body:has(.sidebar.collapsed) .workspace-topbar::before { content:none; }
-[data-window-chrome="win32-overlay"] .sidebar-toggle { left:calc(var(--sidebar-width,152px) - 42px); }
+[data-window-chrome="win32-overlay"] .workspace-topbar::after {
+  content:'AGS'; position:absolute; left:38px; top:50%; transform:translateY(-50%);
+  font-size:13px; font-weight:700; letter-spacing:.02em; color:var(--text); pointer-events:none;
+}
+[data-window-chrome="win32-overlay"] body:has(.sidebar.collapsed) .workspace-topbar::before,
+[data-window-chrome="win32-overlay"] body:has(.sidebar.collapsed) .workspace-topbar::after { content:none; }
+[data-window-chrome="win32-overlay"] .sidebar-toggle { top:7px; left:calc(var(--sidebar-width,152px) - 42px); }
 [data-window-chrome="win32-overlay"] body:has(.sidebar.collapsed) .sidebar-toggle { left:13px; }
-[data-window-chrome="win32-overlay"] .workspace-content::-webkit-scrollbar { width:6px; height:6px; }
-[data-window-chrome="win32-overlay"] .workspace-content::-webkit-scrollbar-track { background:transparent; }
-[data-window-chrome="win32-overlay"] .workspace-content::-webkit-scrollbar-thumb { background:#cbd5e1; border-radius:999px; }
-[data-window-chrome="win32-overlay"] .workspace-content::-webkit-scrollbar-thumb:hover { background:#94a3b8; }
+[data-window-chrome="win32-overlay"] *::-webkit-scrollbar { width:6px; height:6px; }
+[data-window-chrome="win32-overlay"] *::-webkit-scrollbar-track { background:transparent; }
+[data-window-chrome="win32-overlay"] *::-webkit-scrollbar-thumb { background:rgba(148,163,184,.55); border-radius:999px; }
+[data-window-chrome="win32-overlay"] *::-webkit-scrollbar-thumb:hover { background:rgba(100,116,139,.8); }
 .topbar-left {
   display: flex;
   align-items: center;

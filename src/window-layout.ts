@@ -33,7 +33,7 @@ export function windowChromeOptions(platform: NodeJS.Platform): Partial<BrowserW
   if (platform === 'win32') {
     return {
       titleBarStyle: 'hidden',
-      titleBarOverlay: { color: '#ffffff', symbolColor: '#172033', height: 51 },
+      titleBarOverlay: { color: '#00000000', symbolColor: '#172033', height: 43 },
     };
   }
   return {};

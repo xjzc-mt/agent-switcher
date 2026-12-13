@@ -141,7 +141,7 @@ test('Windows window chrome and initial height adapt to display work area', () =
   assert.equal(initialWindowWidth('darwin'), 840);
   assert.deepEqual(windowChromeOptions('win32'), {
     titleBarStyle: 'hidden',
-    titleBarOverlay: { color: '#ffffff', symbolColor: '#172033', height: 51 },
+    titleBarOverlay: { color: '#00000000', symbolColor: '#172033', height: 43 },
   });
   assert.deepEqual(windowChromeOptions('darwin'), {
     titleBarStyle: 'hiddenInset',
