@@ -7,11 +7,11 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const { buildSite } = require('../scripts/build-site.cjs');
+const { buildSite, syncReleaseFallbackHtml } = require('../scripts/build-site.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
 
-test('buildSite outputs all referenced local assets and images', () => {
+test('buildSite outputs all referenced local assets, images, analytics tag, and synced release version', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ags-site-'));
   try {
     const existing = path.join(tmpDir, 'index.html');
@@ -31,6 +31,18 @@ test('buildSite outputs all referenced local assets and images', () => {
     assert.equal(ps1Bytes.toString('ascii').includes('api.github.com'), false, 'install.ps1 must avoid unauthenticated api.github.com rate limits');
     const html = fs.readFileSync(path.join(tmpDir, 'index.html'), 'utf8');
     const appJs = fs.readFileSync(path.join(tmpDir, 'app.js'), 'utf8');
+
+    assert.match(html, /src="https:\/\/cloud\.umami\.is\/script\.js"/);
+    assert.match(html, /data-website-id="aa7791da-6dac-4ae1-817d-4d93524607de"/);
+    assert.match(html, /data-domains="xjzc-mt\.github\.io"/);
+
+    const pkgVersion = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
+    assert.ok(html.includes(`data-release-version="${pkgVersion}"`));
+    const synced = syncReleaseFallbackHtml(html, '0.9.9');
+    assert.ok(synced.includes('data-release-version="0.9.9"'));
+    assert.ok(synced.includes('releases/download/v0.9.9/AgentSwitcher-0.9.9-arm64.dmg'));
+    assert.ok(synced.includes('releases/download/v0.9.9/AgentSwitcher-Setup-0.9.9-x64.exe'));
+    assert.ok(synced.includes('>v0.9.9<'));
 
     const localRefs = [...html.matchAll(/(?:src|href)="(\.\/[^"]+)"/g)].map((m) => m[1]);
     assert.ok(localRefs.length > 0, 'Expected local relative asset references in index.html');
@@ -78,44 +90,104 @@ test('bilingual README files cross-link cleanly', () => {
   }
 });
 
-test('the download chooser exposes only uploaded installers for the stable tag and architecture', async () => {
+test('the download chooser keeps static fallback when rate-limited and upgrades only to verified uploaded installers', async () => {
   const html = fs.readFileSync(path.join(ROOT, 'site/index.html'), 'utf8');
   const script = fs.readFileSync(path.join(ROOT, 'site/app.js'), 'utf8');
   const releases = 'https://github.com/xjzc-mt/agent-switcher/releases';
+  const fallbackVersion = html.match(/data-release-version="([^"]+)"/)[1];
+  const fallbackTag = 'v' + fallbackVersion;
   const version = '1.2.3', tag = 'v' + version;
   const names = {
     macArmDownload: `AgentSwitcher-${version}-arm64.dmg`,
     macIntelDownload: `AgentSwitcher-${version}-x64.dmg`,
     windowsDownload: `AgentSwitcher-Setup-${version}-x64.exe`,
   };
-  const asset = name => ({ name, size: 123, state: 'uploaded', browser_download_url: releases + '/download/' + tag + '/' + name });
-  const all = Object.values(names).map(asset);
-  const stable = { draft: false, prerelease: false, tag_name: tag, html_url: releases + '/tag/' + tag, assets: all };
+  const fallbackNames = {
+    macArmDownload: `AgentSwitcher-${fallbackVersion}-arm64.dmg`,
+    macIntelDownload: `AgentSwitcher-${fallbackVersion}-x64.dmg`,
+    windowsDownload: `AgentSwitcher-Setup-${fallbackVersion}-x64.exe`,
+  };
+  const asset = (verTag, name) => ({ name, size: 123, state: 'uploaded', browser_download_url: `${releases}/download/${verTag}/${name}` });
+  const all = Object.values(names).map(name => asset(tag, name));
+  const stable = { draft: false, prerelease: false, tag_name: tag, html_url: `${releases}/tag/${tag}`, assets: all };
   const partial = [all[0], { ...all[1], browser_download_url: all[0].browser_download_url }, { ...all[2], state: 'starter' }];
-  const cases = [
-    [null, []], [{ ...stable, prerelease: true }, []],
-    [{ ...stable, tag_name: 'v1.0.1', html_url: releases + '/tag/v1.0.1' }, []],
-    [{ ...stable, assets: partial }, ['macArmDownload']], [stable, Object.keys(names)],
-  ];
+
   assert.match(html, /href="#install">\s*<span data-i18n="hero.download">/);
   assert.ok(html.includes(`href="${releases}"`));
-  for (const [release, available] of cases) {
+
+  const runHarness = async (release, platform = 'MacIntel', umamiSpy = null) => {
     const elements = new Map();
-    for (const [, attrs] of html.matchAll(/<(?:a|span|p)\b([^>]*\bid="[^"]+"[^>]*)>/g)) {
-      elements.set(attrs.match(/\bid="([^"]+)"/)[1], { href: attrs.match(/\bhref="([^"]+)"/)?.[1], hidden: /\bhidden\b/.test(attrs), dataset: {} });
+    for (const [, attrs] of html.matchAll(/<(?:a|span|p|code|button)\b([^>]*\bid="[^"]+"[^>]*)>/g)) {
+      const id = attrs.match(/\bid="([^"]+)"/)[1];
+      const textMatch = html.match(new RegExp(`id="${id}"[^>]*>([^<]*)<`));
+      elements.set(id, {
+        href: attrs.match(/\bhref="([^"]+)"/)?.[1],
+        hidden: /\bhidden\b/.test(attrs),
+        textContent: textMatch ? textMatch[1].trim() : '',
+        dataset: {
+          ...(attrs.match(/\bdata-os-only="([^"]+)"/) ? { osOnly: attrs.match(/\bdata-os-only="([^"]+)"/)[1] } : {}),
+        },
+        attrs: {},
+        setAttribute(k, v) { this.attrs[k] = v; },
+        getAttribute(k) { return this.attrs[k] || null; },
+        addEventListener() {},
+      });
     }
-    const document = { documentElement: {}, querySelector: () => null, querySelectorAll: () => [],
-      addEventListener() {}, getElementById: id => elements.get(id) };
-    vm.runInNewContext(script, { window: { location: { search: '?lang=en' } }, document, URLSearchParams,
-      fetch: async () => ({ ok: !!release, json: async () => release }) });
+    const document = {
+      documentElement: {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener() {},
+      getElementById: id => elements.get(id),
+    };
+    const winObj = {
+      location: { search: '?lang=en' },
+      ...(umamiSpy ? { umami: { track: umamiSpy } } : {}),
+    };
+    vm.runInNewContext(script, {
+      window: winObj,
+      navigator: { platform },
+      document,
+      URLSearchParams,
+      fetch: async () => ({ ok: !!release, json: async () => release }),
+    });
     await new Promise(resolve => setImmediate(resolve));
-    for (const [id, name] of Object.entries(names)) {
-      assert.equal(elements.get(id).hidden, !available.includes(id));
-      assert.equal(elements.get(id).href, available.includes(id) ? asset(name).browser_download_url : undefined);
+    return elements;
+  };
+
+  // Rate-limited / prerelease / v1.0.1 responses must keep build-time fallback links visible and untouched.
+  for (const rejected of [null, { ...stable, prerelease: true }, { ...stable, tag_name: 'v1.0.1', html_url: `${releases}/tag/v1.0.1` }]) {
+    const elements = await runHarness(rejected);
+    for (const [id, name] of Object.entries(fallbackNames)) {
+      assert.equal(elements.get(id).hidden, false);
+      assert.equal(elements.get(id).href, `${releases}/download/${fallbackTag}/${name}`);
     }
-    assert.equal(elements.get('installVersionPill').hidden, !available.length);
-    assert.equal(elements.get('heroReleaseTag').hidden, !available.length);
-    if (available.length) assert.equal(elements.get('installVersionPill').textContent, tag);
+    assert.equal(elements.get('installVersionPill').textContent, fallbackTag);
+    assert.equal(elements.get('heroReleaseTag').textContent, fallbackTag);
+  }
+
+  // Partial uploaded release exposes only the verified uploaded installer and hides unverified siblings.
+  {
+    const elements = await runHarness({ ...stable, assets: partial });
+    assert.equal(elements.get('macArmDownload').hidden, false);
+    assert.equal(elements.get('macArmDownload').href, `${releases}/download/${tag}/${names.macArmDownload}`);
+    assert.equal(elements.get('macIntelDownload').hidden, true);
+    assert.equal(elements.get('windowsDownload').hidden, true);
+    assert.equal(elements.get('installVersionPill').textContent, tag);
+  }
+
+  // Full verified stable release upgrades all three installers, version badges, and Windows verify command.
+  {
+    const elements = await runHarness(stable, 'Win32');
+    for (const [id, name] of Object.entries(names)) {
+      assert.equal(elements.get(id).hidden, false);
+      assert.equal(elements.get(id).href, `${releases}/download/${tag}/${name}`);
+    }
+    assert.equal(elements.get('heroCmdPrompt').textContent, 'PS>');
+    assert.match(elements.get('heroCmdCode').textContent, /install\.ps1/);
+    assert.equal(elements.get('winVerifyCode').textContent, `Get-FileHash .\\AgentSwitcher-Setup-${version}-x64.exe`);
+    assert.equal(elements.get('installVersionPill').textContent, tag);
+    assert.equal(elements.get('heroReleaseTag').textContent, tag);
   }
 });
 

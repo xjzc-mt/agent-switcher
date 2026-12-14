@@ -3,21 +3,34 @@
   const REPO_API_LATEST = 'https://api.github.com/repos/xjzc-mt/agent-switcher/releases/latest';
   const RELEASES_URL = 'https://github.com/xjzc-mt/agent-switcher/releases';
 
+  const OS_COMMANDS = {
+    mac: {
+      prompt: '$',
+      cmd: 'curl -fsSL https://xjzc-mt.github.io/agent-switcher/install.sh | bash',
+      hintKey: 'hero.dockHintMac',
+    },
+    win: {
+      prompt: 'PS>',
+      cmd: 'irm https://xjzc-mt.github.io/agent-switcher/install.ps1 | iex',
+      hintKey: 'hero.dockHintWin',
+    },
+  };
+
   const STAGE_VIEWS = {
     cards: {
       file: '01-codex-cards.png',
       captionKey: 'stage.capCards',
       altKey: 'stage.altCards',
     },
-    rows: {
-      file: '02-codex-rows.png',
-      captionKey: 'stage.capRows',
-      altKey: 'stage.altRows',
-    },
     agy: {
       file: '03-antigravity.png',
       captionKey: 'stage.capAgy',
       altKey: 'stage.altAgy',
+    },
+    add: {
+      file: '04-add-account.png',
+      captionKey: 'stage.capAdd',
+      altKey: 'stage.altAdd',
     },
     settings: {
       file: '08-settings.png',
@@ -29,15 +42,16 @@
   // Captions and feedback first shown after interaction. Static Chinese copy lives in the HTML.
   const chinese = {
     'common.copied': '已复制',
-    'stage.capRows': '紧凑单行视图，按套餐密集对齐比较多个账号的 5h / 7d 余量与 Credits。',
+    'hero.dockHintWin': '自动校验签名清单并静默安装，安装后可后台静默更新',
     'stage.capAgy': '以 Gemini 为主额度并独立展示 Claude / GPT 模型组，缺失值如实显示「—」。',
-    'stage.capSettings': '可调整显示和登录偏好、导出脱敏故障报告，以及检查应用更新。',
-    'stage.altRows': 'Codex 单行视图：按套餐比较多个账号的额度',
+    'stage.capAdd': '通过官方浏览器独立授权或直接拖入备份、粘贴 Refresh Token，不挤掉当前主号。',
+    'stage.capSettings': '调整刷新节奏与重置时间格式、导出脱敏故障报告，或在后台静默下载增量更新。',
     'stage.altAgy': 'Antigravity：当前与备用账号的模型组额度',
+    'stage.altAdd': '添加账号：官方浏览器独立登录与多格式导入',
     'stage.altSettings': '设置：紧凑的偏好、清理辅助与应用更新',
-    'f1.cap2': 'Gemini 和 Claude / GPT 的额度分别显示。暂时无法更新时，可在账号详情查看原因和上次成功时间。',
-    'f2.cap2': '批量导入前可逐条筛选、改名、按身份去重，并原位更新较新或过期的同账号凭据。',
-    'f3.cap2': '移除前先核对即将删除的账号目录，退出客户端登录默认不勾选，由你主动决定。',
+    'w1.cap2': 'Gemini 与 Claude / GPT 模型组独立分列；刷新遇到限流或断网时直出原因并保留上次额度。',
+    'w2.cap2': '独立无痕授权不打断当前客户端登录；Windows 会自动复制登录链接供你粘贴到无痕窗口。',
+    'w3.cap2': '移除前先摊开核对账号目录，退出客户端登录默认不勾选，由你主动决定。',
     'install.choose': '请选择与系统和处理器匹配的安装包。',
     'meta.title': document.title,
     'meta.desc': document.querySelector('meta[name="description"]')?.content,
@@ -53,109 +67,147 @@
   const english = {
     'meta.title': 'AgentSwitcher · AGS — Multi-Account & Quota Manager for AI Coding Agents',
     'meta.desc':
-      'Manage personal, team, and borrowed Codex & Antigravity accounts in one desktop window. Compare remaining quotas at a glance and switch safely — local-first, AES-256-GCM encrypted, zero backend.',
-    'nav.features': 'Workflows',
+      'Manage personal, team, and borrowed Codex & Antigravity accounts in one desktop window on macOS and Windows. Compare quotas at a glance and switch safely — zero backend, local AES-256-GCM encryption.',
+    'nav.workflows': 'Workflows',
     'nav.security': 'Security & Support',
     'nav.install': 'Install',
+    'nav.faq': 'FAQ',
     'nav.gate': 'Beyond the Gate',
     'common.zoom': 'Zoom image',
     'common.copy': 'Copy',
     'common.copied': 'Copied',
     'hero.motto': 'Side by side with your agents, walking together toward the AGI gate.',
-    'hero.title': 'See remaining quota across AI agent accounts, switch in one click',
+    'hero.compat': 'macOS 13+ & Windows x64 · Codex & Antigravity',
+    'hero.title': 'See remaining AI agent quotas at a glance, switch in one click',
     'hero.lead':
-      'Whether you juggle personal and team accounts or borrow a teammate’s Codex or Antigravity account in a crunch — keep them in one desktop window, see who still has quota left, and switch without breaking flow or overwriting an unsaved primary login.',
-    'hero.download': 'Choose an installer',
-    'hero.source': 'View Source on GitHub',
-    'hero.fact1': 'macOS · Windows',
-    'hero.fact2': 'Codex & Antigravity supported',
-    'hero.fact3': 'Zero backend · Local AES-256-GCM',
-    'hero.fact4': 'MIT license',
+      'Stop logging in and out to guess which account still has room. Keep personal, team, and teammate-shared Codex and Antigravity accounts in one desktop window — compare quotas clearly and switch without losing chat history or overwriting an unsaved login.',
+    'hero.dockHintMac': 'Auto-detects Apple Silicon / Intel, verifies the signed manifest, and enables silent updates',
+    'hero.dockHintWin': 'Verifies the signed manifest, installs silently, and enables silent background updates',
+    'hero.copyCmd': 'Copy install command',
+    'hero.directLabel': 'Or download directly:',
+    'hero.dlMacArm': 'Apple Silicon (.dmg)',
+    'hero.dlMacIntel': 'Intel (.dmg)',
+    'hero.dlWin': 'Windows x64 (.exe)',
+    'hero.download': 'More install & verify options',
+    'hero.fact1': 'Zero desktop telemetry · No backend',
+    'hero.fact2': 'Local AES-256-GCM encryption',
+    'hero.fact3': 'MIT open source',
     'stage.tabCards': 'Codex Cards',
-    'stage.tabRows': 'Codex Row View',
     'stage.tabAgy': 'Antigravity Groups',
+    'stage.tabAdd': 'Add & Import',
     'stage.tabSettings': 'Settings & Updates',
     'stage.capCards':
-      'Active account pinned at the top, backups grouped by plan and sorted by usable quota — one click to switch.',
-    'stage.capRows':
-      'Compact single-row comparison aligned across plans for fast scanning of 5h / 7d windows and Credits.',
+      'Active account pinned on top, backups grouped by plan and sorted by usable quota — one click to switch.',
     'stage.capAgy':
-      'Gemini shown as primary quota alongside independent Claude / GPT model groups; missing values stay "—".',
+      'Gemini leads as primary quota alongside independent Claude / GPT model groups; missing values stay "—".',
+    'stage.capAdd':
+      'Sign in through an isolated browser flow or drop backups / paste Refresh Tokens without signing out your active client.',
     'stage.capSettings':
-      'Change display and sign-in preferences, export a redacted diagnostic report, or check for app updates.',
+      'Tune refresh intervals and reset time format, export redacted fault reports, or apply silent incremental updates.',
     'stage.altCards': 'Codex overview: active account, plan groups, and backup quotas',
-    'stage.altRows': 'Codex compact row view comparing quotas across accounts',
     'stage.altAgy': 'Antigravity active and backup accounts with model group quotas',
+    'stage.altAdd': 'Add account: isolated official browser sign-in and multi-format import',
     'stage.altSettings': 'Settings: compact preferences, cleanup helper, and app updates',
-    'stage.demoNote': 'Real desktop captures using mock accounts and simulated quotas (no real credentials)',
-    'features.title': 'Built for three everyday moments',
-    'features.subtitle':
-      'On Mac, click the AGS menu bar icon to check your current quota and choose a backup account.',
-    'f1.title': 'Check quota without guessing',
-    'f1.desc':
-      'Your active account stays pinned on top while backups are grouped by plan and sorted by remaining availability in Card or Row view. Codex separates 5h / 7d windows and Credits; Antigravity leads with Gemini and keeps Claude / GPT model groups independent without blending percentages.',
-    'f1.tab1': 'Codex Row View',
-    'f1.tab2': 'Antigravity Hierarchy',
-    'f1.cap1': 'Tightly aligned single-row table built for comparing many accounts across 5h / 7d windows and Credits.',
-    'f1.cap2': 'Gemini and Claude / GPT quotas are shown separately. If a refresh is delayed, account details show why and when the last refresh succeeded.',
-    'f2.title': 'Add accounts without signing out',
-    'f2.desc':
-      'Sign in through your browser and add accounts in succession while your current client stays signed in. Drag in .ags backups, .zip / .json files, or paste official Refresh Tokens to preview, rename, and deduplicate — newer or expired credentials for an existing account update in place while keeping your nickname and subscription date.',
-    'f2.tab1': 'Isolated Browser Login',
-    'f2.tab2': 'Batch Import Preview',
-    'f2.cap1': 'For private sign-in, AGS can open a private window in a supported Mac browser. On Windows it copies the link for you to paste into a private window.',
-    'f2.cap2': 'Review every entry before import: select, rename, deduplicate by identity, and update newer or expired tokens in place.',
-    'f3.title': 'Back up and remove without collateral damage',
-    'f3.desc':
-      'Select accounts and set a password of at least 6 characters to export an encrypted .ags backup that you can restore on another computer. Review which accounts will be removed. By default, your client stays signed in and your chat history and project files are preserved.',
-    'f3.tab1': 'Encrypted .ags Backup',
-    'f3.tab2': 'Safe Removal Scope',
-    'f3.cap1': 'Password-derived encryption protects exported .ags backups during local archival or migration.',
-    'f3.cap2': 'Inspect the selected account directory before deletion; signing out of the official client is opt-in and off by default.',
-    'security.title': 'Security boundaries & platform support',
+    'stage.demoNote': 'Real desktop captures using mock data (no real credentials)',
+    'workflows.title': 'Built to remove the three biggest multi-account headaches',
+    'workflows.subtitle':
+      'From checking quotas and importing tokens to migrating machines — every step keeps your coding flow intact.',
+    'w1.pain': '"Hit a rate limit mid-task and had to log in and out just to see which account still had quota?"',
+    'w1.title': 'Check quotas without guessing — see exact error causes',
+    'w1.desc':
+      'Keep your active account pinned on top and sort backups by plan and usable quota in Card or compact Row view. Codex separates 5h / 7d windows and Credits; Antigravity leads with Gemini while keeping Claude / GPT groups independent. Network errors or rate limits show clear short reasons while keeping your last known numbers; on macOS, switch straight from the menu bar popover.',
+    'w1.tab1': 'Compact Row View',
+    'w1.tab2': 'Antigravity Hierarchy',
+    'w1.cap1': 'Tightly aligned single-row table built for comparing many accounts across 5h / 7d windows and reset timers.',
+    'w1.cap2': 'Gemini and Claude / GPT quotas stay independent; rate limits or network blips show clear reasons and keep last values.',
+    'w2.pain': '"Adding another account or borrowing a teammate’s login — worried about knocking out your main session?"',
+    'w2.title': 'Add accounts without signing out, or drop files & tokens right in',
+    'w2.desc':
+      'Add accounts back-to-back via isolated official browser authorization while your current client stays logged in. Drag in `.ags` backups, `.zip` / `.json` files, or paste one or many official Refresh Tokens to preview, rename, and deduplicate by identity — newer or expired tokens update existing accounts in place without losing nicknames or expiry notes.',
+    'w2.tab1': 'Batch Import Preview',
+    'w2.tab2': 'Isolated Browser Login',
+    'w2.cap1': 'Review every entry before import: select, rename, spot duplicates, and refresh newer credentials in place.',
+    'w2.cap2': 'Private sign-in keeps your current client intact; Windows copies the sign-in link for your private browser window.',
+    'w3.pain': '"Switching machines without missing accounts — or removing one without wiping chat history?"',
+    'w3.title': 'Encrypted migration and explicit removal scope',
+    'w3.desc':
+      'Select accounts and set a separate password to export an encrypted `.ags` backup for clean macOS ↔ Windows migration with zero plaintext tokens left behind. Removing an account always previews the exact scope first — by default, your official client login, chat history, and project configs remain untouched.',
+    'w3.tab1': 'Encrypted .ags Backup',
+    'w3.tab2': 'Safe Removal Scope',
+    'w3.cap1': 'Password-derived encryption protects exported `.ags` backups during local archival or machine migration.',
+    'w3.cap2': 'Inspect the target account before deletion; signing out of the official client is opt-in and off by default.',
+    'security.title': 'Clear security boundaries before you trust any credential tool',
     'security.subtitle':
-      'Credential tools should be boring and auditable: no custom servers, open source, and strict separation between login tokens and your workspaces.',
-    'security.pillarsTitle': 'Local-first security guarantees',
-    'security.p1Title': 'Zero custom backend, open to audit',
+      'No custom cloud backend and no black boxes — every credential operation and network boundary is open to audit on GitHub.',
+    'security.pillarsTitle': 'Desktop security facts',
+    'security.p1Title': 'Zero backend, zero desktop telemetry',
     'security.p1Desc':
-      'Sign-in is limited to official OpenAI and Google authorization domains. Diagnostic records stay on your device. You can export a redacted report from Settings and share it with a maintainer.',
-    'security.p2Title': 'Local credential encryption',
+      'The desktop app contains no analytics SDK or telemetry reporting. Sign-in only allows official OpenAI and Google domains, and updates verify Ed25519 signatures directly against GitHub Releases.',
+    'security.p2Title': 'Local AES-256-GCM encryption',
     'security.p2Desc':
-      'AGS encrypts stored credentials with `AES-256-GCM`. macOS Keychain or Windows DPAPI protects the master key for the current user. Exported `.ags` backups use a separate password.',
-    'security.p3Title': 'No silent overwrites or side effects',
+      'Stored credentials are encrypted with `AES-256-GCM`, with master keys protected by macOS Keychain or Windows DPAPI for the current user. Exported `.ags` backups use a separate password.',
+    'security.p3Title': 'No silent overwrites or workspace side effects',
     'security.p3Desc':
-      'Unsaved active logins trigger a protection prompt before switching. AGS swaps login credentials only — never touching chat history, project settings, or auto-switching in the background.',
-    'security.p4Title': 'Clear local-only scope',
+      'Unsaved active logins trigger a protection prompt before switching. Switching swaps login credentials only — never touching chat history, project settings, or switching accounts behind your back.',
+    'security.p4Title': 'MIT open source & redacted diagnostics',
     'security.p4Desc':
-      'Only store accounts you own or have explicit permission to use. This release is strictly local to your device with no online relay or account sharing.',
-    'support.title': 'Supported platforms',
+      'Only store accounts you own or have permission to use. Export redacted diagnostic reports from Settings when troubleshooting, or run straight from source to audit every line.',
+    'support.title': 'Supported platforms & requirements',
     'support.colPlatform': 'Platform',
-    'support.colStatus': 'Status',
+    'support.colStatus': 'OS Support',
     'support.colDetail': 'Capabilities & requirements',
-    'support.ready': 'Supported',
+    'support.bothOs': 'macOS · Win',
     'support.codexDesc':
-      'Requires the official Codex CLI. Supports isolated sign-in, switching via auth.json, 5h and 7d quotas, and Credits. Keychain-only logins are unsupported. API keys have no subscription quota.',
+      'Supports isolated sign-in, `auth.json` switching, 5h / 7d quotas, and Credits (works with bundled, standalone, and Microsoft Store Codex CLI; Keychain-only logins unsupported, API keys have no subscription quota).',
     'support.agyDesc':
-      'Save, import, and manually switch personal Google accounts on macOS and Windows with just the Antigravity 2.x desktop app. Model-group quotas and isolated sign-in require official agy 1.5.9 or later. Enterprise authentication is unverified.',
-    'support.foot': 'Both 0.1.7 Mac builds and the Windows x64 installer passed architecture-specific installation, launch, and automated checks, and both Microsoft Store Codex and Antigravity 2.x have been verified end-to-end on Windows 11. Two-account round trips under a clean macOS test user still await independent verification.',
-    'install.title': 'Download & quick install',
+      'Save, import, and switch personal Google accounts on macOS and Windows with just the Antigravity 2.x desktop app; model-group quotas and isolated browser sign-in require official `agy` 1.5.9+ (enterprise auth unverified).',
+    'support.updateTitle': 'Silent incremental in-app updates',
+    'support.updateDesc':
+      'Once installed on macOS or Windows x64, routine releases download silently in the background as compact sub-1 MB signed patches — one click in Settings restarts into the latest version.',
+    'install.title': 'Install in 30 seconds',
     'install.subtitle':
-      'Mac requires macOS 13 or later. Use the one-line terminal command to auto-detect your chip and verify the install, or download an installer directly. Once installed, macOS and Windows x64 download updates silently in the background (with ~1 MB incremental patches for routine updates) for one-click restart upgrades.',
-    'install.desktopTitle': 'One-line install & desktop packages',
-    'install.releaseFallback': 'Copy a one-line install command below, or see GitHub Releases for installers.',
-    'install.choose': 'Use a one-line install command or choose the package for your system.',
-    'install.macCmdLabel': 'macOS Terminal one-line install (auto-detects chip & verifies manifest)',
-    'install.winCmdLabel': 'Windows PowerShell one-line install (x64)',
-    'install.allReleases': 'All releases & notes',
-    'install.gatekeeperTitle': 'Manual DMG download says the developer cannot be verified?',
+      'Run the one-line command to auto-verify signatures and install, or grab a direct installer below — future updates happen silently inside the app.',
+    'install.tabMac': 'macOS (13+)',
+    'install.tabWin': 'Windows (x64)',
+    'install.macOneLineTitle': 'Option 1: One-line Terminal install (Recommended)',
+    'install.macOneLineSub': 'Auto-detects Apple Silicon / Intel, verifies the signed manifest, and installs to /Applications',
+    'install.winOneLineTitle': 'Option 1: PowerShell one-line install (Recommended)',
+    'install.winOneLineSub': 'Verifies the signed manifest, installs silently, and creates Start Menu & Desktop shortcuts',
+    'install.manualTitle': 'Option 2: Direct installer download',
+    'install.macManualSub': 'Open the DMG and drag AgentSwitcher into Applications',
+    'install.winManualSub': 'Download and run the Windows 10 / 11 (x64) setup executable',
+    'install.choose': 'Choose the installer matching your operating system and processor.',
+    'install.btnMacArm': 'macOS · Apple Silicon',
+    'install.btnMacIntel': 'macOS · Intel',
+    'install.btnWin': 'Download Windows x64 Installer (.exe)',
+    'install.gatekeeperTitle': 'Manual DMG says the developer cannot be verified?',
     'install.gatekeeperDesc':
-      'Mac builds are ad-hoc signed and not yet Apple notarized. The terminal command above verifies the signed manifest automatically; if dragging a DMG manually, check SHA256SUMS and choose Open Anyway in System Settings → Privacy & Security.',
-    'install.verifyLabel': 'Manual download: compare the output with SHA256SUMS',
-    'install.cliTitle': 'Run from source & ags CLI',
-    'install.cliDesc':
-      'Prefer auditing the code directly, building the latest workspace, or switching accounts from the terminal? Requires Node.js 22.12+.',
-    'install.sourceLabel': 'Clone and launch desktop app',
-    'install.cliLabel': 'Common ags CLI commands (run npm link after build)',
+      'Mac builds use ad-hoc signing (not yet Apple notarized). The terminal command above verifies the signed manifest automatically; if dragging a DMG manually, check SHA-256 below and click Open Anyway in System Settings → Privacy & Security.',
+    'install.verifyMacLabel': 'Verify download against release SHA256SUMS',
+    'install.winNoticeTitle': 'Windows SmartScreen says it protected your PC?',
+    'install.winNoticeDesc':
+      'Open-source releases do not yet carry a paid Authenticode certificate. The PowerShell command verifies the official Ed25519 manifest automatically; when running the EXE manually, check SHA-256 below and choose More info → Run anyway.',
+    'install.verifyWinLabel': 'Verify download against release SHA256SUMS',
+    'install.upgradeTip': 'Already installed? Open Settings → App & Updates for one-click upgrades while keeping all accounts.',
+    'install.allReleases': 'All releases & release notes',
+    'install.cliSummary': 'Developers: Run from source & `ags` CLI',
+    'install.cliSummaryHint': 'Requires Node.js 22.12+ · Expand',
+    'install.sourceLabel': 'Clone and launch the desktop app',
+    'install.cliLabel': 'Common `ags` commands (run `npm link` after build)',
+    'faq.title': 'Quick answers before you install',
+    'faq.subtitle': 'Straight answers to the most common questions from first-time users.',
+    'faq.q1': 'Will switching accounts erase my chat history or project settings?',
+    'faq.a1':
+      'No. AGS only swaps the official client login credentials and never touches chat history, workspace settings, or project files. If your current login is unsaved, AGS prompts you before switching so nothing is overwritten silently.',
+    'faq.q2': 'Can I use Antigravity with only the desktop app installed (no agy CLI)?',
+    'faq.a2':
+      'Yes. With just the Antigravity 2.x desktop app on macOS or Windows, you can save, import, and switch personal Google accounts. To view live Gemini / Claude / GPT model-group quotas or use isolated browser login, install official `agy` 1.5.9+ via the in-app guide.',
+    'faq.q3': 'How do I move my saved accounts to a new computer?',
+    'faq.a3':
+      'Click Manage in the account toolbar, select the accounts to migrate, and export a password-protected `.ags` backup. On the new computer, drag that `.ags` file into the Add Account dialog, unlock it, preview, and import — works seamlessly across macOS and Windows.',
+    'faq.q4': 'Do the desktop app or this website collect any of my data?',
+    'faq.a4':
+      'The desktop app has **zero telemetry and no custom backend** — it only talks to official auth endpoints and GitHub Releases. This static landing page uses cookie-free, open-source Umami analytics solely to count anonymous page views and installer clicks, with zero personal or account data collected.',
     'gate.title': 'Beyond the Gate',
     'gate.lead':
       'Beneath the AGI Gate, humans and agents walk together — AgentSwitcher is only the prologue.',
@@ -165,21 +217,33 @@
     'gate.story':
       'Today, lending an account to a teammate still means exporting credentials while idle subscription windows quietly expire overnight. In the next chapter, anyone can run a self-controlled personal micro-relay — never a commercial pool or reseller, just private mutual aid for close friends and small teams:',
     'gate.b1':
-      '**Share capacity, never credentials**: When your quota sits idle, your Mac acts as a lightweight relay so trusted teammates can borrow capacity without receiving passwords or raw JSON tokens.',
+      '**Share capacity, never credentials**: When your quota sits idle, your machine acts as a lightweight relay so trusted teammates can borrow capacity without receiving passwords or raw JSON tokens.',
     'gate.b2':
       '**Private by default, fully under your switch**: Open only to your chosen circle; who connects, how much they can use, and external kill switches stay on your machine and revocable anytime.',
     'gate.b3':
       '**Zero wasted subscription windows**: Teammates lean on your spare window when sprinting, and you can draw on theirs when you need a boost.',
     'gate.cta': 'Star on GitHub & Watch Releases',
     'gate.footnote':
-      'This teaser previews a separate product. AgentSwitcher manages accounts and quotas on your machine.',
+      'This teaser previews a separate product. AgentSwitcher manages accounts and quotas locally on your machine.',
     'footer.license': 'MIT License',
+    'footer.privacy': 'Zero desktop telemetry · Cookie-free anonymous website analytics (Umami)',
     'footer.docs': 'Account Management Docs',
   };
 
   let currentLang = 'zh';
+  let currentOS = 'mac';
   let currentStageKey = 'cards';
   let lastTriggerEl = null;
+
+  function trackEvent(name, data) {
+    try {
+      if (typeof window !== 'undefined' && window.umami && typeof window.umami.track === 'function') {
+        window.umami.track(name, data);
+      }
+    } catch {
+      // Ignore analytics failures when blocked by privacy extensions.
+    }
+  }
 
   function renderRichText(element, text) {
     element.textContent = '';
@@ -230,6 +294,48 @@
     return 'zh';
   }
 
+  function detectInitialOS() {
+    const nav = typeof navigator !== 'undefined' ? navigator : null;
+    const hint = (nav?.userAgentData?.platform || nav?.platform || nav?.userAgent || '').toLowerCase();
+    return hint.includes('win') ? 'win' : 'mac';
+  }
+
+  function applyOS(os, fromUser = false) {
+    currentOS = os === 'win' ? 'win' : 'mac';
+    const spec = OS_COMMANDS[currentOS];
+
+    document.querySelectorAll('[data-os-target]').forEach((btn) => {
+      const active = btn.dataset.osTarget === currentOS;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', String(active));
+    });
+
+    document.querySelectorAll('[data-os-pane]').forEach((pane) => {
+      pane.hidden = pane.dataset.osPane !== currentOS;
+    });
+
+    document.querySelectorAll('[data-os-only]').forEach((el) => {
+      const unavailable = el.dataset.unavailable === 'true';
+      el.hidden = unavailable || el.dataset.osOnly !== currentOS;
+    });
+
+    const promptEl = document.getElementById('heroCmdPrompt');
+    const codeEl = document.getElementById('heroCmdCode');
+    const copyBtn = document.getElementById('heroCopyBtn');
+    const hintEl = document.getElementById('heroDockHint');
+    if (promptEl) promptEl.textContent = spec.prompt;
+    if (codeEl) codeEl.textContent = spec.cmd;
+    if (copyBtn) copyBtn.setAttribute('data-copy', spec.cmd);
+    if (hintEl) {
+      hintEl.dataset.i18n = spec.hintKey;
+      hintEl.textContent = t(spec.hintKey);
+    }
+
+    if (fromUser) {
+      trackEvent('switch_os', { os: currentOS });
+    }
+  }
+
   function updateStage(stageKey) {
     const spec = STAGE_VIEWS[stageKey] || STAGE_VIEWS.cards;
     currentStageKey = stageKey in STAGE_VIEWS ? stageKey : 'cards';
@@ -251,12 +357,17 @@
     });
   }
 
-  function updateFeatureCaptions() {
-    document.querySelectorAll('.feature-row').forEach((row) => {
+  function updateStoryCaptions() {
+    document.querySelectorAll('.story-row').forEach((row) => {
       const activeTab = row.querySelector('.pill-tab.is-active');
-      const figcaption = row.querySelector('.feature-media figcaption');
+      const figcaption = row.querySelector('.story-media figcaption');
       if (activeTab && figcaption && activeTab.dataset.capKey) {
-        figcaption.textContent = t(activeTab.dataset.capKey);
+        const value = t(activeTab.dataset.capKey);
+        if (value.includes('`') || value.includes('**')) {
+          renderRichText(figcaption, value);
+        } else {
+          figcaption.textContent = value;
+        }
       }
     });
   }
@@ -289,8 +400,9 @@
       btn.setAttribute('aria-pressed', String(active));
     });
 
+    applyOS(currentOS, false);
     updateStage(currentStageKey);
-    updateFeatureCaptions();
+    updateStoryCaptions();
 
     if (persist) {
       try {
@@ -305,6 +417,7 @@
         url.searchParams.delete('lang');
       }
       window.history.replaceState(null, '', url.toString());
+      trackEvent('switch_lang', { lang: currentLang });
     }
   }
 
@@ -337,6 +450,39 @@
     lastTriggerEl = null;
   }
 
+  async function copyText(text) {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+    if (typeof document !== 'undefined' && typeof document.execCommand === 'function') {
+      const area = document.createElement('textarea');
+      area.value = text;
+      area.setAttribute('readonly', '');
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      document.body.appendChild(area);
+      area.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(area);
+      return ok;
+    }
+    return false;
+  }
+
+  function setReleaseLink(id, url, available, osOnly) {
+    const link = document.getElementById(id);
+    if (!link) return;
+    if (available) {
+      link.href = url;
+      if (link.dataset) delete link.dataset.unavailable;
+      link.hidden = osOnly ? currentOS !== osOnly : false;
+    } else {
+      if (link.dataset) link.dataset.unavailable = 'true';
+      link.hidden = true;
+    }
+  }
+
   async function hydrateLatestRelease() {
     try {
       const res = await fetch(REPO_API_LATEST, {
@@ -345,38 +491,64 @@
       if (!res.ok) return;
       const data = await res.json();
       const tag = data?.tag_name;
-      if (data?.draft !== false || data.prerelease !== false || typeof tag !== 'string' ||
-          !/^v?(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(tag) ||
-          data.html_url !== `${RELEASES_URL}/tag/${tag}` || !Array.isArray(data.assets)) return;
+      if (
+        data?.draft !== false ||
+        data.prerelease !== false ||
+        typeof tag !== 'string' ||
+        !/^v?(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(tag) ||
+        data.html_url !== `${RELEASES_URL}/tag/${tag}` ||
+        !Array.isArray(data.assets)
+      ) {
+        return;
+      }
       const version = tag.replace(/^v/, '');
       if (version === '1.0.0' || version === '1.0.1') return;
-      const installers = {
-        macArmDownload: `AgentSwitcher-${version}-arm64.dmg`,
-        macIntelDownload: `AgentSwitcher-${version}-x64.dmg`,
-        windowsDownload: `AgentSwitcher-Setup-${version}-x64.exe`,
-      };
-      let available = false;
-      for (const [id, name] of Object.entries(installers)) {
-        const url = `${RELEASES_URL}/download/${tag}/${name}`;
-        const uploaded = data.assets.some(item => item?.name === name && item.browser_download_url === url &&
-          item.state === 'uploaded' && Number.isSafeInteger(item.size) && item.size > 0);
-        if (!uploaded) continue;
-        const link = document.getElementById(id);
-        link.href = url;
-        link.hidden = false;
-        available = true;
+
+      const specs = [
+        { id: 'macArmDownload', heroId: 'heroMacArmLink', os: 'mac', name: `AgentSwitcher-${version}-arm64.dmg` },
+        { id: 'macIntelDownload', heroId: 'heroMacIntelLink', os: 'mac', name: `AgentSwitcher-${version}-x64.dmg` },
+        { id: 'windowsDownload', heroId: 'heroWinLink', os: 'win', name: `AgentSwitcher-Setup-${version}-x64.exe` },
+      ];
+      const matches = specs.map((item) => {
+        const url = `${RELEASES_URL}/download/${tag}/${item.name}`;
+        const uploaded = data.assets.some(
+          (asset) =>
+            asset?.name === item.name &&
+            asset.browser_download_url === url &&
+            asset.state === 'uploaded' &&
+            Number.isSafeInteger(asset.size) &&
+            asset.size > 0
+        );
+        return { ...item, url, uploaded };
+      });
+
+      if (!matches.some((item) => item.uploaded)) return;
+
+      for (const item of matches) {
+        setReleaseLink(item.id, item.url, item.uploaded, null);
+        setReleaseLink(item.heroId, item.url, item.uploaded, item.os);
       }
-      if (!available) return;
+
       for (const id of ['heroReleaseTag', 'installVersionPill']) {
         const badge = document.getElementById(id);
+        if (!badge) continue;
         badge.textContent = tag;
         badge.hidden = false;
       }
+
+      const winHashCmd = `Get-FileHash .\\AgentSwitcher-Setup-${version}-x64.exe`;
+      const winVerifyCode = document.getElementById('winVerifyCode');
+      const winVerifyCopyBtn = document.getElementById('winVerifyCopyBtn');
+      if (winVerifyCode) winVerifyCode.textContent = winHashCmd;
+      if (winVerifyCopyBtn) winVerifyCopyBtn.setAttribute('data-copy', winHashCmd);
+
       const label = document.getElementById('releaseMeta');
-      label.dataset.i18n = 'install.choose';
-      label.textContent = t('install.choose');
+      if (label) {
+        label.dataset.i18n = 'install.choose';
+        label.textContent = t('install.choose');
+      }
     } catch {
-      // The static release-history link remains usable offline or when the API is rate-limited.
+      // Static build-time fallback links remain active offline or when GitHub API is rate-limited.
     }
   }
 
@@ -387,15 +559,23 @@
       });
     });
 
-    document.querySelectorAll('.stage-tab').forEach((btn) => {
+    document.querySelectorAll('[data-os-target]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        updateStage(btn.dataset.stage || 'cards');
+        applyOS(btn.dataset.osTarget || 'mac', true);
       });
     });
 
-    document.querySelectorAll('.feature-row').forEach((row) => {
-      const img = row.querySelector('.feature-media img');
-      const caption = row.querySelector('.feature-media figcaption');
+    document.querySelectorAll('.stage-tab').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const stage = btn.dataset.stage || 'cards';
+        updateStage(stage);
+        trackEvent('view_screenshot', { view: stage });
+      });
+    });
+
+    document.querySelectorAll('.story-row').forEach((row) => {
+      const img = row.querySelector('.story-media img');
+      const caption = row.querySelector('.story-media figcaption');
       row.querySelectorAll('.pill-tab').forEach((tab) => {
         tab.addEventListener('click', () => {
           row.querySelectorAll('.pill-tab').forEach((item) => {
@@ -407,7 +587,12 @@
             img.src = `./images/${tab.dataset.shot}`;
           }
           if (caption && tab.dataset.capKey) {
-            caption.textContent = t(tab.dataset.capKey);
+            const value = t(tab.dataset.capKey);
+            if (value.includes('`') || value.includes('**')) {
+              renderRichText(caption, value);
+            } else {
+              caption.textContent = value;
+            }
             if (img) img.alt = caption.textContent;
           }
         });
@@ -450,22 +635,55 @@
       btn.addEventListener('click', async () => {
         const text = btn.getAttribute('data-copy');
         if (!text) return;
+        const originalKey = btn.getAttribute('data-i18n') || 'common.copy';
         try {
-          await navigator.clipboard.writeText(text);
+          const copied = await copyText(text);
+          if (!copied) return;
           btn.classList.add('is-copied');
           btn.textContent = t('common.copied');
           window.setTimeout(() => {
             btn.classList.remove('is-copied');
-            btn.textContent = t('common.copy');
+            btn.textContent = t(originalKey);
           }, 1600);
+          if (btn.dataset.trackCopy) {
+            const source = btn.dataset.trackCopy;
+            const os = source === 'hero' ? currentOS : source.endsWith('win') ? 'win' : 'mac';
+            trackEvent('copy_install', { os, source: source === 'hero' ? 'hero' : 'install' });
+          } else if (btn.dataset.trackCommand) {
+            trackEvent('copy_command', { kind: btn.dataset.trackCommand });
+          }
         } catch {
-          // Clipboard may be unavailable in insecure file:// contexts.
+          // Clipboard may be unavailable in restricted contexts.
+        }
+      });
+    });
+
+    document.querySelectorAll('[data-track-download]').forEach((link) => {
+      link.addEventListener('click', () => {
+        const [target, source] = (link.dataset.trackDownload || '').split(':');
+        if (target) {
+          trackEvent('download_installer', { target, source: source || 'install' });
+        }
+      });
+    });
+
+    document.querySelectorAll('[data-track-github]').forEach((link) => {
+      link.addEventListener('click', () => {
+        trackEvent('click_github', { source: link.dataset.trackGithub || 'page' });
+      });
+    });
+
+    document.querySelectorAll('details[data-track-details]').forEach((details) => {
+      details.addEventListener('toggle', () => {
+        if (details.open) {
+          trackEvent('open_section', { section: details.dataset.trackDetails });
         }
       });
     });
   }
 
   if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    currentOS = detectInitialOS();
     bindEvents();
     applyLanguage(detectInitialLang(), false);
     hydrateLatestRelease();

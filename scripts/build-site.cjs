@@ -15,7 +15,31 @@ const SHARED_ASSETS = [
   ['assets/wind-trace.svg', 'assets/wind-trace.svg'],
 ];
 
-function buildSite(outDir = DEFAULT_OUT) {
+const SEMVER_RE = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
+
+function syncReleaseFallbackHtml(html, version) {
+  if (!SEMVER_RE.test(version || '')) return html;
+  const match = html.match(/data-release-version="([^"]+)"/);
+  if (!match || match[1] === version) return html;
+  const old = match[1];
+  return html
+    .replaceAll(`data-release-version="${old}"`, `data-release-version="${version}"`)
+    .replaceAll(`/releases/download/v${old}/`, `/releases/download/v${version}/`)
+    .replaceAll(`AgentSwitcher-${old}-`, `AgentSwitcher-${version}-`)
+    .replaceAll(`AgentSwitcher-Setup-${old}-`, `AgentSwitcher-Setup-${version}-`)
+    .replaceAll(`>v${old}<`, `>v${version}<`);
+}
+
+function readPackageVersion() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+    return typeof pkg.version === 'string' ? pkg.version.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+function buildSite(outDir = DEFAULT_OUT, releaseVersion = readPackageVersion()) {
   const imagesDir = path.join(ROOT, 'docs', 'images');
   const images = fs.readdirSync(imagesDir).filter(name => name.toLowerCase().endsWith('.png'));
   const files = [
@@ -47,7 +71,14 @@ function buildSite(outDir = DEFAULT_OUT) {
   fs.mkdirSync(path.join(outDir, 'assets'), { recursive: true });
   fs.mkdirSync(path.join(outDir, 'images'), { recursive: true });
   for (const [srcRel, destRel] of files) {
-    fs.copyFileSync(path.join(ROOT, srcRel), path.join(outDir, destRel));
+    const srcPath = path.join(ROOT, srcRel);
+    const destPath = path.join(outDir, destRel);
+    if (destRel === 'index.html') {
+      const html = fs.readFileSync(srcPath, 'utf8');
+      fs.writeFileSync(destPath, syncReleaseFallbackHtml(html, releaseVersion));
+    } else {
+      fs.copyFileSync(srcPath, destPath);
+    }
   }
   return outDir;
 }
@@ -58,4 +89,4 @@ if (require.main === module) {
   console.log(`Built GitHub Pages site -> ${path.relative(ROOT, built) || built}`);
 }
 
-module.exports = { buildSite, DEFAULT_OUT };
+module.exports = { buildSite, syncReleaseFallbackHtml, DEFAULT_OUT };
