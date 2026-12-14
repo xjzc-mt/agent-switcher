@@ -1,7 +1,7 @@
 import { agentMetadata } from './agents/metadata';
 import { hasUnsafeParent } from './private-files';
 import fs from 'fs';
-import { isolatedCliPids } from './antigravity-cli';
+import { isolatedCliPids, warmAntigravityCliStatus } from './antigravity-cli';
 import { runningClients } from './clients';
 import os from 'os';
 import path from 'path';
@@ -12,7 +12,7 @@ import { sharedCliSessions } from './temporary-credentials';
 import { windowsAntigravitySessions } from './windows-processes';
 import { differentEmail, fingerprint, jwtInfo, readBuffer } from './utils';
 import { listProfiles, profileDir } from './store';
-import { privateWindowsFile, writePrivateWindowsFile } from './antigravity-windows';
+import { privateWindowsFile, readWindowsCredentialAsync, writePrivateWindowsFile } from './antigravity-windows';
 import { beginSwitchRecovery, finishSwitchRecovery, hasPendingAntigravitySwitch, recoverPendingSwitch, type RecoveryFile } from './antigravity-switch-recovery';
 import { credentialStateFromFiles, CredentialChangedError } from './credential-state';
 import { stepDiagnostic } from './diagnostics';
@@ -374,10 +374,26 @@ export function withNativeReadSnapshot<T>(observe: () => T): T {
   try { return observe(); } finally { readSnapshot = previous; }
 }
 export async function withDashboardNativeSnapshot<T>(usesNativeLogin: boolean, buildDashboard: () => T): Promise<T> {
-  if (!usesNativeLogin || process.platform !== 'darwin' || !usingRealRead() || hasPendingAntigravitySwitch()) return buildDashboard();
-  let snapshot: NonNullable<typeof readSnapshot>;
-  try { snapshot = { entry: await readMacKeychainAsync() }; }
-  catch (error) { snapshot = { error: error instanceof Error ? error : new Error(keychainAccessError) }; }
+  if (!usesNativeLogin || !supportedNativePlatform() || !usingRealRead() || hasPendingAntigravitySwitch()) {
+    await warmAntigravityCliStatus();
+    return buildDashboard();
+  }
+  const [, snapshot] = await Promise.all([
+    warmAntigravityCliStatus(),
+    (process.platform === 'win32'
+      ? readWindowsCredentialAsync().then(({ data, revision }): KeychainEntry => ({
+          raw: data === null ? null : KEYRING_PREFIX + data, sharedRevision: revision,
+        }))
+      : readMacKeychainAsync()
+    ).then(
+      (entry): NonNullable<typeof readSnapshot> => ({ entry }),
+      (error): NonNullable<typeof readSnapshot> => ({
+        error: error instanceof Error ? error : new Error(
+          process.platform === 'win32' ? '无法读取 Windows 凭据管理器中的 Antigravity 登录' : keychainAccessError
+        ),
+      }),
+    ),
+  ]);
   const previous = readSnapshot;
   readSnapshot = snapshot;
   try { return buildDashboard(); } finally { readSnapshot = previous; }

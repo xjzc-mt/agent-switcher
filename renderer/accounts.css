@@ -994,6 +994,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-v
   pointer-events: none;
   inset:64px 0 auto; margin:0 auto; padding:0; border:0; width:fit-content; height:fit-content; max-width:calc(100vw - 48px); background:transparent; overflow:visible;
 }
+[data-window-chrome="win32-overlay"] .toast-box { inset-block-start:56px; }
 .toast-box:not(:popover-open) { display:none; }
 .toast-box::backdrop { background:transparent; pointer-events:none; }
 .toast-item {

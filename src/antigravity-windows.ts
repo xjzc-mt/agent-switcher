@@ -1,6 +1,6 @@
 import fs from 'fs';
-import { execFileSync } from 'child_process';
-import { windowsHelper, WindowsHelperError } from './windows-helper';
+import { execFile, execFileSync } from 'child_process';
+import { checkWindowsHelperError, windowsHelper, WindowsHelperError } from './windows-helper';
 import { createPrivateWindowsDirectory } from './private-files';
 
 const maxBlobSize = 2560;
@@ -17,14 +17,38 @@ export function hasWindowsAntigravityCredential(): boolean {
   try { return run('present') === '1'; } catch { return false; }
 }
 
-export function readWindowsCredential(): WindowsCredential {
-  try {
-    const value = run('read');
-    if (value === '-:-') return { data: null };
-    const pair = /^([A-F0-9]{16}):([a-zA-Z0-9+/]*={0,2})$/.exec(value);
-    if (pair) return { data: pair[2], revision: pair[1] };
-  } catch (error) { if (error instanceof WindowsHelperError) throw error; }
+function parseWindowsCredentialOutput(value: string): WindowsCredential {
+  if (value === '-:-') return { data: null };
+  const pair = /^([A-F0-9]{16}):([a-zA-Z0-9+/]*={0,2})$/.exec(value);
+  if (pair) return { data: pair[2], revision: pair[1] };
   throw new Error('无法读取 Windows 凭据管理器中的 Antigravity 登录');
+}
+
+export function readWindowsCredential(): WindowsCredential {
+  try { return parseWindowsCredentialOutput(run('read')); }
+  catch (error) { if (error instanceof WindowsHelperError) throw error; }
+  throw new Error('无法读取 Windows 凭据管理器中的 Antigravity 登录');
+}
+
+export function readWindowsCredentialAsync(): Promise<WindowsCredential> {
+  const current = (exports as { readWindowsCredential?: typeof readWindowsCredential }).readWindowsCredential;
+  if (current && current !== readWindowsCredential) return Promise.resolve().then(() => current());
+  let helper: string;
+  try { helper = windowsHelper('AntigravityCredential'); }
+  catch (error) { return Promise.reject(error); }
+  return new Promise((resolve, reject) => {
+    const child = execFile(helper, ['read'], {
+      encoding: 'utf8', timeout: 6000, windowsHide: true, maxBuffer: 65536,
+    }, (error, stdout) => {
+      if (error) {
+        try { checkWindowsHelperError(error); } catch (wrapped) { return reject(wrapped); }
+        return reject(new Error('无法读取 Windows 凭据管理器中的 Antigravity 登录'));
+      }
+      try { resolve(parseWindowsCredentialOutput(stdout)); }
+      catch (parseErr) { reject(parseErr); }
+    });
+    child.stdin?.end('\n');
+  });
 }
 
 export function replaceWindowsCredential(before: WindowsCredential, bytes: Buffer | null): void {

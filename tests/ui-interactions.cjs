@@ -29,9 +29,9 @@ module.exports = suite(
           if(header.contains(e)||e.contains(header)||getComputedStyle(e).getPropertyValue('-webkit-app-region')!=='no-drag')return false;
           const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&r.left<h.right&&r.right>h.left&&r.top<h.bottom&&r.bottom>h.top;
         }).map(e=>e.tagName+'.'+(e.getAttribute('class')||''));
-        return {region:getComputedStyle(header).getPropertyValue('-webkit-app-region'),top:h.top,height:h.height,overlaps};
+        return {region:getComputedStyle(header).getPropertyValue('-webkit-app-region'),top:h.top,height:h.height,win32:document.documentElement.dataset.windowChrome==='win32-overlay',overlaps};
       })()`);
-      assert.equal(state.region,enabled?'drag':'no-drag');assert.equal(state.top,0);assert.equal(state.height,52);
+      assert.equal(state.region,enabled?'drag':'no-drag');assert.equal(state.top,0);assert.equal(state.height,state.win32?44:52);
       if(enabled)assert.deepEqual(state.overlaps,[],'Clipped content must not subtract native titlebar drag regions');
     };
     const threeCards=async()=>{
@@ -101,14 +101,14 @@ module.exports = suite(
       assert.equal(await run(`(()=>{const button=document.querySelector('#sidebarToggle'),header=button.closest('.workspace-topbar'),r=button.getBoundingClientRect(),h=header?.getBoundingClientRect();return header?.parentElement===document.body&&r.x>=h.x&&r.right<=h.right&&r.y>=h.y&&r.bottom<=h.bottom;})()`),true,'Toggle must stay inside its own draggable header, in both states');
       assert.equal(await run(`document.querySelector('#sidebarToggle').getAttribute('aria-expanded')`),String(i%2!==0));
     }
-    await run(`document.documentElement.dataset.windowChrome='win32-overlay'`);
+    await run(`document.documentElement.dataset.windowChrome='win32-overlay';showToast('顶栏间距检查')`);
     for(const collapsed of [false,true]){
       await run(`writeLayout('sidebarCollapsed','${collapsed}');applySidebar()`);await minimum(collapsed?636:748);await checkDrag();
-      const overlay=await run(`(()=>{const toggle=$('sidebarToggle').getBoundingClientRect(),title=$('viewTitle').getBoundingClientRect(),actions=document.querySelector('.topbar-actions').getBoundingClientRect();return {toggleX:toggle.x,titleX:title.x,rightClearance:innerWidth-actions.right,mark:getComputedStyle(document.querySelector('.workspace-topbar'),'::before').content};})()`);
-      assert.equal(Math.round(overlay.toggleX),collapsed?13:110);assert.equal(Math.round(overlay.titleX),collapsed?72:168);assert.ok(overlay.rightClearance>=153.5);
-      assert.equal(overlay.mark==='none',collapsed);
+      const overlay=await run(`(()=>{const toggle=$('sidebarToggle').getBoundingClientRect(),title=$('viewTitle').getBoundingClientRect(),actions=document.querySelector('.topbar-actions').getBoundingClientRect(),toast=$('toastBox').getBoundingClientRect();return {toggleX:toggle.x,titleX:title.x,actionGap:actions.left-title.right,rightClearance:innerWidth-actions.right,toastTop:toast.top,mark:getComputedStyle(document.querySelector('.workspace-topbar'),'::before').content,brand:getComputedStyle(document.querySelector('.workspace-topbar'),'::after').content};})()`);
+      assert.equal(Math.round(overlay.toggleX),collapsed?13:110);assert.equal(Math.round(overlay.titleX),collapsed?72:168);assert.ok(overlay.actionGap>=8&&overlay.actionGap<=14,JSON.stringify(overlay));assert.ok(overlay.rightClearance>=153.5);assert.equal(Math.round(overlay.toastTop),56);
+      assert.equal(overlay.mark==='none',collapsed);assert.equal(overlay.brand,collapsed?'none':'"AGS"');
     }
-    await run(`delete document.documentElement.dataset.windowChrome;writeLayout('sidebarCollapsed','false');applySidebar()`);await minimum(748);
+    await run(`document.querySelector('#toastBox').hidePopover();delete document.documentElement.dataset.windowChrome;writeLayout('sidebarCollapsed','false');applySidebar()`);await minimum(748);
     // Collapsed state persists across reloads.
     await click('#sidebarToggle');await minimum(636);
     window.webContents.reload();await pause(300);

@@ -2,7 +2,7 @@ import { hasPendingAntigravitySwitch } from '../antigravity-switch-recovery';
 import { recoverAntigravityQuota } from '../antigravity-quota-recovery';
 import { agentMetadata } from './metadata';
 import os from 'os';
-import { matchesQuotaIdentity, queryAccessTokenPlan, queryAccessTokenUsage, queryIsolatedUsage, querySharedUsage, AntigravityAccessRejected, AntigravityLoginRequired, antigravityCliGuide, antigravityCliStatus, resolveAntigravityCli } from '../antigravity-cli';
+import { matchesQuotaIdentity, queryAccessTokenPlan, queryAccessTokenUsage, queryIsolatedUsage, querySharedUsage, AntigravityAccessRejected, AntigravityLoginRequired, antigravityCliGuide, antigravityCliStatus, resolveAntigravityCli, warmAntigravityCliStatus } from '../antigravity-cli';
 import { runningClients } from '../clients';
 import { windowsAntigravityVersion } from '../windows-desktop';
 import { hasWindowsAntigravityCredential } from '../antigravity-windows';
@@ -65,21 +65,30 @@ export class AntigravityAgent extends BaseAgent {
   readonly label = agentMetadata.agy.label;
   readonly homeDir = path.join(os.homedir(), '.gemini');
   readonly authFiles = [agentMetadata.agy.credential];
-  private generation: AntigravityRuntime;
-  private nativeEnabled: boolean;
+  private generation?: AntigravityRuntime;
+  private readonly nativeOverride?: boolean;
   constructor(private readonly runtime: () => AntigravityRuntime = detectAntigravityRuntime, nativeEnabled?: boolean,
     private readonly cliStatus: (recheck?: boolean) => AntigravityCliStatus = antigravityCliStatus) {
     super();
-    this.generation = runtime();
-    this.nativeEnabled = nativeEnabled ?? this.supportsNativeStorage();
+    this.nativeOverride = nativeEnabled;
+  }
+  private get currentGeneration(): AntigravityRuntime {
+    return this.generation ??= this.runtime();
+  }
+  private get nativeEnabled(): boolean {
+    return this.nativeOverride ?? this.supportsNativeStorage();
   }
   private supportsNativeStorage(): boolean {
-    return ['darwin', 'win32'].includes(process.platform) && this.generation === 'unified';
+    return ['darwin', 'win32'].includes(process.platform) && this.currentGeneration === 'unified';
   }
   recheckCapabilities(): void {
     this.generation = this.runtime();
-    this.nativeEnabled = this.supportsNativeStorage();
     this.cliStatus(true);
+  }
+  async recheckCapabilitiesAsync(): Promise<void> {
+    this.generation = this.runtime();
+    if (this.cliStatus === antigravityCliStatus) await warmAntigravityCliStatus(true);
+    else this.cliStatus(true);
   }
 
   readCredentials(dir = this.homeDir, quotaCopies?: Buffer[]): Record<string, Buffer | null> {
@@ -269,7 +278,7 @@ export class AntigravityAgent extends BaseAgent {
   switchSupport(): string | undefined {
     if (this.nativeEnabled) return undefined;
     if (process.platform === 'win32') return '尚未识别 Antigravity 2.x 桌面登录，请在官方客户端中管理账号。';
-    if (this.generation === 'legacy') return undefined;
+    if (this.currentGeneration === 'legacy') return undefined;
     return 'Antigravity 2.x 使用 App、CLI 和 IDE 共用认证；旧版凭据文件不能切换当前登录，请在官方客户端管理账号。';
   }
   management(): AccountManagement {
@@ -283,7 +292,7 @@ export class AntigravityAgent extends BaseAgent {
     }
     if (process.platform === 'win32') return { quota: false, storage: 'unknown', canSaveCurrent: false,
       notice: '尚未识别 Antigravity 2.x 桌面登录，可在官方客户端中管理账号。' };
-    const runtime = this.generation, legacy = runtime === 'legacy';
+    const runtime = this.currentGeneration, legacy = runtime === 'legacy';
     return {
       quota: false, storage: legacy ? 'file' : runtime === 'unified' ? 'unified' : 'unknown', canSaveCurrent: legacy,
       notice: legacy ? '旧版文件凭据模式；切换后需重新打开 Antigravity。' : runtime === 'unified' ? 'Antigravity 2.x 已统一 App、CLI 与 IDE 登录。旧版凭据仅作备份，请在官方客户端切换账号。' : '尚未确认客户端版本；已保存的凭据可管理，登录与切换请在官方客户端完成。',

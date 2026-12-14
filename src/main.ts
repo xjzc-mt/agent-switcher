@@ -42,6 +42,14 @@ function cancelImportPreview() {
   pendingImport = undefined;
 }
 let mainWindow: BrowserWindow | null = null;
+let mainWindowWantShow = false;
+let mainWindowShowTimer: ReturnType<typeof setTimeout> | undefined;
+let rendererGone = false;
+const rendererReloadTimes: number[] = [];
+function clearMainWindowShowTimer() {
+  clearTimeout(mainWindowShowTimer);
+  mainWindowShowTimer = undefined;
+}
 let suspended = false, screenLocked = false;
 let pendingQuotaPlatform: string | undefined;
 let tray: Tray | null = null;
@@ -104,9 +112,12 @@ setCriticalCommitTracker(quitGuard.trackCritical, quitGuard.run);
 
 function createWindow(show = true) {
   const workAreaHeight = screen.getPrimaryDisplay()?.workAreaSize?.height;
-  mainWindow = new BrowserWindow({
-    show,
-    paintWhenInitiallyHidden: false,
+  clearMainWindowShowTimer();
+  mainWindowWantShow = show;
+  rendererGone = false;
+  const win = new BrowserWindow({
+    show: false,
+    paintWhenInitiallyHidden: show,
     width: initialWindowWidth(process.platform),
     height: initialWindowHeight(process.platform, workAreaHeight),
     center: true,
@@ -123,24 +134,57 @@ function createWindow(show = true) {
     },
     roundedCorners: true,
   });
+  mainWindow = win;
+  const showWhenPainted = () => {
+    clearMainWindowShowTimer();
+    if (mainWindow !== win || win.isDestroyed() || !mainWindowWantShow) return;
+    mainWindowWantShow = false;
+    if (!win.isVisible()) win.show();
+  };
+  win.once('ready-to-show', showWhenPainted);
+  if (show) {
+    mainWindowShowTimer = setTimeout(showWhenPainted, 1200);
+    mainWindowShowTimer.unref?.();
+  }
 
-  mainWindow.loadFile(rendererFile);
-  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  mainWindow.webContents.on('will-navigate', event => event.preventDefault());
+  win.loadFile(rendererFile);
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', event => event.preventDefault());
   const publishVisibility = () => mainWindow?.webContents.send('main-visibility', mainWindow.isVisible() && !mainWindow.isMinimized());
-  mainWindow.on('show', publishVisibility).on('hide', publishVisibility).on('minimize', publishVisibility).on('restore', publishVisibility);
-  mainWindow.on('focus', () => {
+  win.on('show', () => { clearMainWindowShowTimer(); publishVisibility(); });
+  win.on('hide', () => { mainWindowWantShow = false; clearMainWindowShowTimer(); publishVisibility(); });
+  win.on('minimize', publishVisibility).on('restore', publishVisibility);
+  win.on('focus', () => {
     if (!mainWindow?.webContents.isLoadingMainFrame()) mainWindow?.webContents.send('quota-open');
   });
-  mainWindow.webContents.on('did-finish-load', () => {
+  win.webContents.on('did-finish-load', () => {
     publishVisibility();
     mainWindow?.webContents.send('app-quit-state', { waiting: waitingToQuit });
     if (pendingQuotaPlatform || mainWindow?.isFocused()) mainWindow?.webContents.send('quota-open', pendingQuotaPlatform);
     pendingQuotaPlatform = undefined;
   });
-  mainWindow.webContents.on('did-start-loading', () => { trayReady = false; });
-  mainWindow.webContents.on('render-process-gone', () => { resetTrayWindow(); cancelImportPreview(); void endWindowLogin(); });
-  mainWindow.on('close', event => {
+  const recoverRenderer = () => {
+    if (quitGuard.isClosing() || mainWindow !== win || win.isDestroyed()) return;
+    rendererGone = true;
+    if (!mainWindowWantShow && !win.isVisible()) return;
+    const now = Date.now();
+    while (rendererReloadTimes.length && now - rendererReloadTimes[0] > 15000) rendererReloadTimes.shift();
+    if (rendererReloadTimes.length >= 2) return;
+    rendererReloadTimes.push(now);
+    rendererGone = false;
+    win.loadFile(rendererFile);
+  };
+  win.webContents.on('did-start-loading', () => { trayReady = false; rendererGone = false; });
+  win.webContents.on('did-fail-load', (_event, errorCode, _desc, _url, isMainFrame) => {
+    if (isMainFrame && errorCode !== -3) recoverRenderer();
+  });
+  win.webContents.on('render-process-gone', (_event, details) => {
+    resetTrayWindow();
+    cancelImportPreview();
+    void endWindowLogin();
+    if (details.reason !== 'clean-exit') recoverRenderer();
+  });
+  win.on('close', event => {
     if (quitGuard.isClosing()) {
       if (!quitGuard.canQuit()) event.preventDefault();
     } else if (process.platform === 'darwin') {
@@ -148,14 +192,17 @@ function createWindow(show = true) {
       if (!(trayReady && traySnapshot?.menu?.blocked) && !hasWindowDrafts() && !appUpdates?.isManualDownloading()) mainWindow?.hide();
     }
   });
-  mainWindow.on('closed', () => {
+  win.on('closed', () => {
+    clearMainWindowShowTimer();
+    mainWindowWantShow = false;
+    rendererGone = false;
     mainWindow = null;
     resetTrayWindow();
     cancelImportPreview();
     deletePreviews.clear();
     void endWindowLogin();
   });
-  return mainWindow;
+  return win;
 }
 
 // ── Tray ─────────────────────────────────────────────────────────────────────
@@ -174,16 +221,25 @@ function resetTrayWindow() {
 
 function revealMainWindow() {
   trayPanel?.hide();
-  if (!mainWindow) return;
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindowWantShow = false;
+  clearMainWindowShowTimer();
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
 }
 
+function reloadIfRendererGone(win: BrowserWindow) {
+  if (rendererGone || win.webContents.isCrashed()) {
+    rendererGone = false;
+    win.loadFile(rendererFile);
+  }
+}
+
 function dispatchTrayCommand(command: WindowCommand) {
   if (command.action === 'open' && !quitGuard.canQuit()) {
     const win = mainWindow ?? createWindow(true);
-    if (win.webContents.isCrashed()) win.webContents.reload();
+    reloadIfRendererGone(win);
     revealMainWindow();
     return;
   }
@@ -195,7 +251,7 @@ function dispatchTrayCommand(command: WindowCommand) {
   if (command.action === 'menu' && command.operation === 'refresh' && trayPanel?.refreshIfVisible()) return;
   const show = command.action !== 'refresh' && command.action !== 'switch' && !(command.action === 'menu' && command.operation === 'refresh');
   const win = mainWindow ?? createWindow(show);
-  if (win.webContents.isCrashed()) win.webContents.reload();
+  reloadIfRendererGone(win);
   if (show) revealMainWindow();
   if (command.action === 'open') return;
   if (trayReady) win.webContents.send('tray-command', command);
@@ -218,7 +274,7 @@ function createTray() {
     trayPanel = createTrayPanel(tray, () => traySnapshot, dispatchTrayCommand, platform => {
       if (quitGuard.isClosing()) return;
       const win = mainWindow ?? createWindow(false);
-      if (win.webContents.isCrashed()) win.webContents.reload();
+      reloadIfRendererGone(win);
       if (win.webContents.isLoadingMainFrame()) pendingQuotaPlatform = platform;
       else win.webContents.send('quota-open', platform);
     });
@@ -394,8 +450,8 @@ handle('copy-antigravity-cli', (mode: 'command' | 'prompt') => {
   clipboard.writeText(mode === 'prompt' ? guide.prompt : guide.command);
   return { ok: true };
 });
-handle('recheck-antigravity-cli', () => {
-  antigravityAgent.recheckCapabilities();
+handle('recheck-antigravity-cli', async () => {
+  await antigravityAgent.recheckCapabilitiesAsync();
   return getDashboard();
 });
 handle('login-status', async (id: string) => (await isolatedLogin(id))?.status() ?? loginStatus(resolveAgent(id)));

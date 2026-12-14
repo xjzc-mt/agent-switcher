@@ -170,3 +170,51 @@ test('Windows Codex temporary quota process drains its kernel job and removes th
   assert.equal(temp.releaseTemporaryCredentials(dir), true);
   assert.equal(fs.existsSync(dir), false);
 });
+
+test('Windows dashboard snapshot pre-warms CLI version and WinCred asynchronously without main-thread sync spawns', async t => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'ags-win-async-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.mock.method(os, 'homedir', () => root);
+  const descriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { ...descriptor, value: 'win32' });
+  t.after(() => Object.defineProperty(process, 'platform', descriptor));
+
+  const cp = require('node:child_process');
+  const helperMod = require('../dist/windows-helper');
+  const native = require('../dist/antigravity-native');
+  const { AntigravityAgent } = require('../dist/agents/antigravity');
+
+  const prevLocal = process.env.LOCALAPPDATA;
+  delete process.env.LOCALAPPDATA;
+  t.after(() => { if (prevLocal !== undefined) process.env.LOCALAPPDATA = prevLocal; });
+  const fakeCli = path.join(root, '.gemini', 'bin', 'agy.exe');
+  fs.mkdirSync(path.dirname(fakeCli), { recursive: true });
+  fs.writeFileSync(fakeCli, 'binary');
+  t.mock.method(helperMod, 'windowsHelper', () => path.join(root, 'AntigravityCredential.exe'));
+  t.mock.method(cp, 'spawnSync', () => assert.fail('dashboard must not block on spawnSync'));
+  t.mock.method(cp, 'execFileSync', () => assert.fail('dashboard must not block on execFileSync'));
+
+  const payload = Buffer.from(JSON.stringify({
+    auth_method: 'consumer', id_token_email: 'win-async@example.test',
+    token: { refresh_token: 'rt-win-async' },
+  })).toString('base64');
+  let asyncCalls = 0;
+  t.mock.method(cp, 'execFile', (file, args, _opts, cb) => {
+    asyncCalls++;
+    if (file === fakeCli && args[0] === '--version') queueMicrotask(() => cb(null, 'agy version 1.6.2\n', ''));
+    else if (args[0] === 'read') queueMicrotask(() => cb(null, `0000000000000001:${payload}`, ''));
+    else queueMicrotask(() => cb(new Error('unexpected async command')));
+    return { stdin: { end() {} } };
+  });
+
+  const agent = new AntigravityAgent(() => 'unified');
+  assert.equal(asyncCalls, 0, 'Constructing AntigravityAgent must not probe eagerly');
+  const snapshot = await native.withDashboardNativeSnapshot(true, () => ({
+    management: agent.management(),
+    identity: agent.identity(),
+  }));
+  assert.equal(asyncCalls, 2);
+  assert.equal(snapshot.management.cliStatus.state, 'ready');
+  assert.equal(snapshot.management.cliStatus.version, '1.6.2');
+  assert.equal(snapshot.identity?.email, 'win-async@example.test');
+});

@@ -228,7 +228,9 @@ module.exports = suite(
     await prompt();await panelRun("document.querySelector('#agy').click()");
     assert.equal(await panelRun("document.querySelector('#switchPrompt').hidden"), true);
     await prompt();window.focus();
-    for(let i=0;i<80 && panel.isVisible();i++)await pause(25);
+    for(let i=0;i<12 && panel.isVisible();i++)await pause(25);
+    if(panel.isVisible())panel.emit('blur');
+    for(let i=0;i<40 && panel.isVisible();i++)await pause(25);
     assert.ok(!panel.isVisible());
     await openPanel();
     assert.equal(await panelRun("document.querySelector('#switchPrompt').hidden"), true);

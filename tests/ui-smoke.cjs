@@ -136,6 +136,35 @@ module.exports = suite(
     await evaluate('agentsData.find(a=>a.id==="codex").profiles.forEach(p=>p.isActive=false)');
     await evaluate('agentsData.find(a=>a.id==="codex").status.available=false; renderWorkbench()');
     assert.equal(await evaluate('document.querySelector(".unassigned-title").textContent'), '暂未激活账号');
+    await evaluate('window._savedAgents=agentsData; agentsData=[]; statusRetryAt=0; renderWorkbench()');
+    assert.equal(await evaluate('document.querySelector(".unassigned-title").textContent'), '正在读取账号状态…');
+    assert.equal(await evaluate('document.querySelector("#btnRefresh").disabled'), true);
+    await evaluate(`
+      window._origSetTimeout = window.setTimeout;
+      window.setTimeout = (fn, ms, ...rest) => window._origSetTimeout(fn, ms === 5000 ? 45 : ms, ...rest);
+      true;
+    `);
+    try {
+      const startReads = await evaluate('window.refreshTestApi.statusReads()');
+      await evaluate('window.refreshTestApi.failStatusReads(true); loadStatus(true)');
+      assert.equal(await evaluate('document.querySelector(".unassigned-title").textContent'), '账号状态暂未加载');
+      assert.match(await evaluate('document.querySelector(".unassigned-tip").textContent'), /模拟账号列表读取失败/);
+      await pause(220); // > 4 accelerated 5s intervals: must cap automatic retry to 1 extra attempt (2 reads total)
+      assert.equal(await evaluate('window.refreshTestApi.statusReads()'), startReads + 2);
+      assert.equal(await evaluate('!document.querySelector("[data-action=retryLoadStatus]").disabled'), true);
+
+      // Manual recovery while the single automatic retry timer is still armed must cancel stale timers.
+      await evaluate('agentsData=[]; statusRetryAt=0');
+      const armStart = await evaluate('window.refreshTestApi.statusReads()');
+      await evaluate('loadStatus(true)');
+      await evaluate('window.refreshTestApi.failStatusReads(false)');
+      await click('[data-action=retryLoadStatus]');
+      await pause(120);
+      assert.equal(await evaluate('window.refreshTestApi.statusReads()'), armStart + 2);
+      assert.equal(await evaluate('agentsData.length === 2 && statusRetryAt === 0 && !document.querySelector("#btnRefresh").disabled'), true);
+    } finally {
+      await evaluate('window.refreshTestApi.failStatusReads(false); window.setTimeout = window._origSetTimeout; delete window._origSetTimeout; if (!agentsData.length && window._savedAgents) { agentsData = window._savedAgents; renderWorkbench(); } delete window._savedAgents; true');
+    }
     await evaluate('localStorage.clear(); applySidebar()');
   },
 );

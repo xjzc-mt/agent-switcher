@@ -13,9 +13,12 @@ import {
   ReleaseManifest, trustedReleaseKey, verifyPatchManifest, verifyReleaseManifest,
 } from './release-manifest';
 
-const REPO = 'https://github.com/xjzc-mt/agent-switcher';
-const API = 'https://api.github.com/repos/xjzc-mt/agent-switcher/releases/latest';
-const DAY = 24 * 60 * 60 * 1000;
+const REPO_PATH = '/xjzc-mt/agent-switcher';
+const REPO = `https://github.com${REPO_PATH}`;
+const LATEST = `${REPO}/releases/latest`;
+const ATOM = `${REPO}/releases.atom`;
+const HOUR = 60 * 60 * 1000;
+const DAY = 24 * HOUR;
 const DIRECTORY_PREFIX = 'AgentSwitcher-update-';
 const MANAGED_ASSET_RE = MANAGED_UPDATE_ASSET_RE;
 const RETIRED_VERSIONS = new Set(['1.0.0', '1.0.1']);
@@ -57,10 +60,37 @@ interface ActiveDownload {
 
 function releaseUrl(tag: string) { return `${REPO}/releases/tag/${encodeURIComponent(tag)}`; }
 function assetUrl(tag: string, name: string) { return `${REPO}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`; }
-function validAsset(asset: any, tag: string): boolean {
-  return asset?.state === 'uploaded' && typeof asset.name === 'string' && asset.name.length < 160 &&
-    Number.isSafeInteger(asset.size) && asset.size > 0 && asset.size < 2 ** 31 &&
-    asset.browser_download_url === assetUrl(tag, asset.name);
+function decodeEntities(value: string): string {
+  return value.replace(/&(#x[0-9a-f]+|#\d+|lt|gt|amp|quot|apos|#39);/gi, (match, code: string) => {
+    const lower = code.toLowerCase();
+    if (lower === 'lt') return '<';
+    if (lower === 'gt') return '>';
+    if (lower === 'amp') return '&';
+    if (lower === 'quot') return '"';
+    if (lower === 'apos' || lower === '#39') return "'";
+    const cp = lower.startsWith('#x') ? parseInt(lower.slice(2), 16) : parseInt(lower.slice(1), 10);
+    return Number.isSafeInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+  });
+}
+function parseAtomRelease(xml: string, tagUrl: string): { notes: string; publishedAt: string } {
+  for (const match of xml.matchAll(/<entry\b[\s\S]*?<\/entry>/g)) {
+    const entry = match[0];
+    const links = [...entry.matchAll(/<link\b[^>]*\bhref="([^"]+)"[^>]*\/?>/g)].map(item => decodeEntities(item[1]));
+    if (!links.includes(tagUrl)) continue;
+    const publishedAt = /<updated>([^<]+)<\/updated>/.exec(entry)?.[1]?.trim() || '';
+    const rawContent = /<content\b[^>]*>([\s\S]*?)<\/content>/.exec(entry)?.[1] || '';
+    const html = decodeEntities(rawContent);
+    const notes = decodeEntities(
+      html
+        .replace(/<\/p>\s*<(?:ul|ol)\b[^>]*>\s*/gi, '\n')
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<\/li>\s*/gi, '\n')
+        .replace(/<\/(?:p|div|h[1-6]|ul|ol|blockquote|pre)>\s*/gi, '\n\n')
+        .replace(/<[^>]+>/g, '')
+    ).replace(/\r\n?/g, '\n').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, 8000);
+    return { notes, publishedAt };
+  }
+  return { notes: '', publishedAt: '' };
 }
 function releaseNotice(expectedName: string, hasAsset: boolean, hasManifest: boolean, invalidBundle?: boolean): string | undefined {
   if (invalidBundle) return InvalidMacBundle.messageForUser;
@@ -242,9 +272,9 @@ export class AppUpdates {
       }
       if (!activePatch) {
         if (info.name !== expectedFull) { this.nextAutomaticCheck = 0; return; }
-        const hasAsset = !!expectedFull && info.size > 0 && info.size < 2 ** 31 && record.assetUrl === assetUrl(tag, expectedFull);
-        if (!hasAsset && (record.assetUrl !== '' || info.size !== 0)) return;
-        if (!hasAsset || !verifyReleaseManifest(record.manifest, info, this.releaseKey)) record.manifest = undefined;
+        const hasAsset = !!expectedFull && record.assetUrl === assetUrl(tag, expectedFull);
+        if (info.size >= 2 ** 31 || (!hasAsset && (record.assetUrl !== '' || info.size !== 0))) return;
+        if (!hasAsset || info.size <= 0 || !verifyReleaseManifest(record.manifest, info, this.releaseKey)) record.manifest = undefined;
         info.downloadable = !!record.manifest && !record.invalidBundle;
         this.record = record;
         if (info.downloadable && this.ownedFile(cached.downloadedPath, info.name)) {
@@ -322,29 +352,52 @@ export class AppUpdates {
       return Promise.resolve(this.getState());
     }
     if (Date.now() < this.retryAt) {
-      if (manual) this.changed({ message: 'GitHub 暂时限制检查频率，请稍后重试' });
+      if (manual) {
+        this.changed({
+          status: this.downloadedPath ? 'downloaded' : 'error',
+          message: 'GitHub 暂时限制检查频率，请稍后重试',
+          errorStage: 'check',
+        });
+      }
       return Promise.resolve(this.getState());
     }
-    this.checking = this.performCheck()
+    this.checking = this.performCheck(manual)
       .finally(() => { this.checking = undefined; })
       .then(() => { this.maybeAutoDownload(manual); return this.getState(); });
     return this.checking;
   }
-  private async fetchText(url: string, limit: number): Promise<string> {
+  private async fetchUrl(
+    url: string,
+    options: { method?: string; accept?: string; limit?: number; allowNotFound?: boolean; updateRetryAt?: boolean } = {},
+  ): Promise<{ status: number; text: string }> {
     const controller = new AbortController();
     this.request = controller;
     const timeout = setTimeout(() => controller.abort(), 15000);
     try {
-      const response = await this.network.fetch(url, { signal: controller.signal, credentials: 'omit',
-        headers: { Accept: 'application/vnd.github+json', 'User-Agent': `AgentSwitcher/${this.options.currentVersion}` } });
-      if (response.status === 404) throw new Error('暂未取得可用版本：项目可能尚未公开或尚未发布 Release');
+      const response = await this.network.fetch(url, {
+        method: options.method ?? 'GET',
+        signal: controller.signal,
+        credentials: 'omit',
+        headers: {
+          ...(options.accept ? { Accept: options.accept } : {}),
+          'User-Agent': `AgentSwitcher/${this.options.currentVersion}`,
+        },
+      });
+      if (response.status === 404) {
+        if (options.allowNotFound) return { status: 404, text: '' };
+        throw new Error('暂未取得可用版本：项目可能尚未公开或尚未发布 Release');
+      }
       if (response.status === 403 || response.status === 429) {
-        const retry = Number(response.headers.get('retry-after')) * 1000;
-        const reset = Number(response.headers.get('x-ratelimit-reset')) * 1000;
-        this.retryAt = Math.max(Date.now() + (retry || 60000), reset || 0);
+        if (options.updateRetryAt !== false) {
+          const retry = Number(response.headers.get('retry-after')) * 1000;
+          const reset = Number(response.headers.get('x-ratelimit-reset')) * 1000;
+          this.retryAt = Math.max(Date.now() + (retry || 60000), reset || 0);
+        }
         throw new Error('GitHub 暂时限制检查频率，请稍后重试');
       }
       if (!response.ok) throw new Error('暂时无法连接 GitHub，请稍后重试');
+      if (options.method === 'HEAD') return { status: response.status, text: '' };
+      const limit = options.limit ?? 1024 * 1024;
       const body = response.body?.getReader();
       if (!body) throw new Error('未收到发布信息');
       const chunks: Buffer[] = [];
@@ -359,59 +412,91 @@ export class AppUpdates {
         }
         chunks.push(Buffer.from(value));
       }
-      return Buffer.concat(chunks).toString('utf8');
+      return { status: response.status, text: Buffer.concat(chunks).toString('utf8') };
     } finally { clearTimeout(timeout); if (this.request === controller) this.request = undefined; }
   }
-  private async performCheck(): Promise<UpdateState> {
-    this.nextAutomaticCheck = Date.now() + DAY;
+  private async performCheck(manual: boolean): Promise<UpdateState> {
+    const previousStatus = this.state.status, previousMessage = this.state.message, previousErrorStage = this.state.errorStage;
     this.changed({ status: 'checking', message: undefined, progress: undefined, errorStage: undefined });
     try {
-      const release = JSON.parse(await this.fetchText(API, 1024 * 1024));
-      const tag = release.tag_name, version = typeof tag === 'string' ? tag.replace(/^v/, '') : '';
-      if (release.draft || release.prerelease || !stableVersion(version) || RETIRED_VERSIONS.has(version) || release.html_url !== releaseUrl(tag)) throw new Error('暂未取得可用的正式版本');
-      this.state.lastCheckedAt = Date.now();
+      const latest = JSON.parse((await this.fetchUrl(LATEST, { accept: 'application/json', limit: 64 * 1024 })).text);
+      const tag = latest?.tag_name, version = typeof tag === 'string' ? tag.replace(/^v/, '') : '';
+      if (latest?.draft || latest?.prerelease || !stableVersion(version) || RETIRED_VERSIONS.has(version) ||
+          (tag !== `v${version}` && tag !== version) ||
+          latest?.update_url !== `${REPO_PATH}/releases/tag/${encodeURIComponent(tag)}`) {
+        throw new Error('暂未取得可用的正式版本');
+      }
       if (!newerVersion(version, this.options.currentVersion)) {
         this.pruneManagedFile(this.downloadedPath);
         this.record = undefined; this.downloadedPath = undefined;
+        const checkedAt = Date.now();
+        this.state.lastCheckedAt = checkedAt;
+        this.nextAutomaticCheck = checkedAt + DAY;
         this.changed({ status: 'current', message: '当前已是最新版本' });
       } else {
         const fullName = releaseAssetName(version, this.options.platform, this.options.arch) ?? '';
-        const assets = Array.isArray(release.assets) ? release.assets.filter((asset: any) => validAsset(asset, tag)) : [];
-        const matches = assets.filter((asset: any) => asset.name === fullName);
-        const fullAsset = matches.length === 1 ? matches[0] : undefined;
-        const manifests = assets.filter((entry: any) => entry.name === manifestName(fullName));
+        const fullAssetUrl = fullName ? assetUrl(tag, fullName) : '';
+        let hasAsset = false;
         let fullManifest: ReleaseManifest | undefined;
-        if (fullName && fullAsset && this.releaseKey && manifests.length === 1 && manifests[0].size <= 4096) {
-          const text = await this.fetchText(manifests[0].browser_download_url, 4096);
-          let parsed: unknown;
-          try { parsed = JSON.parse(text); } catch { /* A malformed manifest cannot authorize a download. */ }
-          if (verifyReleaseManifest(parsed, { version, name: fullName, size: fullAsset.size }, this.releaseKey) &&
-              (fullAsset.digest == null || (typeof fullAsset.digest === 'string' && fullAsset.digest.toLowerCase() === `sha256:${parsed.sha256}`))) fullManifest = parsed;
+        if (fullName) {
+          const manifestRes = await this.fetchUrl(assetUrl(tag, manifestName(fullName)), {
+            accept: 'application/octet-stream', limit: 4096, allowNotFound: true,
+          });
+          if (manifestRes.status === 200) {
+            hasAsset = true;
+            if (this.releaseKey) {
+              let parsed: any;
+              try { parsed = JSON.parse(manifestRes.text); } catch { /* A malformed manifest cannot authorize a download. */ }
+              const size = parsed?.size;
+              if (Number.isSafeInteger(size) && size > 0 && size < 2 ** 31 &&
+                  verifyReleaseManifest(parsed, { version, name: fullName, size }, this.releaseKey)) {
+                fullManifest = parsed;
+              }
+            }
+          } else {
+            const assetHead = await this.fetchUrl(fullAssetUrl, { method: 'HEAD', allowNotFound: true });
+            hasAsset = assetHead.status === 200;
+          }
         }
 
         const localRuntime = fullManifest ? patchableRuntimeId(this.options) : undefined;
         const patchName = localRuntime ? (releasePatchAssetName(version, this.options.platform, this.options.arch) ?? '') : '';
-        const patchMatches = patchName ? assets.filter((a: any) => a.name === patchName) : [];
-        const patchAsset = patchMatches.length === 1 ? patchMatches[0] : undefined;
-        const patchManifests = patchAsset ? assets.filter((e: any) => e.name === manifestName(patchName)) : [];
         let patchRecord: PatchAssetRecord | undefined;
-        if (localRuntime && patchAsset && this.releaseKey && patchManifests.length === 1 && patchManifests[0].size <= 4096) {
+        if (localRuntime && patchName && this.releaseKey) {
           try {
-            const text = await this.fetchText(patchManifests[0].browser_download_url, 4096);
-            const parsed = JSON.parse(text);
-            if (verifyPatchManifest(parsed, { version, name: patchName, size: patchAsset.size }, this.releaseKey) &&
-                parsed.runtimeId === localRuntime &&
-                (patchAsset.digest == null || (typeof patchAsset.digest === 'string' && patchAsset.digest.toLowerCase() === `sha256:${parsed.sha256}`))) {
-              patchRecord = { name: patchName, size: patchAsset.size, assetUrl: patchAsset.browser_download_url, manifest: parsed };
+            const patchRes = await this.fetchUrl(assetUrl(tag, manifestName(patchName)), {
+              accept: 'application/octet-stream', limit: 4096, allowNotFound: true, updateRetryAt: false,
+            });
+            if (patchRes.status === 200) {
+              const parsed = JSON.parse(patchRes.text);
+              const size = parsed?.size;
+              if (Number.isSafeInteger(size) && size > 0 && size < 2 ** 31 &&
+                  verifyPatchManifest(parsed, { version, name: patchName, size }, this.releaseKey) &&
+                  parsed.runtimeId === localRuntime) {
+                patchRecord = { name: patchName, size, assetUrl: assetUrl(tag, patchName), manifest: parsed };
+              }
             }
           } catch { /* A missing or unreadable patch manifest transparently falls back to the full installer. */ }
         }
 
+        let notes = this.record?.info.version === version ? this.record.info.notes : '';
+        let publishedAt = this.record?.info.version === version ? this.record.info.publishedAt : '';
+        try {
+          const atomRes = await this.fetchUrl(ATOM, {
+            accept: 'application/atom+xml', limit: 256 * 1024, allowNotFound: true, updateRetryAt: false,
+          });
+          if (atomRes.status === 200) {
+            const meta = parseAtomRelease(atomRes.text, releaseUrl(tag));
+            if (meta.notes) notes = meta.notes;
+            if (meta.publishedAt) publishedAt = meta.publishedAt;
+          }
+        } catch { /* Missing release notes must never block a verified update download. */ }
+
         const patchDisabled = !!(patchRecord && this.record?.patchDisabled && this.record.patch?.manifest.sha256 === patchRecord.manifest.sha256);
         const selectedPatch = patchRecord && !patchDisabled ? patchRecord : undefined;
         const activeName = selectedPatch ? selectedPatch.name : fullName;
-        const activeSize = selectedPatch ? selectedPatch.size : (fullAsset?.size || 0);
-        const activeUrl = selectedPatch ? selectedPatch.assetUrl : (fullAsset?.browser_download_url || '');
+        const activeSize = selectedPatch ? selectedPatch.size : (fullManifest?.size || 0);
+        const activeUrl = selectedPatch ? selectedPatch.assetUrl : (hasAsset ? fullAssetUrl : '');
         const activeManifest = selectedPatch ? selectedPatch.manifest : fullManifest;
 
         if (!activeManifest || this.record?.info.version !== version || this.record.manifest?.sha256 !== activeManifest.sha256 ||
@@ -420,26 +505,51 @@ export class AppUpdates {
           this.downloadedPath = undefined;
         }
         const invalidBundle = this.record?.invalidBundle && !!fullManifest && (this.record.full?.manifest?.sha256 ?? this.record.manifest?.sha256) === fullManifest.sha256;
-        const full: FullAssetRecord | undefined = fullAsset ? {
-          name: fullName, size: fullAsset.size, assetUrl: fullAsset.browser_download_url, manifest: fullManifest,
+        const full: FullAssetRecord | undefined = hasAsset && fullName ? {
+          name: fullName, size: fullManifest?.size || 0, assetUrl: fullAssetUrl, manifest: fullManifest,
         } : undefined;
         this.record = {
           info: {
             version, name: activeName, size: activeSize, url: releaseUrl(tag),
-            notes: typeof release.body === 'string' ? release.body.slice(0, 8000) : '',
-            publishedAt: typeof release.published_at === 'string' ? release.published_at : '',
-            downloadable: !!activeManifest && !invalidBundle,
+            notes, publishedAt, downloadable: !!activeManifest && !invalidBundle,
           },
           assetUrl: activeUrl, manifest: activeManifest, full, patch: patchRecord, patchDisabled, invalidBundle,
         };
-        const message = releaseNotice(fullName, !!fullAsset, !!fullManifest, invalidBundle);
+        const message = releaseNotice(fullName, hasAsset, !!fullManifest, invalidBundle);
+        const checkedAt = Date.now();
+        this.state.lastCheckedAt = checkedAt;
+        this.nextAutomaticCheck = checkedAt + DAY;
         this.changed({ status: this.downloadedPath ? 'downloaded' : 'available', message });
       }
       this.save();
     } catch (error) {
       if (!this.stopped) {
         const message = (error as Error).name === 'AbortError' ? '检查新版超时，请稍后重试' : (error as Error).message;
-        this.changed({ status: this.downloadedPath ? 'downloaded' : message.startsWith('暂未取得') ? 'unavailable' : 'error', message, errorStage: 'check' });
+        const unavailable = message.startsWith('暂未取得');
+        this.nextAutomaticCheck = unavailable ? Date.now() + DAY : Math.max(this.retryAt, Date.now() + HOUR);
+        if (!manual && !unavailable) {
+          const quietStatus = this.downloadedPath ? 'downloaded'
+            : this.record ? (previousStatus === 'error' && previousErrorStage === 'download' ? 'error' : 'available')
+            : 'idle';
+          const quietMessage = quietStatus === 'error' ? previousMessage
+            : quietStatus === 'available' && this.record
+              ? releaseNotice(
+                  releaseAssetName(this.record.info.version, this.options.platform, this.options.arch) ?? '',
+                  !!this.record.full, !!this.record.full?.manifest, this.record.invalidBundle,
+                )
+              : undefined;
+          this.changed({
+            status: quietStatus,
+            message: quietMessage,
+            errorStage: quietStatus === 'error' ? 'download' : undefined,
+          });
+        } else {
+          this.changed({
+            status: this.downloadedPath ? 'downloaded' : unavailable ? 'unavailable' : 'error',
+            message,
+            errorStage: 'check',
+          });
+        }
         try { this.save(); } catch { /* Preserve the usable application if its update cache cannot be saved. */ }
       }
     }

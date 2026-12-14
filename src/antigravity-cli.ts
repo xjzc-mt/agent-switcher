@@ -3,7 +3,7 @@ import { QuotaBearerRejected } from './credential-state';
 import { bindNativeTokenIdentity, findQuotaBearer, nativeTokenIdentity, parseNativeToken, tokenEmail, type NativeToken, type UsageData } from './antigravity-native';
 import os from 'os';
 import path from 'path';
-import { spawn, spawnSync } from 'child_process';
+import { execFile, spawn, spawnSync } from 'child_process';
 import type { AntigravityCliStatus } from './agents/base';
 import { createInterface } from 'readline';
 import { atomicWrite, ensureDir } from './utils';
@@ -44,10 +44,19 @@ export function resolveAntigravityCli(): string | undefined {
 }
 
 let versionProbe: { fingerprint: string; status: AntigravityCliStatus; unsupportedSyntax?: boolean; retryAt?: number } | undefined;
+let pendingVersionProbe: Promise<AntigravityCliStatus> | undefined;
 
 function cliFingerprint(file: string) {
   const stat = fs.statSync(file, { bigint: true });
   return [file, stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+}
+
+function parseCliVersionProbe(stdout: string, stderr: string, exitOk: boolean, unsupportedSyntax?: boolean): AntigravityCliStatus {
+  const match = exitOk && /^(?:(?:agy|antigravity(?: cli)?) +)?(?:version[: ]+)?v?(\d{1,6})\.(\d{1,6})\.(\d{1,6})(-[\w.-]+)?(?:\+[\w.-]+)?$/im.exec(stdout + '\n' + stderr);
+  if (!match) return { state: 'unverified' };
+  const [major, minor, patch] = match.slice(1, 4).map(Number);
+  const supported = major > 1 || (major === 1 && (minor > 5 || (minor === 5 && (patch > 9 || (patch === 9 && !match[4])))));
+  return { state: supported && !unsupportedSyntax ? 'ready' : 'outdated', version: match.slice(1, 4).join('.') + (match[4] || '') };
 }
 
 export function antigravityCliStatus(recheck = false): AntigravityCliStatus {
@@ -63,15 +72,35 @@ export function antigravityCliStatus(recheck = false): AntigravityCliStatus {
   try {
     const probe = spawnSync(file, ['--version'], { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
       timeout: recheck ? 10000 : 5000, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 });
-    const match = probe.status === 0 && /^(?:(?:agy|antigravity(?: cli)?) +)?(?:version[: ]+)?v?(\d{1,6})\.(\d{1,6})\.(\d{1,6})(-[\w.-]+)?(?:\+[\w.-]+)?$/im.exec(probe.stdout + '\n' + probe.stderr);
-    if (match) {
-      const [major, minor, patch] = match.slice(1, 4).map(Number);
-      const supported = major > 1 || (major === 1 && (minor > 5 || (minor === 5 && (patch > 9 || (patch === 9 && !match[4])))));
-      status = { state: supported && !unsupportedSyntax ? 'ready' : 'outdated', version: match.slice(1, 4).join('.') + (match[4] || '') };
-    }
+    status = parseCliVersionProbe(probe.stdout || '', probe.stderr || '', probe.status === 0, unsupportedSyntax);
   } catch { /* Temporary probe errors can be retried after the cooldown. */ }
   versionProbe = { fingerprint, status, unsupportedSyntax, retryAt: status.state === 'unverified' ? Date.now() + 5000 : undefined };
   return status;
+}
+
+export function warmAntigravityCliStatus(recheck = false): Promise<AntigravityCliStatus> {
+  const current = (exports as { antigravityCliStatus?: typeof antigravityCliStatus }).antigravityCliStatus;
+  if (current && current !== antigravityCliStatus) return Promise.resolve().then(() => current(recheck));
+  const file = resolveAntigravityCli();
+  if (!file) { versionProbe = undefined; return Promise.resolve({ state: 'missing' }); }
+  let fingerprint: string;
+  try { fingerprint = cliFingerprint(file); }
+  catch { return Promise.resolve({ state: 'unverified' }); }
+  const cached = versionProbe?.fingerprint === fingerprint ? versionProbe : undefined;
+  if (!recheck && cached && (cached.retryAt === undefined || Date.now() < cached.retryAt)) return Promise.resolve(cached.status);
+  if (pendingVersionProbe && !recheck) return pendingVersionProbe;
+  const unsupportedSyntax = cached?.unsupportedSyntax;
+  const run = new Promise<AntigravityCliStatus>(resolve => {
+    execFile(file, ['--version'], {
+      encoding: 'utf8', windowsHide: true, timeout: recheck ? 10000 : 5000, killSignal: 'SIGKILL', maxBuffer: 16 * 1024,
+    }, (error, stdout, stderr) => {
+      const status = parseCliVersionProbe(stdout || '', stderr || '', !error, unsupportedSyntax);
+      versionProbe = { fingerprint, status, unsupportedSyntax, retryAt: status.state === 'unverified' ? Date.now() + 5000 : undefined };
+      resolve(status);
+    });
+  }).finally(() => { if (pendingVersionProbe === run) pendingVersionProbe = undefined; });
+  pendingVersionProbe = run;
+  return run;
 }
 
 export interface AntigravityCliGuide { shell: string; command: string; prompt: string }

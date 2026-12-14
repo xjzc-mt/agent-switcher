@@ -25,7 +25,7 @@ function newAccountDialog(generation) {
 }
 let quotaRefreshTimer;
 let quotaPaused, quotaInitialized = false, initialOpenPlatform;
-let statusRetryAt = 0;
+let statusRetryAt = 0, statusLoadError = '', statusRetryTimer, initialStatusRetried = false;
 const $ = id => document.getElementById(id);
 const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const stateLabels = { ok: '查询成功', error: '查询失败', expired: '凭据失效', unsupported: '暂不支持', unverified: '尚未查询', 'signed-out': '未检测到凭据' };
@@ -353,7 +353,20 @@ function renderWorkbench() {
   if (!container) return;
   if (currentTab === 'settings') { if (!$('appUpdatePanel')) renderSettings(); return; }
   const agent = agentsData.find(a => a.id === currentTab);
-  if (!agent) return;
+  if (!agent) {
+    const failed = statusRetryAt > 0;
+    const label = DEFAULT_AGENTS.find(a => a.id === currentTab)?.label || currentTab;
+    $('btnRefresh').hidden = false;
+    $('btnRefresh').disabled = !failed;
+    container.innerHTML = `<section class="current-section"><div class="section-caption">当前使用</div>
+      <article class="active-session-card unassigned-session-card">
+        <div class="session-card-header">
+          <div class="session-meta-group"><div class="platform-logo-big unassigned-logo">${agentLogo(currentTab, 'current')}</div><div class="session-title-group"><div class="detail-title"><strong class="unassigned-title">${failed ? '账号状态暂未加载' : '正在读取账号状态…'}</strong></div><div class="session-account-line"><span class="unassigned-tip">${escapeHTML(failed ? (statusLoadError || `暂时无法读取 ${label} 本机账号状态，请重试`) : `正在读取本机 ${label} 账号与凭据状态，请稍候…`)}</span></div></div></div>
+          ${failed ? `<div class="detail-header-actions">${button('retryLoadStatus', '重新加载', currentTab, undefined, 'btn btn-sm')}</div>` : ''}
+        </div>
+      </article></section>`;
+    return;
+  }
   const current = agent.profiles.find(p => p.isActive), status = agent.status;
   const poolCount = agent.profiles.filter(p => !p.isActive).length;
   const allSelected = agent.profiles.length > 0 && agent.profiles.every(p => exportSelection.has(profileKey(agent.id, p.name)));
@@ -966,9 +979,13 @@ async function exportSelected() {
 
 async function loadStatus(silent = false, readDashboard = window.api.getStatus) {
   if (loading) return loading;
+  clearTimeout(statusRetryTimer);
+  if (!agentsData.length && !statusRetryAt) initialStatusRetried = false;
   loading = (async () => {
     agentsData = check(await readDashboard());
     statusRetryAt = 0;
+    statusLoadError = '';
+    initialStatusRetried = false;
     syncTray(true);
     agentsData.forEach(a => { $(`badge-count-${a.id}`).textContent = a.profiles.length; $(`logo-nav-${a.id}`).innerHTML = agentLogo(a.id, 'sidebar'); });
     syncSidebarLabels();
@@ -981,8 +998,17 @@ async function loadStatus(silent = false, readDashboard = window.api.getStatus) 
     updateAccountDetails();
     scheduleQuotaRefresh();
   })().catch(error => {
-    statusRetryAt = Date.now() + 60000;
+    const shouldAutoRetry = !agentsData.length && !initialStatusRetried;
+    statusRetryAt = Date.now() + (!agentsData.length ? (shouldAutoRetry ? 5000 : 0) : 60000);
+    statusLoadError = error?.message || '';
     syncTray(true);
+    if (!agentsData.length) {
+      renderWorkbench();
+      if (shouldAutoRetry) {
+        initialStatusRetried = true;
+        statusRetryTimer = setTimeout(() => { if (!agentsData.length) void loadStatus(true, readDashboard); }, 5000);
+      }
+    }
     if (!silent) showToast(error.message, 'error');
     scheduleQuotaRefresh();
   }).finally(() => { loading = null; });
@@ -990,7 +1016,7 @@ async function loadStatus(silent = false, readDashboard = window.api.getStatus) 
 }
 function scheduleQuotaRefresh() {
   clearTimeout(quotaRefreshTimer);
-  if (!canAutoRefresh()) return;
+  if (!canAutoRefresh() || !agentsData.length) return;
   if (statusRetryAt) {
     // Refresh the local deadlines before scheduling queries from a stale dashboard.
     quotaRefreshTimer = setTimeout(resumeQuotaRefresh, Math.max(0, statusRetryAt - Date.now()));
@@ -2006,6 +2032,7 @@ const actions = {
     } finally { target.disabled = false; }
   },
   loadStatus: () => hasQuota(agentsData.find(a=>a.id===currentTab))?refreshAll(true):loadStatus(),
+  retryLoadStatus: () => loadStatus(),
   copyInstruction: async (_id, _profile, target) => {
     const codeId = target.dataset.copyId;
     const el = $(codeId);
@@ -2180,8 +2207,10 @@ new ResizeObserver(([entry])=>{
   const cap=`${columns*max+(columns-1)*gap}px`;
   if(entry.target.style.getPropertyValue('--pool-max-width')!==cap)entry.target.style.setProperty('--pool-max-width',cap);
 }).observe($('workspaceContent'));
+DEFAULT_AGENTS.forEach(a => { $(`logo-nav-${a.id}`).innerHTML = agentLogo(a.id, 'sidebar'); });
 if (window.api?.windowChrome === 'win32-overlay') document.documentElement.dataset.windowChrome = 'win32-overlay';
 applySidebar();
+renderWorkbench();
 window.api.onAppUpdateState?.(state => {
   if (state.status !== appUpdateState.status || state.message !== appUpdateState.message) {
     appUpdateFeedback = ''; appUpdateFeedbackError = false;

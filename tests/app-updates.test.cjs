@@ -28,23 +28,47 @@ class Download extends EventEmitter {
   cancel() { this.cancelled = true; this.emit('done', {}, 'cancelled'); }
   complete(bytes = payload) { fs.writeFileSync(this.file, bytes); this.emit('done', {}, 'completed'); }
 }
+function xmlEscape(text) {
+  return String(text).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
+}
+function atomFeed(tag, body = '修复显示 <script>example</script>', publishedAt = '2026-11-16T00:00:00Z') {
+  const html = `<p>${xmlEscape(body).replace(/\n/g, '<br/>')}</p>`;
+  return `<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom"><entry><id>tag:github.com,2008:Repository/1/${xmlEscape(tag)}</id><updated>${xmlEscape(publishedAt)}</updated><link rel="alternate" type="text/html" href="${repo}/releases/tag/${encodeURIComponent(tag)}"/><content type="html">${xmlEscape(html)}</content></entry></feed>`;
+}
 class Network extends EventEmitter {
   constructor() { super(); this.responses = []; this.requests = []; this.manifests = new Map(); }
   async fetch(url, options) {
+    assert(!url.includes('api.github.com'), `AppUpdates must not depend on rate-limited api.github.com: ${url}`);
     this.requests.push({ url, options });
     if (url.endsWith('.signed.json')) {
       const name = decodeURIComponent(url.split('/').pop());
       if (this.manifests.has(name)) {
         const entry = this.manifests.get(name);
         if (entry instanceof Error) throw entry;
-        return entry;
+        return entry.clone();
+      }
+      if (this.manifestResponse) return this.manifestResponse.clone();
+      if (this.currentRelease?._assets && !this.currentRelease._assets.includes(name)) {
+        return new Response('', { status: 404 });
       }
       const version = /\/download\/v([^/]+)\//.exec(url)[1];
-      return this.manifestResponse ?? response(signedManifest(version));
+      return response(signedManifest(version, { name: name.replace(/\.signed\.json$/, '') }));
+    }
+    if (options?.method === 'HEAD' && url.includes('/releases/download/')) {
+      const name = decodeURIComponent(url.split('/').pop());
+      const exists = !this.currentRelease?._assets || this.currentRelease._assets.includes(name);
+      return new Response('', { status: exists ? 200 : 404 });
+    }
+    if (url === `${repo}/releases.atom`) {
+      if (this.atomResponse instanceof Error) throw this.atomResponse;
+      if (this.atomResponse) return this.atomResponse.clone();
+      const current = this.currentRelease;
+      return new Response(current?.tag_name ? atomFeed(current.tag_name, current._body, current._publishedAt) : '', { status: current?.tag_name ? 200 : 404 });
     }
     const next = this.responses.shift();
     if (next instanceof Error) throw next;
     assert(next, `Unexpected request: ${url}`);
+    if (next._fixture) this.currentRelease = next._fixture;
     return next;
   }
   downloadURL(url) {
@@ -73,11 +97,16 @@ let AppUpdates, newerVersion;
 try { ({ AppUpdates, newerVersion } = require('../dist/app-updates')); } finally { Module._load = load; }
 function release(version = '1.2.0', signed = true, names = [assetName(version)]) {
   const tag = `v${version}`;
-  const asset = (name, size) => ({ name, size, state: 'uploaded', browser_download_url: `${repo}/releases/download/${tag}/${name}` });
-  return { tag_name: tag, html_url: `${repo}/releases/tag/${tag}`, body: '修复显示 <script>example</script>', published_at: '2026-11-16T00:00:00Z',
-    assets: names.flatMap(name => [{ ...asset(name, payload.length), digest: `sha256:${digest}` }, ...(signed ? [asset(name + '.signed.json', 320)] : [])]) };
+  return {
+    tag_name: tag,
+    update_url: `/xjzc-mt/agent-switcher/releases/tag/${encodeURIComponent(tag)}`,
+    html_url: `${repo}/releases/tag/${tag}`,
+    _body: '修复显示 <script>example</script>',
+    _publishedAt: '2026-11-16T00:00:00Z',
+    _assets: names.flatMap(name => [name, ...(signed ? [name + '.signed.json'] : [])]),
+  };
 }
-const response = value => new Response(JSON.stringify(value), { status: 200 });
+const response = value => Object.assign(new Response(JSON.stringify(value), { status: 200 }), { _fixture: value });
 function fixture(overrides = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ags-updates-'));
   const states = [];
@@ -110,7 +139,7 @@ test('stable versions compare numerically, ignore retired 1.0.x tags, and invali
   assert(!newerVersion('1.0.1', '0.1.0'));
   assert(!newerVersion('01.2.0', '1.0.0'));
   const f = fixture({ currentVersion: '0.1.0' });
-  for (const data of [release('1.0.0'), release('1.0.1'), { ...release(), prerelease: true }, release('bad'), { ...release(), html_url: 'https://other.test/release' }]) {
+  for (const data of [release('1.0.0'), release('1.0.1'), { ...release(), prerelease: true }, release('bad'), { ...release(), update_url: '/other/repo/releases/tag/v1.2.0' }, { payload: { releasesIndexRoute: {} } }]) {
     f.network.responses.push(response(data));
     assert.equal((await f.updates.check()).status, 'unavailable');
   }
@@ -145,12 +174,13 @@ test('manual checks honor server rate limits and disabled automatic checks do no
   await f.updates.check(); await f.updates.check();
   assert.equal(f.network.requests.length, 1);
 });
-test('unsigned legacy releases with a digest and SHA256SUMS remain viewable without enabling downloads', async () => {
+test('unsigned legacy releases with SHA256SUMS remain viewable without enabling downloads', async () => {
   const f = fixture(), data = release('1.2.0', false);
-  data.assets.push({ name: 'SHA256SUMS', size: 100, state: 'uploaded', browser_download_url: `${repo}/releases/download/v1.2.0/SHA256SUMS` });
+  data._assets.push('SHA256SUMS');
   f.network.responses.push(response(data));
   const state = await f.updates.check();
   assert.equal(state.release.url, data.html_url);
+  assert.equal(state.release.notes, '修复显示 <script>example</script>');
   assert.equal(state.release.downloadable, false);
   assert.match(state.message, /发布者签名/);
   await assert.rejects(f.updates.download(), /暂无可下载/);
@@ -159,7 +189,8 @@ test('signed manifests bind the publisher, version, name, size and hash', async 
   const f = fixture(), wrong = generateKeyPairSync('ed25519');
   for (const manifest of [
     signedManifest('1.2.0', {}, wrong.privateKey), signedManifest('1.2.1'),
-    signedManifest('1.2.0', { name: 'other.dmg' }), signedManifest('1.2.0', { size: payload.length + 1 }),
+    signedManifest('1.2.0', { name: 'other.dmg' }), { ...signedManifest('1.2.0'), size: payload.length + 1 },
+    signedManifest('1.2.0', { size: 0 }), signedManifest('1.2.0', { size: 2 ** 31 }),
     { ...signedManifest('1.2.0'), sha256: 'a'.repeat(64) }, { ...signedManifest('1.2.0'), signature: '!' }, {},
   ]) {
     f.network.responses.push(response(release()));
@@ -167,30 +198,17 @@ test('signed manifests bind the publisher, version, name, size and hash', async 
     assert.equal((await f.updates.check()).release.downloadable, false);
     await assert.rejects(f.updates.download());
   }
-  const conflicting = release();
-  conflicting.assets[0].digest = 'sha256:' + 'b'.repeat(64);
   f.network.manifestResponse = undefined;
-  f.network.responses.push(response(conflicting));
-  assert.equal((await f.updates.check()).release.downloadable, false);
-  delete conflicting.assets[0].digest;
-  f.network.responses.push(response(conflicting));
+  f.network.responses.push(response(release()));
   assert.equal((await f.updates.check()).release.downloadable, true);
 });
-test('unsupported systems, missing or ambiguous assets, and off-repository URLs cannot start downloads', async () => {
+test('unsupported systems and missing platform assets cannot start downloads', async () => {
   const version = '1.2.0', data = release(version, true, [assetName(version), `AgentSwitcher-Setup-${version}-x64.exe`]);
   for (const options of [{ platform: 'win32', arch: 'arm64' }, { platform: 'linux', arch: 'x64' }, { platform: 'darwin', arch: 'x64' }]) {
     const f = fixture(options);
     f.network.responses.push(response(data));
     assert.equal((await f.updates.check()).release.downloadable, false);
-    assert.equal(f.network.requests.length, 1);
     await assert.rejects(f.updates.download());
-  }
-  const g = fixture(), ambiguous = release(), foreign = release();
-  ambiguous.assets.push({ ...ambiguous.assets[0] }); foreign.assets[0].browser_download_url = 'https://example.test/file.dmg';
-  for (const data of [ambiguous, foreign]) {
-    g.network.responses.push(response(data));
-    assert.equal((await g.updates.check()).release.downloadable, false);
-    await assert.rejects(g.updates.download());
   }
 });
 test('download ignores legacy ignored versions, verifies bytes, preserves files, and restores the known DMG', async () => {
@@ -200,7 +218,7 @@ test('download ignores legacy ignored versions, verifies bytes, preserves files,
   f.updates.stop(); f.updates = new AppUpdates(f.options, key.publicKey); f.network = sessions.at(-1);
   assert.equal(f.updates.getState().release.downloadable, true);
   assert.equal('ignoredVersion' in f.updates.getState(), false);
-  const existing = path.join(f.options.downloadsDir, release().assets[0].name); fs.writeFileSync(existing, 'user file');
+  const existing = path.join(f.options.downloadsDir, assetName('1.2.0')); fs.writeFileSync(existing, 'user file');
   const file = await completed(f);
   assert.equal(f.updates.getState().message, undefined);
   assert.equal('ignoredVersion' in JSON.parse(fs.readFileSync(cache)), false);
@@ -265,7 +283,7 @@ test('changed completed files cannot be opened; cache cannot authorize an unrela
   await assert.rejects(f.updates.prepareInstall(), /已改变/);
   assert.equal(f.updates.getState().status, 'available');
   const cached = JSON.parse(fs.readFileSync(path.join(f.root, 'app-updates.json')));
-  cached.downloadedPath = path.join(f.root, release().assets[0].name);
+  cached.downloadedPath = path.join(f.root, assetName('1.2.0'));
   fs.writeFileSync(cached.downloadedPath, payload);
   fs.writeFileSync(path.join(f.root, 'app-updates.json'), JSON.stringify(cached));
   const restored = new AppUpdates(f.options, key.publicKey);
@@ -315,7 +333,7 @@ test('Windows x64 and both Mac architectures stage only their signed installer f
     const state = await client.updates.check();
     assert.equal(state.release.name, names[i]);
     assert.equal(state.release.downloadable, true);
-    assert(client.network.requests.at(-1).url.endsWith(names[i] + '.signed.json'));
+    assert(client.network.requests.some(r => r.url.endsWith(names[i] + '.signed.json')));
     const downloaded = await completed(client);
     assert.equal(path.basename(downloaded), names[i]);
     const handoff = await client.updates.prepareInstall();
@@ -474,7 +492,7 @@ test('a signed DMG with no application stays unavailable until the release asset
   require('node:child_process').execFileSync('/usr/bin/hdiutil', ['create', '-quiet', '-fs', 'HFS+', '-srcfolder', contents, image]);
   const bytes = fs.readFileSync(image), sha = createHash('sha256').update(bytes).digest('hex');
   const check = async (size, sha256) => {
-    const data = release(); Object.assign(data.assets[0], { size, digest: 'sha256:' + sha256 });
+    const data = release();
     f.network.responses.push(response(data)); f.network.manifestResponse = response(signedManifest('1.2.0', { size, sha256 }));
     return f.updates.check();
   };
@@ -787,15 +805,7 @@ test('macOS incremental patch selects matching runtimeId, verifies and re-signs 
     const asset = { version: '1.2.0', name: patchName, size: bytes.length };
     return { ...asset, sha256: sha, runtimeId: rid, signature: sign(null, patchSigningBytes(asset, sha, rid), key.privateKey).toString('base64') };
   };
-  const releaseDoc = (pSize = patchBytes.length, pSha = patchSha) => ({
-    tag_name: 'v1.2.0', html_url: `${repo}/releases/tag/v1.2.0`, body: '增量升级说明', published_at: '2026-12-09T00:00:00Z',
-    assets: [
-      { name: fullName, size: payload.length, state: 'uploaded', digest: `sha256:${digest}`, browser_download_url: `${repo}/releases/download/v1.2.0/${fullName}` },
-      { name: `${fullName}.signed.json`, size: 320, state: 'uploaded', browser_download_url: `${repo}/releases/download/v1.2.0/${fullName}.signed.json` },
-      { name: patchName, size: pSize, state: 'uploaded', digest: `sha256:${pSha}`, browser_download_url: `${repo}/releases/download/v1.2.0/${patchName}` },
-      { name: `${patchName}.signed.json`, size: 380, state: 'uploaded', browser_download_url: `${repo}/releases/download/v1.2.0/${patchName}.signed.json` },
-    ],
-  });
+  const releaseDoc = () => release('1.2.0', true, [fullName, patchName]);
 
   // 1. Mismatched runtimeId ignores patch and downloads full DMG.
   const mismatch = fixture({ arch: process.arch, isPackaged: true, execPath: exePath, runtimeId: 'e'.repeat(64), autoDownload: true });
@@ -811,7 +821,7 @@ test('macOS incremental patch selects matching runtimeId, verifies and re-signs 
   const badBytes = Buffer.from('not-a-valid-zip');
   const badSha = createHash('sha256').update(badBytes).digest('hex');
   const corrupt = fixture({ arch: process.arch, isPackaged: true, execPath: exePath, runtimeId, autoDownload: true });
-  corrupt.network.responses.push(response(releaseDoc(badBytes.length, badSha)));
+  corrupt.network.responses.push(response(releaseDoc()));
   corrupt.network.manifests.set(`${fullName}.signed.json`, response(signedManifest('1.2.0', { name: fullName })));
   corrupt.network.manifests.set(`${patchName}.signed.json`, response(signPatch(runtimeId, badBytes, badSha)));
   await corrupt.updates.check();
@@ -919,19 +929,11 @@ test('Windows incremental patch verifies embedded helper SHA-256 manifest, rejec
     const asset = { version: '1.2.0', name: patchName, size: bytes.length };
     return { ...asset, sha256: sha, runtimeId, signature: sign(null, patchSigningBytes(asset, sha, runtimeId), key.privateKey).toString('base64') };
   };
-  const winRelease = (bytes, sha) => ({
-    tag_name: 'v1.2.0', html_url: `${repo}/releases/tag/v1.2.0`, body: 'Win patch', published_at: '2026-12-09T00:00:00Z',
-    assets: [
-      { name: fullName, size: payload.length, state: 'uploaded', digest: `sha256:${digest}`, browser_download_url: `${repo}/releases/download/v1.2.0/${fullName}` },
-      { name: `${fullName}.signed.json`, size: 320, state: 'uploaded', browser_download_url: `${repo}/releases/download/v1.2.0/${fullName}.signed.json` },
-      { name: patchName, size: bytes.length, state: 'uploaded', digest: `sha256:${sha}`, browser_download_url: `${repo}/releases/download/v1.2.0/${patchName}` },
-      { name: `${patchName}.signed.json`, size: 380, state: 'uploaded', browser_download_url: `${repo}/releases/download/v1.2.0/${patchName}.signed.json` },
-    ],
-  });
+  const winRelease = () => release('1.2.0', true, [fullName, patchName]);
 
   // Tampered helper .exe is caught before handoff and falls back to full Setup.exe.
   const badWin = fixture({ platform: 'win32', arch: 'x64', isPackaged: true, execPath: exePath, runtimeId, autoDownload: false });
-  badWin.network.responses.push(response(winRelease(tamperedBytes, tamperedSha)));
+  badWin.network.responses.push(response(winRelease()));
   badWin.network.manifests.set(`${fullName}.signed.json`, response(signedManifest('1.2.0', { name: fullName })));
   badWin.network.manifests.set(`${patchName}.signed.json`, response(signWinPatch(tamperedBytes, tamperedSha)));
   await badWin.updates.check();
@@ -945,7 +947,7 @@ test('Windows incremental patch verifies embedded helper SHA-256 manifest, rejec
 
   // Valid Windows patch extracts verified bundle + helpers and spawns atomic .ags-bak swap script.
   const goodWin = fixture({ platform: 'win32', arch: 'x64', isPackaged: true, execPath: exePath, runtimeId, autoDownload: false });
-  goodWin.network.responses.push(response(winRelease(patchBytes, patchSha)));
+  goodWin.network.responses.push(response(winRelease()));
   goodWin.network.manifests.set(`${fullName}.signed.json`, response(signedManifest('1.2.0', { name: fullName })));
   goodWin.network.manifests.set(`${patchName}.signed.json`, response(signWinPatch(patchBytes, patchSha)));
   await goodWin.updates.check();
@@ -1073,4 +1075,107 @@ test('Windows packaged startup restores a missing Desktop shortcut once, respect
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('silent background checks stay quiet on transient rate limits or network failures, retry after 1h instead of locking 24h, and Atom HTML notes decode cleanly', async t => {
+  const realNow = Date.now;
+  let now = realNow();
+  t.mock.method(Date, 'now', () => now);
+
+  const f = fixture({ currentVersion: '0.1.5', autoDownload: false });
+  // 1. Silent boot check hits 429: stays idle without red error message, and nextAutomaticCheck is 1h (not 24h).
+  f.network.responses.push(new Response('', { status: 429, headers: { 'retry-after': '120' } }));
+  const bootState = await f.updates.check(false);
+  assert.equal(bootState.status, 'idle');
+  assert.equal(bootState.message, undefined);
+  assert.equal(bootState.errorStage, undefined);
+
+  // Manual click while still within server Retry-After immediately surfaces rate-limit guidance.
+  const manualBlocked = await f.updates.check(true);
+  assert.equal(manualBlocked.status, 'error');
+  assert.equal(manualBlocked.errorStage, 'check');
+  assert.match(manualBlocked.message, /限制检查频率/);
+  assert.equal(f.network.requests.length, 1);
+
+  // Advance 61 minutes (< 24h!): automatic check retries and discovers v0.1.6 with structured Atom HTML notes.
+  now += 61 * 60 * 1000;
+  f.network.atomResponse = new Response(`<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <updated>2026-12-13T06:32:08Z</updated>
+    <link rel="alternate" type="text/html" href="${repo}/releases/tag/v0.1.6"/>
+    <content type="html">&lt;p&gt;【重点升级】&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;免 REST API 限流检查更新&lt;/li&gt;
+&lt;li&gt;保留字面标签 &amp;lt;script&amp;gt;safe&amp;lt;/script&amp;gt;&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;【问题修复】&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;修复 Windows 冷启动白屏&lt;/li&gt;
+&lt;/ul&gt;</content>
+  </entry>
+</feed>`, { status: 200 });
+  f.network.responses.push(response(release('0.1.6')));
+  const recovered = await f.updates.check(false);
+  assert.equal(recovered.status, 'available');
+  assert.equal(recovered.release.version, '0.1.6');
+  assert.equal(recovered.release.downloadable, true);
+  assert.equal(recovered.release.publishedAt, '2026-12-13T06:32:08Z');
+  assert.equal(recovered.release.notes, '【重点升级】\n免 REST API 限流检查更新\n保留字面标签 <script>safe</script>\n\n【问题修复】\n修复 Windows 冷启动白屏');
+
+  // Even if releases.atom fails on a later version, signed update availability and download still succeed.
+  now += 25 * 60 * 60 * 1000;
+  f.network.atomResponse = new Error('atom feed timeout');
+  f.network.responses.push(response(release('0.1.7')));
+  const withoutAtom = await f.updates.check(false);
+  assert.equal(withoutAtom.status, 'available');
+  assert.equal(withoutAtom.release.version, '0.1.7');
+  assert.equal(withoutAtom.release.downloadable, true);
+  assert.equal(withoutAtom.release.notes, '');
+
+  // P1 regressions: manifest 503 after discovering a newer tag must never report 'current' (empty cache or prior 'current'),
+  // while preserving an already available/downloaded package and still surfacing explicit manual check errors.
+  const winEmpty = fixture({ currentVersion: '0.1.5', platform: 'win32', arch: 'x64', autoDownload: false });
+  winEmpty.network.responses.push(response(release('0.1.6', true, ['AgentSwitcher-Setup-0.1.6-x64.exe'])));
+  winEmpty.network.manifestResponse = new Response('', { status: 503 });
+  const emptyManifestFail = await winEmpty.updates.check(false);
+  assert.equal(emptyManifestFail.status, 'idle');
+  assert.equal(emptyManifestFail.lastCheckedAt, undefined);
+  assert.equal(emptyManifestFail.message, undefined);
+
+  // Manual check with manifest 503 explicitly reports error.
+  winEmpty.network.responses.push(response(release('0.1.6', true, ['AgentSwitcher-Setup-0.1.6-x64.exe'])));
+  const manualManifestFail = await winEmpty.updates.check(true);
+  assert.equal(manualManifestFail.status, 'error');
+  assert.equal(manualManifestFail.errorStage, 'check');
+  assert.match(manualManifestFail.message, /无法连接 GitHub/);
+
+  // Prior check was 'current' (0.1.5 == 0.1.5); 24h later v0.1.6 is live, manifest returns 503 -> must not stay/become 'current'.
+  const winPriorCurrent = fixture({ currentVersion: '0.1.5', platform: 'win32', arch: 'x64', autoDownload: false });
+  winPriorCurrent.network.responses.push(response(release('0.1.5', true, ['AgentSwitcher-Setup-0.1.5-x64.exe'])));
+  const wasCurrent = await winPriorCurrent.updates.check(false);
+  assert.equal(wasCurrent.status, 'current');
+  const firstCheckedAt = wasCurrent.lastCheckedAt;
+  assert.ok(Number.isFinite(firstCheckedAt));
+  now += 25 * 60 * 60 * 1000;
+  winPriorCurrent.network.responses.push(response(release('0.1.6', true, ['AgentSwitcher-Setup-0.1.6-x64.exe'])));
+  winPriorCurrent.network.manifestResponse = new Response('', { status: 503 });
+  const afterPriorCurrentFail = await winPriorCurrent.updates.check(false);
+  assert.equal(afterPriorCurrentFail.status, 'idle');
+  assert.equal(afterPriorCurrentFail.message, undefined);
+  assert.equal(afterPriorCurrentFail.lastCheckedAt, firstCheckedAt);
+
+  // Existing available/downloaded package is preserved when a later background check hits manifest 503.
+  winPriorCurrent.network.manifestResponse = response(signedManifest('0.1.6', { name: 'AgentSwitcher-Setup-0.1.6-x64.exe' }));
+  now += 61 * 60 * 1000;
+  winPriorCurrent.network.responses.push(response(release('0.1.6', true, ['AgentSwitcher-Setup-0.1.6-x64.exe'])));
+  assert.equal((await winPriorCurrent.updates.check(false)).status, 'available');
+  await completed(winPriorCurrent);
+  now += 25 * 60 * 60 * 1000;
+  winPriorCurrent.network.responses.push(response(release('0.1.7', true, ['AgentSwitcher-Setup-0.1.7-x64.exe'])));
+  winPriorCurrent.network.manifestResponse = new Response('', { status: 503 });
+  const keptDownloaded = await winPriorCurrent.updates.check(false);
+  assert.equal(keptDownloaded.status, 'downloaded');
+  assert.equal(keptDownloaded.release.version, '0.1.6');
+  assert.equal(keptDownloaded.message, undefined);
 });
