@@ -17,5 +17,5 @@
 ## 验证范围
 
 - **三平台完整包与增量包构建签名**：Apple Silicon DMG、Intel DMG、Windows x64 Setup EXE 及对应三端 `AgentSwitcher-Patch-0.1.7-*.zip` 增量包均经 GitHub Actions 原生打包与安装自检，并通过离线 Ed25519 私钥签发 6 份 `.signed.json` 清单与 `SHA256SUMS`（与 `0.1.5` / `0.1.6` 保持同一 Electron `44.11.1` 基座指纹 `runtimeId`）。Mac 应用采用 ad-hoc 签名（尚未接入 Apple 公证），Windows 安装程序未进行 Authenticode 签名。
-- **自动化回归与专项验证**：`npm run lint`、`npm run verify:release`（`400` 项 Node 单元/集成测试 + `13` 组 Electron 界面回归 + 官网静态构建）及云端双平台 CI（含 Windows 实机增量更新、异步预热与标准用户沙箱测试）全部通过。
+- **自动化回归与专项验证**：`npm run lint`、`npm run verify:release`（`401` 项 Node 单元/集成测试 + `13` 组 Electron 界面回归 + 官网静态构建）及云端双平台 CI（含 Windows 实机增量更新、异步预热与标准用户沙箱测试）全部通过。
 - **待独立补验项**：macOS 独立干净用户下两个真实账号往返核验及 Linux Secret Service 桌面环境仍待后续独立补验。

@@ -86,3 +86,16 @@ test('provider inspection never spreads file tokens or overwrites profile histor
   assert.equal(readCredentialFile(path.join(dir,'_meta.json'),'utf8'),before);
   assert.equal(readCredentialFile(path.join(dir,agent.authFiles[0]),'utf8'),credentials);
 });
+test('AntigravityAgent defers runtime probing, supports nativeEnabled override, and resets on recheck', () => {
+  let calls = 0, runtime = 'unknown';
+  const agent = new AntigravityAgent(() => { calls++; return runtime; }, undefined, () => ({ state: 'missing' }));
+  assert.equal(calls, 0);
+  assert.equal(agent.nativeEnabled, false);
+  agent.nativeEnabled = true;
+  assert.equal(agent.nativeEnabled, true);
+  agent.recheckCapabilities();
+  assert.equal(agent.nativeEnabled, false);
+  runtime = 'unified';
+  agent.recheckCapabilities();
+  assert.equal(agent.nativeEnabled, ['darwin', 'win32'].includes(process.platform));
+});

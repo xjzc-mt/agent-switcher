@@ -66,7 +66,7 @@ export class AntigravityAgent extends BaseAgent {
   readonly homeDir = path.join(os.homedir(), '.gemini');
   readonly authFiles = [agentMetadata.agy.credential];
   private generation?: AntigravityRuntime;
-  private readonly nativeOverride?: boolean;
+  private nativeOverride?: boolean;
   constructor(private readonly runtime: () => AntigravityRuntime = detectAntigravityRuntime, nativeEnabled?: boolean,
     private readonly cliStatus: (recheck?: boolean) => AntigravityCliStatus = antigravityCliStatus) {
     super();
@@ -78,15 +78,20 @@ export class AntigravityAgent extends BaseAgent {
   private get nativeEnabled(): boolean {
     return this.nativeOverride ?? this.supportsNativeStorage();
   }
+  private set nativeEnabled(value: boolean) {
+    this.nativeOverride = value;
+  }
   private supportsNativeStorage(): boolean {
     return ['darwin', 'win32'].includes(process.platform) && this.currentGeneration === 'unified';
   }
   recheckCapabilities(): void {
     this.generation = this.runtime();
+    this.nativeOverride = undefined;
     this.cliStatus(true);
   }
   async recheckCapabilitiesAsync(): Promise<void> {
     this.generation = this.runtime();
+    this.nativeOverride = undefined;
     if (this.cliStatus === antigravityCliStatus) await warmAntigravityCliStatus(true);
     else this.cliStatus(true);
   }
