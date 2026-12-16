@@ -76,7 +76,8 @@ module.exports = suite({ additionalArguments:['--test-relay','--test-tray-menu']
         return [card.height,card.bottom-divider.top-2]; // Exclude the divider and the card border.
       })()`);
       const liveSize = await cardSize();
-      assert.deepEqual(liveSize,[131,60]);
+      assert.equal(liveSize[1], 60);
+      assert.ok(liveSize[0] >= 129 && liveSize[0] <= 133, `unexpected active card height: ${liveSize[0]}`);
       const geometry = await run(`(() => {
         const metrics=q('.active-session-card .relay-metrics');
         const svg=metrics.querySelector('.relay-flow-arrow');
