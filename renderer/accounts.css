@@ -578,7 +578,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-v
 }
 .detail-title .account-name { min-width:0; overflow:hidden; }
 .detail-title strong { font-size:16px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.session-account-email { font-size:12px; color:var(--text-muted); display:block; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.session-account-email { font-size:12px; line-height:15px; color:var(--text-muted); display:block; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .current-plan { font-size:12px; font-weight:400; color:var(--text-muted); white-space:nowrap; }
 .current-plan small { font:inherit; }
 .current-quota { border-top:1px solid var(--border); padding-top:13px; display:flex; align-items:center; }
