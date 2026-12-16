@@ -24,6 +24,8 @@ export function credentialStateFromFiles(agentId: string, files: ReadonlyArray<r
   if (agentId === 'codex') {
     try {
       const auth = JSON.parse(files[0][1]!.toString());
+      // The client stores only the connection. Model preferences belong to the encrypted pool.
+      if (auth.auth_mode === 'ags_relay') return { revision: fingerprint(JSON.stringify(['ags_relay', auth.base_url, auth.api_key])) };
       const tokens = auth.tokens || {};
       const material = [auth.auth_mode || 'chatgpt', auth.OPENAI_API_KEY || null,
         tokens.account_id, tokens.id_token, tokens.access_token, tokens.refresh_token, tokens.email];

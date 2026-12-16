@@ -19,6 +19,7 @@
   <div class="add-account-tabs" role="tablist" aria-label="添加账号方式">
     <button type="button" role="tab" id="addTab-local" aria-controls="addPanel-local" data-add-tab="local">本地登录</button>
     <button type="button" role="tab" id="addTab-session" aria-controls="addPanel-session" data-add-tab="session">导入</button>
+    <button type="button" role="tab" id="addTab-relay" aria-controls="addPanel-relay" data-add-tab="relay" hidden>中转站</button>
   </div>
   <form id="addAccountForm">
     <p class="detail-note credential-update-target" id="credentialUpdateTarget" hidden></p>
@@ -68,6 +69,7 @@
       </div>
       <div id="backupPasswordField" hidden><input class="modal-input" id="backupPassword" type="password" autocomplete="current-password" aria-label="备份密码" placeholder="输入备份密码" /></div>
     </section>
+    <section id="addPanel-relay" role="tabpanel" aria-labelledby="addTab-relay" class="add-account-panel" hidden></section>
     <div id="addImportPreview" hidden></div>
     <div class="import-error" id="addAccountError" role="alert"></div>
     <div class="modal-footer">
@@ -154,6 +156,7 @@
 <script src="refresh-queue.js"></script>
 <script src="layout.js"></script>
 <script src="logos.js"></script>
+<script src="relay.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

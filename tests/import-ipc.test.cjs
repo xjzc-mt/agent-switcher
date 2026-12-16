@@ -1569,6 +1569,7 @@ test('AGS-0027: Desktop-only Antigravity without agy CLI updates existing cards 
   agyAgent.nativeEnabled = true;
   agyAgent.switchSupport = () => undefined;
   t.mock.method(agyAgent, 'cliStatus', () => ({ state: 'missing' }));
+  t.mock.method(native, 'sharedAntigravitySessions', async () => []);
 
   try {
     assert.equal(agyAgent.management().quota, false);
@@ -1741,6 +1742,7 @@ test('AGS-0027: updating active card while client runs never promotes an indepen
   agyAgent.nativeEnabled = true;
   agyAgent.switchSupport = () => undefined;
   t.mock.method(agyAgent, 'cliStatus', () => ({ state: 'missing' }));
+  t.mock.method(native, 'sharedAntigravitySessions', async () => []);
 
   try {
     // 1. Desktop-only Antigravity: empty pool -> import A -> live holds otherLogin -> switch to A with saveUnmanaged -> creates backup-*.
@@ -1842,6 +1844,7 @@ test('AGS-0027: switching B -> A clears pendingLiveRevision so natural renewal p
   agyAgent.nativeEnabled = true;
   agyAgent.switchSupport = () => undefined;
   t.mock.method(agyAgent, 'cliStatus', () => ({ state: 'missing' }));
+  t.mock.method(native, 'sharedAntigravitySessions', async () => []);
 
   try {
     // 1. P1 on Desktop-only Antigravity: A(day10) active -> import A(day20) while running -> switch A->B->A -> natural renewal to day23 -> switch A->B->A must keep day23.
@@ -2049,6 +2052,24 @@ test('cleanup IPC copies only a generic instruction without inspecting or changi
   assert.match(copiedText, /不能作为删除依据/);
   assert.doesNotMatch(copiedText, /fixture-key|example\.test/);
   assert.deepEqual(store.listProfiles('codex'), before);
+});
+
+test('refresh IPC omits local relay scans and records each explicit probe exactly once', async t => {
+  const diagnostics = require('../dist/diagnostics');
+  const server = require('node:http').createServer((_req,res) => res.end('["ipc-model"]')).listen(0,'127.0.0.1');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  await require('node:events').once(server,'listening');
+  const draft = {name:'IPC-relay',base_url:'http://127.0.0.1:' + server.address().port,api_key:'ipc-private'};
+  assert.equal((await invoke('add-relay',draft)).profile,draft.name);
+  diagnostics.initializeDiagnostics(path.join(root,'relay-logs'),'0.1.7');
+  const refresh = source => invoke('refresh-account','codex',draft.name,true,source);
+  for (const source of ['automatic','on-open']) assert.ok((await refresh(source)).relay);
+  assert.deepEqual(diagnostics.exportDiagnostics().operations,[]);
+  for (const source of ['manual','tray']) assert.ok((await refresh(source)).relay.latencyMs);
+  assert.ok((await invoke('probe-relay',draft)).ok);
+  const report = diagnostics.exportDiagnostics();
+  assert.deepEqual(report.operations.map(r => [r.trigger,r.result]),[['manual','ok'],['tray','ok'],['manual','ok']]);
+  assert.doesNotMatch(JSON.stringify(report),/127\.0\.0\.1|https?:|ipc-private|ipc-model|IPC-relay/);
 });
 
 test('project IPC always opens the fixed project URL and obsolete actions are absent', async () => {

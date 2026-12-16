@@ -139,6 +139,7 @@ const ICON_PATHS = {
   grid: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
   rows: 'M3 5h18M3 12h18M3 19h18',
   warning: 'M12 8v5m0 3h.01M10.3 3.8 2.4 17.5A2 2 0 0 0 4.1 20h15.8a2 2 0 0 0 1.7-2.5L13.7 3.8a2 2 0 0 0-3.4 0Z',
+  eye: 'M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
   edit: 'm15 5 4 4M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15z',
   check: 'm6 12 4 4 8-8',
   close: 'm6 6 12 12M6 18 18 6',
@@ -299,8 +300,9 @@ function renderCurrentSectionHtml(agent, current, status, statusTip) {
   if (!hasQuota(agent)) return renderProviderCurrent(agent,current,status);
   if (!current && status.available) current = { name: '', meta: {label:'当前登录（未保存）'}, unsaved:true };
   if (current) {
-    const account = status.account || current.meta?.email || '未检测到登录账号';
-    const title = current.meta?.label || current.name || agent.label;
+    const relay = status.relay;
+    const account = relay?.host || status.account || current.meta?.email || '未检测到登录账号';
+    const title = current.unsaved && relay ? relay.name || relay.host : current.meta?.label || current.name || agent.label;
     const problem = status.state === 'error' && !credentialsExpired(status);
     const problemTip = problem ? (status.extra ? (windows(status).length ? `${status.extra}（当前显示上次额度）` : status.extra) : (statusTip || '暂时无法查询额度，请稍后重试')) : '';
     const activeChecked = exportSelection.has(profileKey(agent.id, current.name));
@@ -309,10 +311,10 @@ function renderCurrentSectionHtml(agent, current, status, statusTip) {
       <section class="current-section"><div class="section-caption">当前使用</div>
       <article class="active-session-card ${selecting && !current.unsaved ? 'selectable' : ''} ${selecting && activeChecked ? 'is-selected' : ''}" data-account-context data-agent="${agent.id}" data-profile="${escapeHTML(current.name)}" tabindex="0" ${selecting && !current.unsaved ? `data-action="toggleExport" role="button" aria-pressed="${activeChecked}"` : 'aria-haspopup="dialog" aria-keyshortcuts="Enter Shift+F10"'} aria-label="当前使用账号 ${escapeHTML(title)}">
         <div class="session-card-header">
-          <div class="session-meta-group"><div class="platform-logo-big">${agentLogo(agent.id, 'current')}</div><div class="session-title-group"><div class="detail-title"><strong class="account-name" data-tooltip-overflow data-tooltip="${escapeHTML(title)}">${escapeHTML(title)}</strong>${status.plan ? planLabel(status,'current-plan') : ''}${expiryPill(sub.cardBadge,sub.detailDate)}${problem ? `<span class="pill-badge pill-query-error" data-tooltip-instant data-tooltip="${escapeHTML(problemTip)}">${escapeHTML(AccountPolicy.errorLabel(status) || stateLabels[status.state])}</span>` : ''}</div><div class="session-account-line"><span class="session-account-email" data-tooltip-overflow data-tooltip="${escapeHTML(account)}">${escapeHTML(account)}</span></div></div></div>
-          ${creditBadge(status,true)}<div class="detail-header-actions">${resetTicket(agent,current,status)}${current.unsaved ? button('openSaveModal', '保存当前账号', agent.id) : selecting ? `<span class="selection-check ${activeChecked ? 'checked' : ''}" aria-hidden="true">${activeChecked ? '✓' : ''}</span>` : `${canUpdateCredentials(current, status) ? button('openCredentialUpdate', '更新', agent.id, current.name) : !status.available ? button('reloginAccount', '登录', agent.id, current.name) : ''}${['codex', 'agy'].includes(agent.id) ? button('handleRestartClient', `${icon('restart')} 重启客户端`, agent.id, undefined, 'btn btn-sm btn-restart-client') : ''}`}</div>
+          <div class="session-meta-group"><div class="platform-logo-big">${agentLogo(agent.id, 'current')}</div><div class="session-title-group"><div class="detail-title"><strong class="account-name" data-tooltip-overflow data-tooltip="${escapeHTML(title)}">${escapeHTML(title)}</strong>${relay ? relayBadge(current.unsaved) : (status.plan ? planLabel(status,'current-plan') : '') + expiryPill(sub.cardBadge,sub.detailDate)}${problem ? `<span class="pill-badge pill-query-error" data-tooltip-instant data-tooltip="${escapeHTML(problemTip)}">${escapeHTML(AccountPolicy.errorLabel(status) || stateLabels[status.state])}</span>` : ''}</div><div class="session-account-line"><span class="session-account-email ${relay?'relay-mono':''}" ${relay?'':'data-tooltip-overflow'} data-tooltip="${escapeHTML(relay?.baseUrl || account)}">${escapeHTML(account)}</span></div></div></div>
+          ${creditBadge(status,true)}<div class="detail-header-actions">${resetTicket(agent,current,status)}${current.unsaved && !relay ? button('openSaveModal', '保存当前账号', agent.id) : selecting ? `<span class="selection-check ${activeChecked ? 'checked' : ''}" aria-hidden="true">${activeChecked ? '✓' : ''}</span>` : `${canUpdateCredentials(current, status) ? button('openCredentialUpdate', '更新', agent.id, current.name) : !status.available ? button('reloginAccount', '登录', agent.id, current.name) : ''}${['codex', 'agy'].includes(agent.id) ? button('handleRestartClient', `${icon('restart')} 重启客户端`, agent.id, undefined, 'btn btn-sm btn-restart-client') : ''}`}</div>
         </div>
-        <div class="current-quota">${quotaCells(status, agent.id, true)}</div>
+        <div class="current-quota">${relay ? relayMetrics(relay) : quotaCells(status, agent.id, true)}</div>
       </article></section>`;
   }
   const loginError = status.state === 'error' && status.extra;
@@ -332,7 +334,7 @@ function renderEmptyWorkbench(agent, status) {
   const loginText = agent.management?.loginLabel || (isAgy ? '登录 Antigravity 账号' : '通过官方浏览器登录');
   const cliNotice = !hasQuota(agent) ? providerNotice(agent.management) : '';
   const emblem = `<div class="empty-icon-wrap">${agentLogo(agent.id, 'current')}<span class="empty-gate-badge" aria-hidden="true"><img src="../assets/gate-mark.png" width="14" height="14" alt=""></span></div>`;
-  const trustBar = `<div class="empty-trust-bar"><span class="empty-trust-item">${icon('shield')} 零自建后端</span><span>·</span><span>本机 AES-256-GCM 加密</span><span>·</span><span>仅放行官方域名</span></div>`;
+  const trustBar = `<div class="empty-trust-bar"><span class="empty-trust-item">${icon('shield')} 零自建后端</span><span>·</span><span>本机 AES-256-GCM 加密</span><span>·</span><span>${isAgy?'仅放行官方域名':'中转站仅手动测速'}</span></div>`;
   if (detected) {
     const account = status.account || '当前客户端账号';
     const plan = knownPlan(status) ? planLabel(status, 'empty-detected-plan', agent.id) : '';
@@ -372,7 +374,7 @@ function renderWorkbench() {
   const allSelected = agent.profiles.length > 0 && agent.profiles.every(p => exportSelection.has(profileKey(agent.id, p.name)));
   $('btnRefresh').hidden = !hasQuota(agent) && !!agent.management?.cliStatus;
   $('btnRefresh').title = hasQuota(agent)?`刷新全部 ${agent.label} 账号额度；右键账号可在详情中单独刷新`:'刷新账号列表';
-  if (!agent.profiles.length && !(status.state === 'error' && status.extra) && (hasQuota(agent) || canSaveLocal(agent) || hasIsolatedLogin(agent.id))) {
+  if (!agent.profiles.length && !status.relay && !(status.state === 'error' && status.extra) && (hasQuota(agent) || canSaveLocal(agent) || hasIsolatedLogin(agent.id))) {
     container.innerHTML = renderEmptyWorkbench(agent, status);
     syncRefreshUi();
     return;
@@ -428,6 +430,12 @@ function trayAccount(agent, profile, positions, freshRows) {
     nickname = nickname && !nickname.includes('@') ? `${nickname} · ${privacyLabel}` : privacyLabel;
   }
   const groupInfo = AccountPolicy.planInfo(status, agent.id);
+  if (status?.relay) {
+    const { used, input, output, cache, cacheTone, value, host, totalTokens,
+      throughput, throughputCompact, tpsTone, latencyMs, probeError, detail } = status.relay;
+    return { name:profile.name, label:nickname, group:groupInfo.label, plan:'中转', windows:[], weeklyPro:false, expired:false,
+      relay:{ used, input, output, cache, cacheTone, value, host, totalTokens, throughput, throughputCompact, tpsTone, latencyMs, probeError, detail } };
+  }
   const plan = knownPlan(status) && groupInfo.label;
   const slots = hasQuota(agent) && !expired ? AccountPolicy.quotaSlots(status, agent.id) : [];
   const sub = !expired ? profileSubscription(agent, profile) : undefined;
@@ -473,13 +481,13 @@ function syncTray(rebuild = false, cacheChanged = false) {
       const unmanaged = !active && agent.status.available && canSaveLocal(agent);
       const unavailable = !active && !unmanaged && agent.status.state !== 'signed-out' ? '登录状态未确认' : undefined;
       return { id, current: active && trayAccount(agent, active, positions, freshTrayRows), unmanaged, unavailable, canRefresh:hasQuota(agent),
-        alternates, total:pool.length, hasTargets: hasQuota(agent) && refreshTargets(agent, pool).length > 0 };
+        alternates, total:pool.length, hasTargets: hasQuota(agent) && refreshTargets(agent, 'tray', pool).length > 0 };
     });
   }
   if (!trayGroups) return;
   let busyChanged = false;
   for (const group of trayGroups) {
-    const refreshing = [...refreshQueue.jobs.values()].some(job => job.payload.id === group.id);
+    const refreshing = [...refreshQueue.jobs.values()].some(job => job.payload.id === group.id && !job.payload.localScan);
     const bulkRefreshing = !!refreshBatches.get(group.id)?.manual.size;
     busyChanged ||= group.refreshing !== refreshing || group.bulkRefreshing !== bulkRefreshing;
     Object.assign(group, { refreshing, bulkRefreshing });
@@ -548,15 +556,17 @@ function invalidCredentialLabel(status) {
 }
 function renderCardHTML(agent, p, invalid = false) {
   const status = profileStatus(agent, p);
-  const email = p.meta.email || status?.account || '账号信息未识别';
+  const relay = status?.relay;
+  const email = relay?.host || p.meta.email || status?.account || '账号信息未识别';
   const checked = exportSelection.has(profileKey(agent.id, p.name));
   const info=AccountPolicy.planInfo(status,agent.id);
   const needsLogin=canUpdateCredentials(p, status);
-  const sub=invalid?undefined:profileSubscription(agent, p);
+  const sub=invalid||relay?undefined:profileSubscription(agent, p);
   const badge=expiryPill(sub?.cardBadge, sub?.detailDate);
   if (!hasQuota(agent)) return `<article class="account-card credential-card ${selecting?'selectable':''} ${selecting&&checked?'is-selected':''}" role="listitem" data-account-context data-agent="${agent.id}" data-profile="${escapeHTML(p.name)}" ${selecting?'data-action="toggleExport"':'tabindex="0" aria-haspopup="dialog" aria-keyshortcuts="Enter Shift+F10"'} aria-label="${escapeHTML(p.meta.label||p.name)}"><div class="account-summary"><div class="account-title-row"><strong class="account-main-name" data-tooltip-overflow data-tooltip="${escapeHTML(p.meta.label||p.name)}">${escapeHTML(p.meta.label||p.name)}</strong>${accountLayout==='rows'?badge:''}${knownPlan(status)?planLabel(status,'plan-tier',agent.id):''}</div><div class="account-secondary">${accountLayout==='cards'?badge:''}<span class="account-email-sub" data-tooltip-overflow data-tooltip="${escapeHTML(email)}">${escapeHTML(email)}</span></div></div><div class="card-actions">${selecting?`<input type="checkbox" class="account-select" data-action="toggleExport" data-agent="${agent.id}" data-profile="${escapeHTML(p.name)}" ${checked?'checked':''} aria-label="选择 ${escapeHTML(p.name)}">`:agent.switchUnsupported?'':button('handleSwitchProfile','切换',agent.id,p.name,'btn btn-brand-soft btn-switch',needsLogin||status?.available===false)}</div></article>`;
   let resources;
-  if (invalid) {
+  if (relay) resources = relayCompact(relay, accountLayout === 'rows');
+  else if (invalid) {
     const label = invalidCredentialLabel(status);
     const detail = status.extra || (needsLogin ? '请更新此账号的凭据' : label);
     const plan = info.key && !['unknown', '未识别套餐'].includes(info.key) ? planLabel(status,'plan-tier',agent.id,true) : '';
@@ -564,9 +574,9 @@ function renderCardHTML(agent, p, invalid = false) {
   } else {
     resources = quotaCells(status, agent.id, false, accountLayout==='rows') + (accountLayout==='rows' ? creditBadge(status) : '');
   }
-  return `<article class="account-card ${selecting ? 'selectable' : ''} ${selecting && checked ? 'is-selected' : ''}" role="listitem" data-account-context data-agent="${agent.id}" data-profile="${escapeHTML(p.name)}" ${selecting?'data-action="toggleExport"':'tabindex="0" aria-haspopup="dialog" aria-keyshortcuts="Enter Shift+F10"'} aria-label="${escapeHTML(p.meta.label||p.name)}">
-    <div class="account-summary"><div class="account-title-row"><strong class="account-main-name" ${accountLayout==='cards'?'data-tooltip-overflow':''} data-tooltip="${escapeHTML((p.meta.label||p.name)+' · '+email)}">${escapeHTML(p.meta.label || p.name)}</strong>${accountLayout==='rows'?badge:''}${invalid?'':queryWarning(status)}</div>
-    <div class="account-secondary">${!invalid&&accountLayout==='cards'&&info.tier?planLabel(status,'plan-tier'):''}${accountLayout==='cards'?badge:''}<span class="account-email-sub" data-tooltip-overflow data-tooltip="${escapeHTML(email)}">${escapeHTML(email)}</span></div></div>
+  return `<article class="account-card ${relay?'relay-card':''} ${selecting ? 'selectable' : ''} ${selecting && checked ? 'is-selected' : ''}" role="listitem" data-account-context data-agent="${agent.id}" data-profile="${escapeHTML(p.name)}" ${selecting?'data-action="toggleExport"':'tabindex="0" aria-haspopup="dialog" aria-keyshortcuts="Enter Shift+F10"'} aria-label="${escapeHTML(p.meta.label||p.name)}">
+    <div class="account-summary"><div class="account-title-row"><strong class="account-main-name" ${accountLayout==='cards'?'data-tooltip-overflow':''} data-tooltip="${escapeHTML((p.meta.label||p.name)+' · '+(relay?.baseUrl||email))}">${escapeHTML(p.meta.label || p.name)}</strong>${accountLayout==='rows'?badge:''}${invalid?'':queryWarning(status)}</div>
+    <div class="account-secondary">${!invalid&&accountLayout==='cards'&&info.tier?planLabel(status,'plan-tier'):''}${accountLayout==='cards'?badge:''}<span class="account-email-sub" ${relay?'':'data-tooltip-overflow'} data-tooltip="${escapeHTML(relay?.baseUrl || email)}">${escapeHTML(email)}</span></div></div>
     <div class="card-actions">${!selecting&&!invalid?resetTicket(agent,p,status):''}${selecting ? `<input type="checkbox" class="account-select" data-action="toggleExport" data-agent="${agent.id}" data-profile="${escapeHTML(p.name)}" ${checked ? 'checked' : ''} aria-label="选择 ${escapeHTML(p.name)}">` : button(needsLogin?'openCredentialUpdate':'handleSwitchProfile', needsLogin?'更新':'切换', agent.id, p.name, 'btn btn-brand-soft btn-switch', !needsLogin&&(invalid||!!agent.switchUnsupported)).replace('<button ', `<button title="${escapeHTML(needsLogin?'更新此账号的登录凭据':invalid?'当前凭据不可用':agent.switchUnsupported || '切换到此账号')}" aria-label="${needsLogin?'更新凭据':'切换到'} ${escapeHTML(p.name)}" `)}</div>
     <div class="card-resources">${resources}</div>${!invalid&&accountLayout==='cards'?creditCorner(status):''}</article>`;
 }
@@ -607,16 +617,16 @@ function moveAccountGroup(id, _profile, target) {
 function sizeAccountRows(grid, agent, groups, pool, states) {
   if (accountLayout !== 'rows') return;
   const values = [...groups.values()];
-  grid.style.setProperty('--window-count', Math.max(1, ...values.map(g => g.pro ? 2 : g.windowCount)));
+  grid.style.setProperty('--window-count', Math.max(1, ...values.map(g => g.pro || g.info.key === '__relay__' ? 2 : g.windowCount)));
   grid.style.setProperty('--first-label-space', values.some(g => !g.shared || g.pro && g.windowCount > 1) ? '28px' : '0px');
   grid.style.setProperty('--other-label-space', values.some(g => !g.pro && !g.shared) ? '28px' : '0px');
-  grid.style.setProperty('--actions-width', states.some(status => resetTicket(agent, null, status)) ? '84px' : '48px');
+  grid.style.setProperty('--actions-width', states.some(status => resetTicket(agent, null, status)) ? '84px' : groups.has('__relay__') ? '52px' : '48px');
   const name = grid.querySelector('.account-main-name'), style = getComputedStyle(name || grid);
   const measure = document.createElement('canvas').getContext('2d');
   measure.font = name ? style.font : `600 13px ${style.fontFamily}`;
   const width = Math.ceil(Math.max(measure.measureText('账号名称测试').width, ...pool.map(p => {
     const sub = profileSubscription(agent, p);
-    return measure.measureText(p.meta.label || p.name).width + (sub.cardBadge ? 52 : 0);
+    return measure.measureText(p.meta.label || p.name).width + (profileStatus(agent,p)?.relay ? 158 : sub.cardBadge ? 52 : 0);
   })));
   const warningSpace = states.some(status => queryWarning(status)) ? 19 : 0;
   grid.style.setProperty('--name-width', `${width + warningSpace}px`);
@@ -628,7 +638,7 @@ function renderCards() {
   const pool = sortedProfiles(agent);
   const query = filter.trim().toLowerCase();
   const matches = (p, plan, state = '') => !query ||
-    [p.name, p.meta.email, p.meta.label, plan.label, plan.tier, state].join(' ').toLowerCase().includes(query);
+    [p.name, p.meta.email, p.meta.label, p.meta.snapshot?.relay?.host, plan.label, plan.tier, state].join(' ').toLowerCase().includes(query);
   if (!hasQuota(agent)) {
     const profiles = pool.filter(p => matches(p, AccountPolicy.planInfo(profileStatus(agent,p), agent.id)));
     grid.innerHTML=profiles.length?`<div class="account-plan-group credential-group"><div class="accounts-grid" role="list">${profiles.map(p=>renderCardHTML(agent,p)).join('')}</div></div>`:`<div class="empty-accounts-box"><div>${filter?'没有符合条件的账号':'暂无已保存账号'}</div><div class="empty-accounts-sub">${filter?'试试其他关键词':'可导入已有的文件凭据或账号备份'}</div></div>`;
@@ -665,7 +675,8 @@ function renderCards() {
     const collapsed = !searching && saved.collapsed.includes(group.info.key);
     const isInvalidGroup = group.info === invalidGroup;
     const now = Date.now();
-    const pending = collapsed && !isInvalidGroup ? group.profiles.filter(p => !AccountPolicy.quotaConfirmed(profileStatus(agent,p), now, agent.id)).length : 0;
+    const relayGroup = family === '__relay__';
+    const pending = collapsed && !isInvalidGroup && !relayGroup ? group.profiles.filter(p => !AccountPolicy.quotaConfirmed(profileStatus(agent,p), now, agent.id)).length : 0;
     const warning = `${pending} 个额度待确认`;
     const groupId = `account-group-${index}`;
     const moves = selecting && !isInvalidGroup ? `<div class="account-group-actions">${[-1, 1].map(direction => {
@@ -673,10 +684,10 @@ function renderCards() {
       const disabled = searching || index + direction < 0 || index + direction >= movableCount;
       return `<button type="button" data-action="moveAccountGroup" data-family="${family}" data-direction="${direction}" aria-label="${text}" data-tooltip="${searching ? '清空搜索后调整顺序' : text}" ${disabled ? 'disabled' : ''}>${icon(direction < 0 ? 'up' : 'down')}</button>`;
     }).join('')}</div>` : '';
-    const columnHeads = pro ? `<span>${shared && windowCount === 1 && ws.length ? escapeHTML(quotaWindowLabel(ws[0]))+' 剩余' : '周期额度 · 剩余'}</span><span>档位</span>` : shared && ws.length ? ws.map(w=>`<span${agent.id==='agy'?' data-tooltip="Gemini 剩余额度"':''}>${escapeHTML(quotaWindowLabel(w))} 剩余</span>`).join('') : '<span class="row-window-label">周期额度 · 剩余</span>';
+    const columnHeads = relayGroup ? '<span>吞吐</span><span>缓存</span><span>已用</span>' : pro ? `<span>${shared && windowCount === 1 && ws.length ? escapeHTML(quotaWindowLabel(ws[0]))+' 剩余' : '周期额度 · 剩余'}</span><span>档位</span>` : shared && ws.length ? ws.map(w=>`<span${agent.id==='agy'?' data-tooltip="Gemini 剩余额度"':''}>${escapeHTML(quotaWindowLabel(w))} 剩余</span>`).join('') : '<span class="row-window-label">周期额度 · 剩余</span>';
     return `<section class="account-plan-group ${shared?'shared-windows':'mixed-windows'} ${pro&&windowCount>1?'pro-multi':''} ${collapsed?'is-collapsed':''}" data-family="${family}"><div class="account-group-head">
       <h4><button type="button" class="account-group-toggle" data-action="toggleAccountGroup" data-family="${family}" aria-expanded="${!collapsed}" aria-controls="${groupId}" ${searching?'disabled':''}>${icon('chevron')}<span class="account-group-name" data-tooltip-overflow data-tooltip="${label}">${label}</span><span class="group-count">${group.profiles.length}</span></button>${pending ? `<button type="button" class="account-group-alert" data-action="toggleAccountGroup" data-family="${family}" aria-label="${label}：${warning}，展开查看" data-tooltip="${warning}">${icon('warning')}<span>${pending}</span></button>` : ''}</h4>
-      ${accountLayout==='rows'?`<div class="row-column-head"><div class="row-window-head">${isInvalidGroup?'凭据状态':columnHeads}</div>${!isInvalidGroup&&summary?'<span class="row-model-head" data-tooltip="Claude / GPT 剩余额度">Claude / GPT</span>':''}${!isInvalidGroup&&credits?'<span class="row-credit-head">Credits</span>':''}</div>${moves||'<span class="row-action-head">操作</span>'}`:moves}</div><div class="accounts-grid" id="${groupId}" role="list" ${collapsed?'hidden':''}>${group.profiles.map(p=>renderCardHTML(agent,p,isInvalidGroup)).join('')}</div></section>`;
+      ${accountLayout==='rows'?`<div class="row-column-head"><div class="row-window-head">${isInvalidGroup?'凭据状态':columnHeads}</div>${!isInvalidGroup&&summary?'<span class="row-model-head" data-tooltip="Claude / GPT 剩余额度">Claude / GPT</span>':''}${!isInvalidGroup&&!relayGroup&&credits?'<span class="row-credit-head">Credits</span>':''}</div>${moves||'<span class="row-action-head">操作</span>'}`:moves}</div><div class="accounts-grid" id="${groupId}" role="list" ${collapsed?'hidden':''}>${group.profiles.map(p=>renderCardHTML(agent,p,isInvalidGroup)).join('')}</div></section>`;
   }).join('') : `<div class="empty-accounts-box"><div>${filter?'没有符合条件的账号':'暂无备用账号'}</div><div class="empty-accounts-sub">${filter?'试试其他关键词':'点击「+ 添加账号」录入其他账号'}</div></div>`;
   sizeAccountRows(grid, agent, groups, pool, quotaStates);
   syncRefreshUi();
@@ -871,7 +882,7 @@ function accountDetailActions(id,p,status,dialog) {
   if(dialog?.hasAttribute('data-delete-confirm')) {
     const preview=dialog.deletePreview;
     const scope=preview?'仅移除此账号的本机备份。':'正在核对删除范围…';
-    const logout=preview?.current?`<label class="delete-logout-choice"><input type="checkbox" data-delete-logout ${dialog.deleteLogout?'checked':''} ${preview.logoutUnsupported?'disabled':''}>同时退出当前客户端登录</label>${preview.logoutUnsupported?`<span>${escapeHTML(preview.logoutUnsupported)}</span>`:''}`:'';
+    const logout=preview?.current?`<label class="delete-logout-choice"><input type="checkbox" data-delete-logout ${dialog.deleteLogout?'checked':''} ${preview.logoutUnsupported?'disabled':''}>${status?.relay?'同时清除当前客户端中转配置':'同时退出当前客户端登录'}</label>${preview.logoutUnsupported?`<span>${escapeHTML(preview.logoutUnsupported)}</span>`:''}`:'';
     return `<div class="detail-delete-confirm" role="group" aria-label="删除账号确认"><p>从 AGS 移除「${escapeHTML(p.meta.label||p.name)}」？</p><span>${dialog.dataset.deleteError&&!preview?'未能取得删除范围，请重新核对。':scope}</span>${logout}<span class="delete-retained">${dialog.deleteLogout?'客户端历史记录和项目文件将保留。':'客户端登录、历史记录和项目文件将保留。'}</span>${dialog.dataset.deleteError?`<p class="detail-delete-error" role="alert">${escapeHTML(dialog.dataset.deleteError)}</p>`:''}<div class="detail-actions">${button('cancelDeleteProfile','取消',id,name)}${dialog.dataset.deleteError?button('handleDeleteProfile','重新核对',id,name):''}${button('confirmDeleteProfile',dialog.deleteLogout?'退出并移除':'从 AGS 移除',id,name,'btn btn-danger',!preview)}</div></div>`;
   }
   const update = canUpdateCredentials(p, status) ? button('openCredentialUpdate', '更新凭据', id, name, 'btn btn-sm btn-brand-soft') : '';
@@ -911,6 +922,7 @@ function accountExpiryRow(id,p,agent,dialog) {
 }
 function accountDetailsContent(id,name,dialog) {
   const {agent,p,status}=detailAccount(id,name);if(!p)return '<p class="detail-note">此账号已移除。</p>';
+  if (status?.relay) return relayDetails(status.relay, p, dialog) + accountDetailActions(id,p,status,dialog);
   const savedPlan=knownPlan(status);
   const plan=savedPlan?(id==='agy'?escapeHTML(savedPlan):planLabel(status,'',id)):'未取得';
   const expiry=accountExpiryRow(id,p,agent,dialog);
@@ -922,12 +934,18 @@ function accountDetailsContent(id,name,dialog) {
 function updateAccountDetails() {
   document.querySelectorAll('dialog[data-account-details]:not([data-closing])').forEach(dialog=>{
     if(dialog.hasAttribute('data-deleting')||dialog.hasAttribute('data-saving-expiry'))return;
+    const relayEdit = dialog.querySelector('.relay-edit');
+    const relayField = dialog.querySelector('.relay-search');
+    const refocus = document.activeElement === relayField || relayEdit?.contains(document.activeElement) ? document.activeElement : null;
     const expiryInput=dialog.querySelector('.account-expiry-input');
     const focusExpiryInput=dialog.contains(document.activeElement)&&document.activeElement===expiryInput;
     const focusAction=dialog.contains(document.activeElement)?document.activeElement.dataset.action:null;
     const focusLogout=dialog.contains(document.activeElement)&&document.activeElement.matches('[data-delete-logout]');
     dialog.querySelector('.account-dialog-body').innerHTML=accountDetailsContent(dialog.dataset.agent,dialog.dataset.profile,dialog);
     // A partially entered native date has an empty .value. Keep its edit state across status updates.
+    if(relayEdit)dialog.querySelector('.relay-edit')?.replaceWith(relayEdit);
+    if(relayField && dialog.relayExpanded) dialog.querySelector('.relay-search')?.replaceWith(relayField);
+    refocus?.focus({preventScroll:true});
     if(expiryInput)dialog.querySelector('.account-expiry-input')?.replaceWith(expiryInput);
     if(focusExpiryInput)expiryInput.focus({preventScroll:true});
     else if(focusAction)[...dialog.querySelectorAll('[data-action]')].find(el=>el.dataset.action===focusAction)?.focus({preventScroll:true});
@@ -936,11 +954,12 @@ function updateAccountDetails() {
   syncRefreshUi();
 }
 function openAccountDetails(id,name,trigger) {
-  const {p}=detailAccount(id,name);if(!p)return;
+  const {p,status}=detailAccount(id,name);if(!p)return;
   const dialog=accountDialog(id,name,p.meta.label||p.name,accountDetailsContent(id,name),trigger);
   dialog.dataset.accountDetails='';dialog.dataset.agent=id;dialog.dataset.profile=name||'';
   if(!p.unsaved) {
     installAccountNameEditor(dialog);
+    if(status?.relay) dialog.querySelector('.account-name-display').insertAdjacentHTML('beforeend',relayBadge());
     dialog.addEventListener('keydown',event=>{if(event.key==='Escape'&&dialog.hasAttribute('data-editing-expiry')){event.preventDefault();event.stopPropagation();cancelProfileExpiry(dialog.dataset.agent,dialog.dataset.profile,dialog);}});
     dialog.addEventListener('cancel',event=>{if(dialog.hasAttribute('data-editing-expiry')){event.preventDefault();event.stopImmediatePropagation();cancelProfileExpiry(dialog.dataset.agent,dialog.dataset.profile,dialog);}},{capture:true});
   }
@@ -1031,17 +1050,22 @@ function refreshKey(id, profile) {
   const agent=agentsData.find(a=>a.id===id);
   return JSON.stringify([id, profile || agent?.profiles.find(p=>p.isActive)?.name || null]);
 }
-function refreshTargets(agent, pool = sortedProfiles(agent)) {
+function probesRelay(source) {
+  return source === 'manual' || source === 'tray';
+}
+function refreshTargets(agent, source = 'automatic', pool = sortedProfiles(agent)) {
   const active = agent.profiles.find(p => p.isActive);
   const targets = [];
   const add = (profile, live, record) => {
     const saved = profile?.meta.snapshot;
     const status = live ? agent.status : saved;
-    if (saved?.available === false || ['signed-out','unsupported'].includes(status?.state) || credentialsExpired(status)) return;
+    const localScan = !!status?.relay && !probesRelay(source);
+    if (localScan && !live) return;
+    if ((!localScan && status?.relay?.needsKey) || saved?.available === false || ['signed-out','unsupported'].includes(status?.state) || credentialsExpired(status)) return;
     const key = JSON.stringify([agent.id, profile?.name || null]);
     const failed = refreshFailedAt.get(key);
     const retryAt = failed === undefined ? 0 : failed + agent.refreshPeriods[live ? 'live' : 'spare'];
-    targets.push({key, id:agent.id, profile:profile?.name, live,
+    targets.push({key, id:agent.id, profile:profile?.name, live, localScan,
       deadline:Math.max(record.refreshAt ?? 0, retryAt), hotRefreshAt:Math.max(record.hotRefreshAt ?? Infinity, retryAt),
       switchable:!agent.switchUnsupported && !canUpdateCredentials(profile, status)});
   };
@@ -1054,10 +1078,10 @@ function syncRefreshUi() {
   const supportsQuota = hasQuota(agentsData.find(a=>a.id===currentTab));
   const batch = supportsQuota && refreshBatches.get(currentTab);
   const manual = batch?.manual?.size;
-  $('refreshIcon')?.classList.toggle('spin',!!batch);
+  $('refreshIcon')?.classList.toggle('spin',!!batch?.showProgress);
   if($('btnRefresh')){
     $('btnRefresh').disabled = !!manual;
-    $('btnRefresh').setAttribute('aria-busy',String(!!batch));
+    $('btnRefresh').setAttribute('aria-busy',String(!!batch?.showProgress));
     $('refreshLabel').textContent = !supportsQuota ? '刷新' : manual ? `刷新中 ${batch.completed}/${batch.requests.size}` : '刷新全部';
   }
   document.querySelectorAll('[data-refresh-account]').forEach(el=>{
@@ -1069,11 +1093,20 @@ function syncRefreshUi() {
     el.setAttribute('aria-label',label);el.dataset.tooltip=label;
     el.querySelector('svg')?.classList.toggle('spin',job?.state==='running');
   });
+  document.querySelectorAll('[data-action=refreshRelay]').forEach(button => {
+    const {profile} = button.closest('[data-account-details]').dataset;
+    setRelayProbeBusy(button, !!refreshQueue.get(requestKey('codex', profile, 'manual')));
+  });
   scheduleQuotaRefresh();
 }
 function canAutoRefresh(payload) {
   if (!quotaInitialized || quotaPaused) return false;
-  if (payload) return accountRefreshInterval(payload.id, payload.profile) !== 'manual';
+  if (payload) {
+    // A queued scan can lose its live slot while another account is switching in.
+    const {p,status} = detailAccount(payload.id, payload.profile);
+    if (payload.profile && status?.relay && !p?.isActive) return false;
+    return accountRefreshInterval(payload.id, payload.profile) !== 'manual';
+  }
   return settings.liveRefreshInterval !== 'manual' || settings.spareRefreshInterval !== 'manual';
 }
 const refreshQueue = new AccountRefreshQueue({
@@ -1118,9 +1151,15 @@ const refreshQueue = new AccountRefreshQueue({
     }
   },
 });
+// A running local scan must not consume a later explicit request to contact a relay.
+function requestKey(id,profile,source) {
+  const key = refreshKey(id,profile);
+  return probesRelay(source) && detailAccount(id,profile).status?.relay ? key + ':probe' : key;
+}
 function requestRefresh(id,profile,force,priority,source = 'automatic') {
   const resolved=profile||agentsData.find(a=>a.id===id)?.profiles.find(p=>p.isActive)?.name;
-  return refreshQueue.request(refreshKey(id,resolved),{id,profile:resolved,source},{force,priority,automatic:source === 'automatic' || source === 'on-open'});
+  const localScan = !probesRelay(source) && !!detailAccount(id,resolved).status?.relay;
+  return refreshQueue.request(requestKey(id,resolved,source),{id,profile:resolved,source,localScan},{force,priority,automatic:source === 'automatic' || source === 'on-open'});
 }
 async function refreshSelected(id = currentTab, profile, force = true, trigger, source = 'detail') {
   if (!hasQuota(agentsData.find(a=>a.id===id))) { await loadStatus(); return; }
@@ -1130,6 +1169,11 @@ async function refreshSelected(id = currentTab, profile, force = true, trigger, 
   try { result=await requestRefresh(id,profile,force || accountRefreshInterval(id, profile) === 'manual',4,source); }
   finally {
     if(restoreFocus&&document.activeElement===document.body)[...document.querySelectorAll('[data-refresh-account]')].find(el=>refreshKey(el.dataset.agent,el.dataset.profile)===refreshKey(id,profile))?.focus({preventScroll:true});
+  }
+  if (result.relay) {
+    const r = result.relay;
+    if (r.detail || r.probeError) showToast(r.detail || r.probeError, r.probeError ? 'error' : 'ok');
+    return;
   }
   if(force&&!result.skipped){
     if(result.state==='ok')showToast(result.checkedAt&&result.checkedAt===previousCheckedAt?'已使用最近查询结果':'账号额度已刷新');
@@ -1141,7 +1185,7 @@ function refreshAll(force = false, platform = currentTab, source = force ? 'manu
   const hot = source === 'on-open';
   const agents = agentsData.filter(a => hasQuota(a) && ((!force && !hot) || a.id === platform));
   return Promise.all(agents.map(agent => {
-    let targets = refreshTargets(agent);
+    let targets = refreshTargets(agent, source);
     if (hot) {
       const candidates = targets.filter(t => !t.live && t.switchable && Number.isFinite(t.hotRefreshAt));
       targets = targets.filter(t => t.live).concat(candidates.slice(0, 4));
@@ -1153,13 +1197,15 @@ function refreshAll(force = false, platform = currentTab, source = force ? 'manu
       batch = {requests:new Map(), manual:new Set(), completed:0};
       refreshBatches.set(agent.id, batch);
     }
+    batch.showProgress ||= targets.some(t => !t.localScan);
     for (const t of targets) {
-      if (force) batch.manual.add(t.key);
+      const key = requestKey(t.id,t.profile,source);
+      if (force) batch.manual.add(key);
       // Completed rows stay in the pass; queued rows can be promoted by a later foreground action.
-      if (batch.requests.has(t.key) && !refreshQueue.get(t.key)) continue;
+      if (batch.requests.has(key) && !refreshQueue.get(key)) continue;
       const priority = force ? (t.live ? 3 : 2) : hot ? 1.5 : t.live ? 1 : 0;
       const request = requestRefresh(t.id, t.profile, force || hot, priority, source);
-      if (!batch.requests.has(t.key)) batch.requests.set(t.key, request.then(result => ({result}), error => ({error}))
+      if (!batch.requests.has(key)) batch.requests.set(key, request.then(result => ({result}), error => ({error}))
         .then(outcome => { batch.completed++; syncRefreshUi(); return outcome; }));
     }
     if (!batch.promise) batch.promise = Promise.resolve().then(async () => {
@@ -1176,7 +1222,7 @@ function refreshAll(force = false, platform = currentTab, source = force ? 'manu
       } while (batch.requests.size !== count);
       if (batch.manual.size) {
         const done = (await Promise.all([...batch.manual].map(key => batch.requests.get(key)))).filter(o => !o.result?.skipped);
-        const failedItems = done.filter(o => o.error || o.result?.state !== 'ok');
+        const failedItems = done.filter(o => o.error || o.result?.relay?.probeError || o.result?.state !== 'ok');
         const failed = failedItems.length;
         if (done.length) {
           let detail = '';
@@ -1184,7 +1230,7 @@ function refreshAll(force = false, platform = currentTab, source = force ? 'manu
             const counts = new Map();
             for (const item of failedItems) {
               const label = item.error ? '查询失败' : credentialsExpired(item.result) ? '凭据失效'
-                : AccountPolicy.errorLabel(item.result) || stateLabels[item.result?.state] || '未取得额度';
+                : item.result?.relay?.probeError || AccountPolicy.errorLabel(item.result) || stateLabels[item.result?.state] || '未取得额度';
               counts.set(label, (counts.get(label) || 0) + 1);
             }
             if (counts.size === 1) {
@@ -1196,7 +1242,8 @@ function refreshAll(force = false, platform = currentTab, source = force ? 'manu
               detail = `（${[...counts].map(([k, n]) => `${n} 个${k}`).join('，')}）`;
             }
           }
-          showToast(failed ? `已检查 ${done.length} 个账号，${failed} 个未取得新额度${detail}` : `已检查 ${done.length} 个账号`, failed ? 'warn' : 'ok');
+          const failedAction = failedItems.some(o => o.result?.relay) ? '刷新失败' : '未取得新额度';
+          showToast(failed ? `已检查 ${done.length} 个账号，${failed} 个${failedAction}${detail}` : `已检查 ${done.length} 个账号`, failed ? 'warn' : 'ok');
         }
       }
     }).finally(() => {
@@ -1440,6 +1487,7 @@ function updateAddAction() {
   tabBar.hidden = hasPreview && !activeDialog.updateTarget;
   tabBar.setAttribute('aria-label',activeDialog.updateTarget?'更新凭据方式':'添加账号方式');
   document.querySelector('.add-dialog-header [data-action="closeSaveModal"]').setAttribute('aria-label',activeDialog.updateTarget?'关闭更新凭据':'关闭添加账号');
+  $('addTab-relay').hidden = activeDialog.agent !== 'codex' || !!activeDialog.updateTarget;
   $('addTab-local').hidden = !!activeDialog.updateTarget && !hasIsolatedLogin(activeDialog.agent);
   $('addTab-local').textContent=activeDialog.updateTarget?'重新登录':'本地登录';
   const localCaption = document.querySelector('.add-local-account .input-label');
@@ -1455,7 +1503,7 @@ function updateAddAction() {
   $('btnAddBack').textContent = hasPreview ? '重新选择' : activeDialog.login.betweenAccounts ? '完成' : '取消';
   $('btnAddBack').dataset.action = hasPreview ? 'resetAddImport' : 'closeSaveModal';
   document.querySelectorAll('[data-add-tab]').forEach(el => { el.disabled = activeDialog.busy; el.setAttribute('aria-selected', el.dataset.addTab === activeDialog.tab); el.tabIndex = el.dataset.addTab === activeDialog.tab ? 0 : -1; });
-  for (const tab of ['local', 'session']) $(`addPanel-${tab}`).hidden = tab !== activeDialog.tab || hasPreview;
+  for (const tab of ['local', 'session', 'relay']) $(`addPanel-${tab}`).hidden = tab !== activeDialog.tab || hasPreview;
   $('addImportPreview').hidden = !hasPreview;
 
   const currentInputName = $('modalProfileInput')?.value.trim();
@@ -1472,6 +1520,7 @@ function updateAddAction() {
     const selectedUpdates = $('addImportPreview').querySelectorAll('[data-state="update"] [name="account"]:checked').length;
     confirmText = !selectable ? '完成' : count && selectedUpdates === count ? `更新 ${count} 个账号` : `导入 ${count} 个账号`;
   }
+  else if (activeDialog.tab === 'relay') confirmText = '保存账号';
   else if (activeDialog.tab === 'local') confirmText = isUpdatingExisting ? '更新账号凭据' : '保存账号';
   else if (activeDialog.encryptedImportId) confirmText = '解锁';
   else confirmText = tokens ? `导入 ${tokens} 个账号` : rawImport ? '解析凭据' : '导入';
@@ -1481,6 +1530,7 @@ function updateAddAction() {
   let saveDisabled = activeDialog.busy;
   if (hasPreview) saveDisabled = saveDisabled || (!activeDialog.updateTarget && !count && activeDialog.preview.items.some(item=>!item.state || ['ready','update'].includes(item.state)));
   else if (activeDialog.tab === 'local') saveDisabled = saveDisabled || savedLogin || !activeDialog.login.ready || !!isDuplicateName;
+  else if (activeDialog.tab === 'relay') saveDisabled ||= !validRelayDraft();
   else if (!activeDialog.encryptedImportId) saveDisabled = saveDisabled || !rawImport;
   $('btnConfirmSave').disabled = saveDisabled;
   $('modalPlatformSelect').querySelectorAll('input').forEach(input => { input.disabled = activeDialog.busy; });
@@ -1536,7 +1586,7 @@ function seedLocalDraft(id) {
   resetLocalDraft(signedOut ? '当前客户端：未登录' : '当前客户端：检测中…');
 }
 async function selectAddTab(tab) {
-  if (activeDialog.busy || tab === activeDialog.tab || !['local','session'].includes(tab) || $(`addTab-${tab}`).hidden) return;
+  if (activeDialog.busy || tab === activeDialog.tab || !['local','session','relay'].includes(tab) || $(`addTab-${tab}`).hidden) return;
   const session = ++activeDialog.generation;
   activeDialog.busy = true;
   clearInterval(activeDialog.pollTimer);
@@ -1560,6 +1610,7 @@ function openSaveModal(id, updateTarget, initialTab) {
   $('modalPlatformSelect').innerHTML = platformOptions(list, activeDialog.agent);
   $('sessionCredentials').value = '';
   $('keepAdding').checked = false;
+  initRelayPanel();
   activeDialog.updateTarget = updateTarget;
   if (activeDialog.updateTarget) resetLocalDraft('等待重新登录'); else seedLocalDraft(activeDialog.agent);
   clearAddImport(); showAddError('');
@@ -1578,6 +1629,7 @@ async function closeSaveModal() {
   if (!$('saveModalOverlay').open) return;
   clearInterval(activeDialog.pollTimer);
   activeDialog = newAccountDialog(activeDialog.generation + 1);
+  $('addPanel-relay').replaceChildren();
   $('saveModalOverlay').close(); clearAddImport(); $('sessionCredentials').value = '';
   await Promise.all([window.api.cancelLogin(), window.api.cancelImport()].map(p => p.then(check)));
 }
@@ -1609,7 +1661,7 @@ async function handleModalDetect() {
       return;
     }
     const email = status.email || (status.account?.includes('@') ? status.account : '');
-    const suggestion = status.existingProfile || (status.ready ? email.replace(/[@.]/g, '-') : '');
+    const suggestion = status.existingProfile || status.suggestedName || (status.ready ? email.replace(/[@.]/g, '-') : '');
     const input = $('modalProfileInput');
     if (activeDialog.login.updatable || !input.value || input.value === activeDialog.login.suggestedName) input.value = suggestion || '';
     activeDialog.login.suggestedName = suggestion || '';
@@ -1825,6 +1877,13 @@ async function submitAddAccount(event) {
   showAddError(''); activeDialog.busy = true; updateAddAction();
   if (activeDialog.tab === 'local') $('btnConfirmSave').textContent = activeDialog.updateTarget || activeDialog.login.updatable ? '更新中…' : '保存中…';
   try {
+    if (activeDialog.tab === 'relay' && !activeDialog.preview) {
+      const saved = check(await window.api.addRelay(relayDraft()));
+      if (session === activeDialog.generation) await closeSaveModal();
+      await loadStatus();
+      showToast('已保存 ' + saved.profile);
+      return;
+    }
     if (activeDialog.updateTarget && (activeDialog.preview || activeDialog.tab === 'local')) {
       const result = check(await (activeDialog.tab === 'local'
         ? window.api.updateFromLogin(activeDialog.agent,activeDialog.updateTarget.profile,activeDialog.login.attempt)
@@ -1859,6 +1918,7 @@ async function submitAddAccount(event) {
       const updatedSet = new Set(result.updated || []);
       const changed = [...new Set([...result.imported,...updatedSet])].filter(key=>{
         const [agentId, profileName] = [key.split('/')[0], key.slice(key.indexOf('/')+1)];
+        if (detailAccount(agentId, profileName).status?.relay) return false;
         return hasQuota(agentsData.find(a=>a.id===agentId)) && (updatedSet.has(key) || accountRefreshInterval(agentId, profileName) !== 'manual');
       });
       await Promise.allSettled(changed.map(key=>requestRefresh(key.split('/')[0],key.slice(key.indexOf('/')+1),true,1,updatedSet.has(key)?'manual':'automatic')));
@@ -1921,6 +1981,7 @@ $('modalPlatformSelect').addEventListener('change', () => {
   if (hasIsolatedLogin(activeDialog.agent) && activeDialog.tab === 'local') window.api.cancelLogin(activeDialog.agent).then(check).catch(showAddError);
   activeDialog.generation++;
   activeDialog.agent = nextPlatform || 'codex';
+  if (activeDialog.tab === 'relay' && activeDialog.agent !== 'codex') activeDialog.tab = 'local';
   seedLocalDraft(activeDialog.agent); showAddError(''); updateAddAction(); pollLocalAccount();
 });
 $('modalProfileInput').addEventListener('input', () => {
@@ -1981,6 +2042,7 @@ async function handleDeleteSelected() {
   finally { await loadStatus(); }
 }
 const actions = {
+  ...relayActions,
   selectTab, openSaveModal: (id, _profile, target) => openSaveModal(id, undefined, target?.dataset?.tab), openCredentialUpdate, closeSaveModal, handleModalDetect,
   handleLaunchLogin: id => handleLaunchLogin(id), privateLogin: id => handleLaunchLogin(id, 'private'), handleOfficialLogin, reloginAccount,
   handleSwitchProfile, handleDeleteProfile, cancelDeleteProfile, confirmDeleteProfile, handleExportProfile, handleDeleteSelected, handleRestartClient,
@@ -2060,10 +2122,11 @@ document.addEventListener('click', async event => {
   if (target.dataset.action === 'appUpdate') { await handleAppUpdateAction(target.dataset.updateAction); return; }
   const action = actions[target.dataset.action];
   if (!action) return;
-  if (target.tagName === 'BUTTON' && !target.matches('[data-refresh-account]')) target.disabled = true;
+  const disable = target.tagName === 'BUTTON' && !target.matches('[data-refresh-account],[data-action=fetchRelayModels],[data-action=refreshRelay]');
+  if (disable) target.disabled = true;
   try { await action(target.dataset.agent || currentTab, target.dataset.profile, target); }
   catch (error) { if (target.closest('#saveModalOverlay')) showAddError(error); else showToast(error.message, 'error'); }
-  finally { if (target.isConnected && target.tagName === 'BUTTON') target.disabled = false; }
+  finally { if (disable && target.isConnected) target.disabled = false; }
 });
 function openAccountContext(event) {
   if(selecting||event.defaultPrevented||document.querySelector('dialog[open]'))return;

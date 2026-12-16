@@ -1,5 +1,6 @@
 import { BaseAgent, type QuotaWindow } from '../agents/base';
 import { activeProfile, refreshAccount } from '../accounts';
+import { relaySummary } from '../codex-relay';
 import { readRefreshIntervals } from '../settings';
 
 export async function runStatus(agents: BaseAgent[]): Promise<void> {
@@ -22,7 +23,11 @@ export async function runStatus(agents: BaseAgent[]): Promise<void> {
     try {
       profile = activeProfile(agent) ?? profile;
       const result = await refreshAccount(agent, undefined, manual);
-      if (result.available) {
+      if (result.relay) {
+        const r = result.relay;
+        accountStr = '[中转] ' + r.host;
+        extraStr = chalk.dim(relaySummary(r));
+      } else if (result.available) {
         const planBadge = result.plan ? chalk.magenta(` [${result.plan.toUpperCase()}]`) : '';
         accountStr = (result.account ?? chalk.dim('—')) + planBadge;
         const format = (w: QuotaWindow) => `${w.windowMins ?? '?'}分钟: 剩余 ${100 - w.usedPercent}%`;

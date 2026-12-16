@@ -8,7 +8,7 @@
     放进同一个桌面窗口：谁还有余量一眼看清，点一下顺手切换，既不打断心流，也不误覆盖原有主号。
   </p>
   <p>
-    <a href="docs/release-0.1.7.md"><img src="https://img.shields.io/badge/release-0.1.7-4F46E5?style=flat-square" alt="0.1.7 release" /></a>
+    <a href="docs/release-0.1.8.md"><img src="https://img.shields.io/badge/release-0.1.8-4F46E5?style=flat-square" alt="0.1.8 release" /></a>
     <img src="https://img.shields.io/badge/desktop-macOS_%C2%B7_Windows_x64-172033?style=flat-square" alt="macOS Apple Silicon, macOS Intel, Windows x64" />
     <img src="https://img.shields.io/badge/agents-Codex_%C2%B7_Antigravity-6366F1?style=flat-square" alt="Codex and Antigravity" />
     <img src="https://img.shields.io/badge/privacy-%E9%9B%B6%E8%87%AA%E5%BB%BA%E5%90%8E%E7%AB%AF_%C2%B7_AES--256--GCM-0D9488?style=flat-square" alt="零自建后端 · AES-256-GCM" />
@@ -19,7 +19,7 @@
     <a href="#界面速览">界面速览</a> ·
     <a href="#安全与支持范围">安全与支持范围</a> ·
     <a href="#快速安装">快速安装</a> ·
-    <a href="docs/release-0.1.7.md">0.1.7 版本说明</a> ·
+    <a href="docs/release-0.1.8.md">0.1.8 版本说明</a> ·
     <a href="#门后的彩蛋">✦ 门后彩蛋</a>
   </p>
 </div>
@@ -34,7 +34,7 @@
 
 ### 1. 看余量，不盲猜
 
-当前账号置顶，备用账号按套餐归组、按可用余量排好序，支持**卡片**与**单行**两种视图。Codex 分列 `5h / 7d` 与 Credits；Antigravity 以 `Gemini` 为主并独立展示 `Claude / GPT` 等模型组，缺失值如实显示 `—`，不混算总比例。
+当前账号置顶，备用账号按套餐归组、按可用余量排好序，支持**卡片**与**单行**两种视图。Codex 分列 `5h / 7d` 与 Credits，并支持将 **Codex 中转站**直接纳入同一账号池——按本机使用记录统计输出吞吐速率、缓存命中率、官方牌价折算参考价值与已用 Token，退出应用后依然直连可用；Antigravity 以 `Gemini` 为主并独立展示 `Claude / GPT` 等模型组，缺失值如实显示 `—`，不混算总比例。
 
 在 macOS 上，点右上角菜单栏的 AGS 图标即可直接查看当前额度与备用账号双列胶囊列表，点击即可切换。切换平台时，菜单留在打开它的那块屏幕上。
 
@@ -44,7 +44,7 @@
 
 ### 2. 添账号，不掉线
 
-在浏览器中完成官方授权，可连续添加账号，**当前客户端保持登录**。在 Windows 选择无痕登录时，AGS 会复制链接，供你粘贴到无痕窗口。支持直接拖入 `.ags` 备份、`.zip` / `.json` 文件或粘贴官方 Refresh Token，先预览、改名、按身份去重再导入；同一账号的较新或过期凭据经核对后可直接原位更新，保留本机昵称与订阅到期日（详见 [导入格式](docs/session-import.md)）。
+在浏览器中完成官方授权，可连续添加账号，**当前客户端保持登录**。在 Windows 选择无痕登录时，AGS 会复制链接，供你粘贴到无痕窗口。Codex 还支持在「中转站」标签填写接口地址与密钥加密托管，按需勾选客户端可见模型并手动测速验活。支持直接拖入 `.ags` 备份、`.zip` / `.json` 文件或粘贴官方 Refresh Token，先预览、改名、按身份去重再导入；同一账号的较新或过期凭据经核对后可直接原位更新，保留本机昵称与订阅到期日（详见 [导入格式](docs/session-import.md)）。
 
 | 独立浏览器授权 · 支持无痕与连续添加 | 批量导入预览 · 改名、去重与过期替换 |
 | --- | --- |
@@ -62,23 +62,23 @@
 
 ## 安全与支持范围
 
-- **零自建后端，透明可审**：无自建服务器、无统计 SDK 与遥测上报；登录仅放行 OpenAI 与 Google 官方授权域名，也可直接从源码启动。
+- **零自建后端，透明可审**：无自建服务器、桌面端无统计 SDK 与遥测上报；官方登录仅放行 OpenAI 与 Google 官方域名，用户手动添加的 Codex 中转站零本地代理直写原生配置且仅在手动点击刷新/测速时验活，绝不后台轮询，也可直接从源码启动。
 - **本机强加密**：账号凭据使用 `AES-256-GCM` 加密。macOS 钥匙串或 Windows 当前用户的 DPAPI 保护主密钥，导出的 `.ags` 备份使用独立密码。
 - **不丢号、不越界**：未保存的当前登录在切换前会先弹窗提醒保护；只替换登录凭据，不动聊天记录与项目配置，也不会在后台自动切号。
 - **边界清楚**：放入他人账号须事先获持有人授权；本版仅限本机使用。详细机制见 [账号管理流程](docs/account-management.md) 与 [额度刷新](docs/refresh-behavior.md)。
 
 | 平台 | 状态 | 支持能力与使用条件 |
 | --- | :---: | --- |
-| **Codex** (`codex`) | ✅ 已支持 | 独立登录、`auth.json` 切换、`5h / 7d` 额度与 Credits（需桌面端内置或独立安装的 Codex CLI；Keychain-only 未适配，API Key 无订阅额度） |
+| **Codex** (`codex`) | ✅ 已支持 | 独立登录、`auth.json` 切换、`5h / 7d` 额度与 Credits，以及 **Codex 中转站直连管理**（原生配置零代理切换、本机吞吐/缓存/参考价值统计、可见模型勾选与手动验活；官方账号需 Codex CLI，Keychain-only 未适配，官方 API Key 无订阅额度） |
 | **Antigravity** (`agy`) | ✅ 已支持 | 仅装 Antigravity 2.x 桌面即可保存、导入和手动切换个人 Google 账号；查看模型组额度与独立浏览器登录需安装官方 `agy` 1.5.9+ CLI（企业认证暂未验证） |
 
-**0.1.7 跨平台状态**：macOS（Apple Silicon / Intel）与 Windows x64 均已通过安装、启动与自动化回归验证，且已在 Windows 11 真机完成独立安装/商店版 Codex 与 Antigravity 2.x（含官方 `agy` 1.5.9+ CLI 续期查额及自动退出重开）全流程验收；Mac 独立干净用户下的双真号往返待后续补验。
+**0.1.8 跨平台状态**：macOS（Apple Silicon / Intel）与 Windows x64 均已通过安装、启动与自动化回归验证，并覆盖 Codex 中转站隔离端到端切换、三文件原子回滚与本机吞吐统计回归；Windows 真机中转站实连与 Mac 独立干净用户双真号往返待后续补验。
 
 ---
 
 ## 快速安装
 
-已安装 `0.1.0` ~ `0.1.6` 的用户可直接在应用内 **「设置 → 应用与更新 → 立即安装并重启」** 一键升级（`0.1.5` 起自动拉取约 `560 KB` 增量包）。首次安装（或从早期 `1.0.x` 测试包无损切换至 `0.1.7`）推荐使用一行命令自动识别架构、核对签名清单并完成安装：
+已安装 `0.1.0` ~ `0.1.7` 的用户可直接在应用内 **「设置 → 应用与更新 → 立即安装并重启」** 一键升级（`0.1.5` 起自动拉取约 `560 KB` 增量包）。首次安装（或从早期 `1.0.x` 测试包无损切换至 `0.1.8`）推荐使用一行命令自动识别架构、核对签名清单并完成安装：
 
 ```bash
 # macOS（需 macOS 13+，自动识别 Apple Silicon / Intel 并安装至 /Applications）
@@ -90,15 +90,15 @@ curl -fsSL https://xjzc-mt.github.io/agent-switcher/install.sh | bash
 irm https://xjzc-mt.github.io/agent-switcher/install.ps1 | iex
 ```
 
-也可直接下载 `0.1.7` 安装包：
-[macOS · Apple Silicon（DMG）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.7/AgentSwitcher-0.1.7-arm64.dmg) · [macOS · Intel（DMG）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.7/AgentSwitcher-0.1.7-x64.dmg) · [Windows · x64（EXE）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.7/AgentSwitcher-Setup-0.1.7-x64.exe)
+也可直接下载 `0.1.8` 安装包：
+[macOS · Apple Silicon（DMG）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.8/AgentSwitcher-0.1.8-arm64.dmg) · [macOS · Intel（DMG）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.8/AgentSwitcher-0.1.8-x64.dmg) · [Windows · x64（EXE）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.8/AgentSwitcher-Setup-0.1.8-x64.exe)
 
 - **macOS** 打开 DMG，将 AGS 拖入「应用程序」。切换前先结束官方客户端中的任务，确认后 AGS 会退出并重开原先运行的桌面客户端。使用 Antigravity 时，请先关闭共用登录的 `agy` 或 IDE 会话。
 - **Windows** 运行 EXE 安装。切换前请先结束共用登录的 CLI 或 IDE 会话；若 Codex 或 Antigravity 桌面正在运行，确认后 AGS 会关闭并在切换完成后按原方式重开。
 
 ```bash
 shasum -a 256 AgentSwitcher-*.dmg   # macOS。将结果与同版 SHA256SUMS 对照。
-# Windows PowerShell: Get-FileHash .\AgentSwitcher-Setup-0.1.7-x64.exe
+# Windows PowerShell: Get-FileHash .\AgentSwitcher-Setup-0.1.8-x64.exe
 ```
 
 > [!IMPORTANT]
@@ -128,6 +128,7 @@ npm ci && npm run build && npm run gui
 
 # 常用 CLI（切换前请先手动关闭对应桌面客户端；未保存的当前账号需加 --save-current 或 --discard-current）
 ags save codex work      # 保存当前登录
+ags add-relay team --url https://your-relay.example/v1 --key-stdin  # 加密添加 Codex 中转站
 ags list                 # 查看已保存账号
 ags status               # 查看当前激活状态
 ags use codex work       # 切换至指定账号
@@ -169,4 +170,4 @@ npm run dist             # 本地构建 DMG
 
 </details>
 
-<sub>注：彩蛋为下一代独立产品预言；AgentSwitcher 仅提供纯本机账号与额度管理，不含联网中转或共享功能。</sub>
+<sub>注：彩蛋为下一代独立产品预言（将本机化作对外共享节点）；当前 AgentSwitcher 仅提供本机账号管理与客户端直连已有中转站切换，不含对外共享或多人联机服务。</sub>

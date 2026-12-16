@@ -5,6 +5,9 @@ import path from 'path';
 import fs from 'fs';
 import { startCodexProcess } from '../codex-process';
 import { findWindowsCodexBinary, missingWindowsCodexRuntime } from '../windows-codex';
+import { CodexJournal, liveRelay } from '../codex-relay-config';
+import { relayAuth, relayIdentity, type RelayAuth } from '../codex-relay';
+import type { LiveMutationJournal } from './base';
 import { codexFileIssue } from '../codex-file-auth';
 import { codexRpcSteps, stepDiagnostic } from '../diagnostics';
 import { BaseAgent, StatusResult, QuotaDetail, QuotaWindow, Identity, CredentialFiles, CredentialQuery, QueryOptions } from './base';
@@ -12,7 +15,7 @@ import { atomicWrite, readBuffer, readJsonFile, parseJsonBytes, jwtInfo, fingerp
 import { CredentialChangedError, QuotaBearerRejected } from '../credential-state';
 import { ConsumedCodexRotation, createTemporaryCredentials, markTemporaryCredentialsPending, quarantineCodexQuota, releaseTemporaryCredentials } from '../temporary-credentials';
 
-interface CodexAuth {
+interface CodexAuth extends Partial<RelayAuth> {
   OPENAI_API_KEY?: string;
   tokens?: { id_token?: string; access_token?: string; refresh_token?: string; account_id?: string; email?: string };
 }
@@ -218,10 +221,10 @@ export class CodexAgent extends BaseAgent {
     if (process.platform === 'win32' && await this.sharedSessionIssue()) throw new Error('请先退出 Codex 桌面并结束共用登录的 CLI 或 IDE 会话，再切换账号');
   }
   clientLogoutIssue(): string | undefined {
-    if (['OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN'].some(key => process.env[key])) {
-      return '检测到环境变量认证，请先在官方客户端退出';
-    }
     try {
+      if (['OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN'].some(key => process.env[key]) && !this.currentRelay()) {
+        return '检测到环境变量认证，请先在官方客户端退出';
+      }
       if (fs.lstatSync(this.homeDir).isSymbolicLink()) return '登录目录是符号链接，请在官方客户端退出';
       const issue = codexFileIssue(this.homeDir);
       if (issue) return issue;
@@ -229,11 +232,12 @@ export class CodexAgent extends BaseAgent {
       if (!auth || Object.keys(auth).some(key => !['auth_mode', 'OPENAI_API_KEY', 'tokens', 'last_refresh'].includes(key))) {
         return 'Codex 凭据结构尚未验证，请在官方客户端退出';
       }
+      if (this.auxiliaryCredentials().length) return '当前文件还保存了独立登录，请先核对';
       if (!this.identity()) return '未确认当前 Codex 账号';
     } catch { return '无法确认 Codex 文件认证，请在官方客户端退出'; }
   }
   switchSupport(): string | undefined {
-    return process.platform === 'win32' ? codexFileIssue(this.homeDir) : undefined;
+    return codexFileIssue(this.homeDir);
   }
   get usesCredentialRevisions() { return true; }
   management() {
@@ -243,12 +247,42 @@ export class CodexAgent extends BaseAgent {
   }
   readCredentials(dir = this.homeDir) {
     if (dir === this.homeDir && this.switchSupport()) return { 'auth.json': null };
-    return super.readCredentials(dir);
+    const files = super.readCredentials(dir);
+    if (dir === this.homeDir) {
+      const relay = liveRelay(dir, files['auth.json']);
+      if (relay) files['auth.json'] = relay.auth.api_key ? Buffer.from(JSON.stringify(relay.auth)) : null;
+    }
+    return files;
   }
-  writeCredentials(dir: string, files: Record<string, Buffer | null>): void {
-    const issue = dir === this.homeDir && this.switchSupport();
+  currentRelay() {
+    return liveRelay(this.homeDir, super.readCredentials()['auth.json']);
+  }
+  auxiliaryCredentials() {
+    // A custom provider may have its own bearer while a separate OAuth login remains on disk.
+    const files = super.readCredentials();
+    const identity = this.identityFromBytes(files['auth.json']);
+    if (!identity) return [];
+    const relay = liveRelay(this.homeDir, files['auth.json']);
+    return relay && !relay.usesAuthFile ? [{ source: '原有 Codex 登录', identity, files }] : [];
+  }
+  switchFingerprint() {
+    return fingerprint(JSON.stringify(['auth.json', 'config.toml', 'ags-relay-models.json'].map(file => {
+      const data = readBuffer(path.join(this.homeDir, file));
+      return data && fingerprint(data.toString('base64'));
+    })));
+  }
+  readSwitchableCredentials() {
+    const issue = this.switchSupport();
     if (issue) throw new Error(issue);
-    super.writeCredentials(dir, files);
+    return { files: this.readCredentials() };
+  }
+  createMutationJournal() { return new CodexJournal(); }
+  writeCredentials(dir: string, files: CredentialFiles, profile?: string, journal?: LiveMutationJournal): void {
+    if (dir !== this.homeDir) return super.writeCredentials(dir, files);
+    const issue = this.switchSupport();
+    if (issue) throw new Error(issue);
+    const transaction = journal instanceof CodexJournal ? journal : new CodexJournal();
+    transaction.apply(dir, files['auth.json'], () => this.findCodexBinary(), profile);
   }
 
   subscriptionBilling(bytes: Buffer | null): { expiresAt?: string; monthly?: boolean; anchorDay?: number; plan?: string } | undefined {
@@ -280,6 +314,7 @@ export class CodexAgent extends BaseAgent {
   }
 
   identityFromAuth(auth: CodexAuth | null): Identity | undefined {
+    if (auth?.auth_mode === 'ags_relay') return { id: relayIdentity(relayAuth(auth)) };
     if (typeof auth?.OPENAI_API_KEY === 'string' && auth.OPENAI_API_KEY.trim()) return { id: fingerprint(auth.OPENAI_API_KEY) };
     const { tokens, email, sub, accountId, jwtAccountId } = codexAuthClaims(auth);
     if (typeof tokens?.access_token !== 'string' || !tokens.access_token || typeof tokens?.refresh_token !== 'string' || !tokens.refresh_token) return undefined;
@@ -453,6 +488,7 @@ export class CodexAgent extends BaseAgent {
       extra: backendIssue || '未找到文件凭据；Keychain 登录暂不支持' } };
     const account = options.expectedEmail?.trim() || identity.email || 'API / OAuth 账号';
     const checkedAt = new Date().toISOString();
+    if (auth?.auth_mode === 'ags_relay') return { status: { available: true, account: '中转站', state: 'unsupported', checkedAt } };
     if (auth?.OPENAI_API_KEY) return { status: { available: true, account: 'API Key', state: 'unsupported', extra: 'API Key 不提供订阅额度', checkedAt } };
     // Without a known live backend we cannot prove a saved token belongs to a separate login.
     const allowRefresh = !backendIssue && options.allowRefresh !== false;

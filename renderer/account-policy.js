@@ -26,6 +26,7 @@
   }
   const plan = status => String(status?.plan || status?.quota?.plan || '未识别套餐').trim().toLowerCase();
   function planInfo(status, agent = 'codex') {
+    if (agent === 'codex' && (status?.relay || status?.authMode === 'ags_relay')) return { key:'__relay__', label:'中转站', tier:'' };
     const raw = plan(status);
     // Double-underscore keys are reserved for groups that do not represent a plan.
     const key = raw.startsWith('__') ? '_' + raw : raw;
@@ -47,11 +48,12 @@
     return { key, label:labels[raw] || raw, tier:'' };
   }
   function defaultPlanRank(info, agent) {
+    if (info.key === '__invalid__') return 10;
     if (['unknown', '未识别套餐'].includes(info.key)) return 8;
     const groups = agent === 'agy'
       ? [['google ai ultra 20×'], ['google ai ultra 5×'], ['google ai ultra', 'ultra'], ['google ai pro', 'pro'],
         ['google ai plus', 'plus'], ['antigravity starter quota', 'free']]
-      : [['pro'], ['plus'], ['go'], ['free']];
+      : [['pro'], ['plus'], ['go'], ['__relay__'], ['free']];
     const index = groups.findIndex(keys => keys.includes(info.key));
     return index < 0 ? 7 : index;
   }
@@ -118,6 +120,7 @@
     const ap = planInfo(a.status, agent), bp = planInfo(b.status, agent);
     const byPlan = ap.key.localeCompare(bp.key, 'zh-CN');
     if (byPlan) return byPlan;
+    if (ap.key === '__relay__') return byName();
     const left = quotaSlots(a.status, agent), right = quotaSlots(b.status, agent);
     const aConfirmed = quotaConfirmed(a.status, now, agent, left), bConfirmed = quotaConfirmed(b.status, now, agent, right);
     if (aConfirmed !== bConfirmed) return aConfirmed ? -1 : 1;

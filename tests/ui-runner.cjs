@@ -3,9 +3,12 @@ const os = require('node:os');
 const path = require('node:path');
 const { app } = require('electron');
 
+// Select the home before any suite can import a module that captures the account pool path.
+require('./helpers/test-env.cjs').createTestHome('ags-ui-home-', { mockKeychain:false });
+
 const suites = [
   'smoke', 'layout', 'account-groups', 'refresh', 'interactions', 'chrome', 'rename',
-  'account-errors-import', 'account-actions', 'cleanup', 'credential-batch', 'providers', 'app-updates',
+  'account-errors-import', 'account-actions', 'cleanup', 'credential-batch', 'providers', 'app-updates', 'relay',
 ];
 const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'ags-ui-'));
 if (process.platform === 'darwin') app.commandLine.appendSwitch('use-mock-keychain');

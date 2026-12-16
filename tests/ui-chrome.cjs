@@ -271,6 +271,38 @@ module.exports = suite(
     assert.deepEqual(await panelRun("[$('refresh').hidden,!!choices.querySelector('.chip'),choices.firstElementChild.textContent]"),[true,false,'Google BPro']);
     await panelRun("choices.firstElementChild.click()");
     await until("!switchingAccount && agentsData[1].active==='Google B'");
+    host.hide();
+    const relayLayout = await panelRun(`(() => {
+      const relay = { used:'18.4M',input:'15.2M',output:'3.2M',totalTokens:18400000,cache:'78%',value:'$14.60',
+        latencyMs:138,throughput:'94 tok/s',throughputCompact:'94 t/s',tpsTone:'ample',cacheTone:'ample' };
+      const item = { name:'Station',label:'Station',group:'中转站',plan:'中转',windows:[],relay };
+      const codex = { id:'codex',total:2,canRefresh:true,current:item,alternates:[{...item,name:'Standby'}] };
+      snapshot={groups:[codex]}; agent='codex'; render();
+      const result = [
+        innerWidth, $('current').offsetHeight, document.querySelector('.relay-summary').innerText,
+        document.querySelector('.tray-latency.note').textContent,
+        [...document.querySelectorAll('.relay-values b')].map(node=>node.textContent),
+        [...$('choiceHeading').children].map(node=>node.textContent),
+        choices.querySelector('.alternative').offsetHeight,choices.querySelector('.alternative').title,
+        [...choices.querySelectorAll('.relay-chip')].map(node=>[node.offsetWidth,node.offsetHeight,node.textContent])
+      ];
+      codex.alternates.unshift({ name:'Plus',label:'Plus',group:'Plus',plan:'Plus',windows:[] });
+      render();
+      result.push(choices.querySelectorAll('.plan-group').length, choices.querySelector('.relay-col').parentNode.offsetHeight,
+        [...choices.querySelectorAll('.relay-col')].map(node=>node.textContent));
+      Object.assign(relay,{probeError:'连接超时',detail:'超时详情',latencyMs:undefined});
+      render();
+      result.push($('current').offsetHeight,document.querySelector('.tray-latency.relay-error').innerText,
+        document.querySelector('.relay-values .relay-failed').textContent,choices.querySelector('.relay-failed').innerText,
+        choices.querySelector('.relay-chip').parentNode.title);
+      Object.assign(relay,{probeError:undefined,totalTokens:0,host:'local.test/v1',throughputCompact:'—'});
+      render();
+      return [...result,$('current').offsetHeight,!!document.querySelector('.tray-latency'),document.querySelector('.relay-summary').innerText];
+    })()`);
+    const title='Station · 中转站 · 吞吐 94 tok/s · 缓存 78% · 已用 18.4M';
+    assert.deepEqual(relayLayout,[272,76,'已用 18.4M（入 15.2M · 出 3.2M） · 约 $14.60','138ms',['94 t/s','78%'],
+      ['点选切换 · 中转站 (1)','吞吐','缓存'],32,title+' · 上次连通测速 138ms',[[46,20,'94 t/s'],[46,20,'78%']],
+      2,19,['吞吐','缓存'],76,'连接超时','连接超时','超时',title+' · 连接超时 · 超时详情',76,false,'local.test/v1']);
     await run(`localStorage.clear()`);
   },
 );

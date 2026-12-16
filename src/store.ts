@@ -26,6 +26,7 @@ export interface ProfileMeta {
   label?: string;
   plan?: string;
   quotaNote?: string;
+  relayProbe?: import('./codex-relay').ProbeSnapshot;
   email?: string;
   savedAt?: string;
   subscription?: AccountSubscription;

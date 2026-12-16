@@ -4,7 +4,7 @@ import { Argument, Command } from 'commander';
 import { once } from 'events';
 import path from 'path';
 import { spawn } from 'child_process';
-import { ALL_AGENTS, resolveAgent } from './accounts';
+import { addRelayAccount, ALL_AGENTS, resolveAgent } from './accounts';
 import { runSave } from './commands/save';
 import { runUse } from './commands/use';
 import { runList } from './commands/list';
@@ -22,6 +22,19 @@ program
   .name('ags')
   .description('AgentSwitcher — multi-account & quota manager for AI coding agents')
   .version(require('../package.json').version);
+
+program.command('add-relay [name]')
+  .description('Add a Codex relay using a key from standard input')
+  .requiredOption('--url <url>', 'Base URL')
+  .requiredOption('--key-stdin', 'Read API key from stdin')
+  .option('--star <model>', 'Star a model (repeatable)', (model: string, list: string[]) => [...list, model], [])
+  .action(async (name, options) => {
+    if (process.stdin.isTTY) throw new Error('请通过管道或输入重定向提供密钥');
+    let key = '';
+    for await (const chunk of process.stdin.setEncoding('utf8')) key += chunk;
+    const result = await addRelayAccount({ name, base_url: options.url, api_key: key, starred_models: options.star });
+    console.log('✔ 已保存 Codex 中转站 / ' + result.profile);
+  });
 
 // ── save ──────────────────────────────────────────────────────────────────────
 program

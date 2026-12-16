@@ -13,6 +13,8 @@ export interface TrayAccount {
   plan?: string;
   free?: boolean;
   weeklyPro: boolean;
+  relay?: Pick<import('./codex-relay').RelayStatus, 'used' | 'input' | 'output' | 'cache' | 'cacheTone' | 'value' | 'host' | 'totalTokens'
+    | 'throughput' | 'throughputCompact' | 'tpsTone' | 'latencyMs' | 'probeError' | 'detail'>;
   windows: { label: string; usedPercent?: number; invalidated: boolean; resetsAt?: number }[];
   cached?: boolean;
   errorLabel?: string;

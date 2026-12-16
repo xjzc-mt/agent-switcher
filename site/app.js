@@ -67,7 +67,7 @@
   const english = {
     'meta.title': 'AgentSwitcher · AGS — Multi-Account & Quota Manager for AI Coding Agents',
     'meta.desc':
-      'Manage personal, team, and borrowed Codex & Antigravity accounts in one desktop window on macOS and Windows. Compare quotas at a glance and switch safely — zero backend, local AES-256-GCM encryption.',
+      'Manage personal, team, Codex relay station, and borrowed Codex & Antigravity accounts in one desktop window on macOS and Windows. Compare quotas and throughput at a glance and switch safely — zero backend, local AES-256-GCM encryption.',
     'nav.workflows': 'Workflows',
     'nav.security': 'Security & Support',
     'nav.install': 'Install',
@@ -80,7 +80,7 @@
     'hero.compat': 'macOS 13+ & Windows x64 · Codex & Antigravity',
     'hero.title': 'See remaining AI agent quotas at a glance, switch in one click',
     'hero.lead':
-      'Stop logging in and out to guess which account still has room. Keep personal, team, and teammate-shared Codex and Antigravity accounts in one desktop window — compare quotas clearly and switch without losing chat history or overwriting an unsaved login.',
+      'Stop logging in and out to guess which account still has room. Keep personal, team, Codex relay station, and teammate-shared Codex and Antigravity accounts in one desktop window — compare quotas and relay speed clearly and switch without losing chat history or overwriting an unsaved login.',
     'hero.dockHintMac': 'Auto-detects Apple Silicon / Intel, verifies the signed manifest, and enables silent updates',
     'hero.dockHintWin': 'Verifies the signed manifest, installs silently, and enables silent background updates',
     'hero.copyCmd': 'Copy install command',
@@ -115,7 +115,7 @@
     'w1.pain': '"Hit a rate limit mid-task and had to log in and out just to see which account still had quota?"',
     'w1.title': 'Check quotas without guessing — see exact error causes',
     'w1.desc':
-      'Keep your active account pinned on top and sort backups by plan and usable quota in Card or compact Row view. Codex separates 5h / 7d windows and Credits; Antigravity leads with Gemini while keeping Claude / GPT groups independent. Network errors or rate limits show clear short reasons while keeping your last known numbers; on macOS, switch straight from the menu bar popover.',
+      'Keep your active account pinned on top and sort backups by plan and usable quota in Card or compact Row view. Codex separates 5h / 7d windows and Credits and also manages Codex relay stations natively with zero local proxy — showing local output throughput, cache hit rate, and reference value; Antigravity leads with Gemini while keeping Claude / GPT groups independent. Network errors or rate limits show clear short reasons; on macOS, switch straight from the menu bar popover.',
     'w1.tab1': 'Compact Row View',
     'w1.tab2': 'Antigravity Hierarchy',
     'w1.cap1': 'Tightly aligned single-row table built for comparing many accounts across 5h / 7d windows and reset timers.',
@@ -123,7 +123,7 @@
     'w2.pain': '"Adding another account or borrowing a teammate’s login — worried about knocking out your main session?"',
     'w2.title': 'Add accounts without signing out, or drop files & tokens right in',
     'w2.desc':
-      'Add accounts back-to-back via isolated official browser authorization while your current client stays logged in. Drag in `.ags` backups, `.zip` / `.json` files, or paste one or many official Refresh Tokens to preview, rename, and deduplicate by identity — newer or expired tokens update existing accounts in place without losing nicknames or expiry notes.',
+      'Add accounts back-to-back via isolated official browser authorization while your current client stays logged in; for Codex, you can also add encrypted relay stations in the Relay tab, pick visible models, and manually check connectivity. Drag in `.ags` backups, `.zip` / `.json` files, or paste one or many official Refresh Tokens to preview, rename, and deduplicate by identity.',
     'w2.tab1': 'Batch Import Preview',
     'w2.tab2': 'Isolated Browser Login',
     'w2.cap1': 'Review every entry before import: select, rename, spot duplicates, and refresh newer credentials in place.',
@@ -142,7 +142,7 @@
     'security.pillarsTitle': 'Desktop security facts',
     'security.p1Title': 'Zero backend, zero desktop telemetry',
     'security.p1Desc':
-      'The desktop app contains no analytics SDK or telemetry reporting. Sign-in only allows official OpenAI and Google domains, and updates verify Ed25519 signatures directly against GitHub Releases.',
+      'The desktop app contains no analytics SDK or telemetry reporting. Official sign-in only allows OpenAI and Google domains; user-added Codex relay stations are probed only on explicit manual refresh with zero background polling, and updates verify Ed25519 signatures directly against GitHub Releases.',
     'security.p2Title': 'Local AES-256-GCM encryption',
     'security.p2Desc':
       'Stored credentials are encrypted with `AES-256-GCM`, with master keys protected by macOS Keychain or Windows DPAPI for the current user. Exported `.ags` backups use a separate password.',
@@ -158,7 +158,7 @@
     'support.colDetail': 'Capabilities & requirements',
     'support.bothOs': 'macOS · Win',
     'support.codexDesc':
-      'Supports isolated sign-in, `auth.json` switching, 5h / 7d quotas, and Credits (works with bundled, standalone, and Microsoft Store Codex CLI; Keychain-only logins unsupported, API keys have no subscription quota).',
+      'Supports isolated sign-in, `auth.json` switching, 5h / 7d quotas, Credits, and **direct Codex relay station management** (native config switching with zero local proxy, local throughput / cache / reference value stats, visible model selection, and manual connectivity checks; official accounts require Codex CLI; Keychain-only logins unsupported).',
     'support.agyDesc':
       'Save, import, and switch personal Google accounts on macOS and Windows with just the Antigravity 2.x desktop app; model-group quotas and isolated browser sign-in require official `agy` 1.5.9+ (enterprise auth unverified).',
     'support.updateTitle': 'Silent incremental in-app updates',
@@ -224,7 +224,7 @@
       '**Zero wasted subscription windows**: Teammates lean on your spare window when sprinting, and you can draw on theirs when you need a boost.',
     'gate.cta': 'Star on GitHub & Watch Releases',
     'gate.footnote':
-      'This teaser previews a separate product. AgentSwitcher manages accounts and quotas locally on your machine.',
+      'This teaser previews an upcoming standalone product for sharing spare machine capacity. AgentSwitcher manages accounts and direct client switching to existing relay endpoints locally.',
     'footer.license': 'MIT License',
     'footer.privacy': 'Zero desktop telemetry · Cookie-free anonymous website analytics (Umami)',
     'footer.docs': 'Account Management Docs',

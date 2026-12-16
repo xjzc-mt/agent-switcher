@@ -16,6 +16,19 @@ function element(tag, className, text) {
   return el;
 }
 
+function relayTitle(account) {
+  const r = account.relay;
+  const status = r.probeError ? [r.probeError, r.detail !== r.probeError && r.detail] :
+    [r.latencyMs && `上次连通测速 ${r.latencyMs}ms`];
+  return [account.label, '中转站', '吞吐 ' + r.throughput, '缓存 ' + r.cache, '已用 ' + r.used, ...status].filter(Boolean).join(' · ');
+}
+
+function relaySpeed(r, narrow = false) {
+  const text = narrow && r.probeError === '连接超时' ? '超时' : r.probeError || r.throughputCompact;
+  const tone = r.probeError ? 'error relay-failed' : r.tpsTone;
+  return element(narrow ? 'span' : 'b', (narrow ? 'chip relay-chip ' : '') + 'relay-' + tone, text);
+}
+
 function fitPanel() {
   const height = Math.ceil($('panel').getBoundingClientRect().height);
   if (height === panelHeight) return;
@@ -42,6 +55,9 @@ function renderChoices(data) {
   }
   const showGroups = hasQuota && runs.length > 1;
   const singlePlan = hasQuota && runs.length === 1 && runs[0].known ? ' · ' + runs[0].title : '';
+  const pureRelay = accounts.length && accounts.every(a => a.relay);
+  $('choiceHeading').children[1].textContent = pureRelay ? '吞吐' : '5h';
+  $('choiceHeading').children[2].textContent = pureRelay ? '缓存' : '7d';
   $('choiceCount').textContent = `点选切换${singlePlan} (${accounts.length})`;
   $('add').hidden = !data || !!data.total;
   $('add').disabled = !!snapshot.switching;
@@ -67,6 +83,7 @@ function renderChoices(data) {
       headers.delete(run.key);
       head.toggleAttribute('data-free', run.free);
       head.replaceChildren(element('span', 'plan-group-name', run.title), element('span', 'plan-group-count', String(run.count)));
+      if (account.relay) head.append(element('span', 'relay-col', '吞吐'), element('span', 'relay-col', '缓存'));
       place(head);
     }
     let row = rows.get(account.name);
@@ -91,7 +108,11 @@ function renderChoices(data) {
     const description = slots.map(w => w.label + ' ' + w.text).join(' · ');
     const statusNote = account.errorLabel || ((account.cached || slots.some(w => w.invalidated)) && '上次记录');
     row.title = [account.label, account.plan, description, statusNote].filter(Boolean).join(' · ');
-    if (hasQuota) {
+    if (account.relay) {
+      const r = account.relay;
+      row.title = relayTitle(account);
+      row.append(relaySpeed(r,true),element('span','chip relay-chip relay-' + r.cacheTone,r.cache));
+    } else if (hasQuota) {
       if (slots.some(w => !['5h','7d'].includes(w.label)) || new Set(slots.map(w => w.label)).size !== slots.length) {
         const summary = element('span', 'unusual');
         for (const slot of slots) {
@@ -162,6 +183,19 @@ function renderHome(content, data) {
     }
     if (slots.length && (account.errorLabel || account.cached || slots.some(w => w.invalidated))) identity.append(element('span', 'cached', account.errorLabel || '上次记录'));
     content.append(identity);
+    if (account.relay) {
+      const r = account.relay;
+      if (r.probeError || r.latencyMs) identity.append(element('span',r.probeError ? 'tray-latency relay-error' : 'tray-latency note',r.probeError || r.latencyMs + 'ms'));
+      const values = element('div','relay-values');
+      const speed = element('span','','吞吐 '), cache = element('span','','缓存 ');
+      values.title = relayTitle(account);
+      speed.append(relaySpeed(r));
+      cache.append(element('b','relay-' + r.cacheTone,r.cache));
+      values.append(speed,cache);
+      const summary = r.totalTokens ? `已用 ${r.used}（入 ${r.input} · 出 ${r.output}）${r.value === '—' ? '' : ' · 约 ' + r.value}` : r.host;
+      content.append(values, element('div','relay-summary',summary));
+      return;
+    }
   }
   if (!account || account.expired) {
     const btn = element('button', 'recovery', account ? '更新凭据' : '保存当前登录');

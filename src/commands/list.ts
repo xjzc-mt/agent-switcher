@@ -1,5 +1,7 @@
 import { BaseAgent } from '../agents/base';
-import { listProfiles, profileDir } from '../store';
+import { readRelay, relayStatus, relaySummary } from '../codex-relay';
+import { scanRelayUsage } from '../codex-relay-usage';
+import { listProfiles, profileDir, readProfileMeta } from '../store';
 import { activeProfile } from '../accounts';
 
 export async function runList(agents: BaseAgent[], filterAgentId?: string): Promise<void> {
@@ -28,10 +30,19 @@ export async function runList(agents: BaseAgent[], filterAgentId?: string): Prom
     }
 
     anyProfiles = true;
+    let scan: ReturnType<typeof scanRelayUsage> | undefined;
     for (const p of profiles) {
+      let detail = '';
       let brokenReason: string | undefined;
       try {
-        if (!agent.identity(profileDir(agent.id, p))) brokenReason = '凭据不可用';
+        const dir = profileDir(agent.id, p);
+        const files = agent.readCredentials(dir);
+        if (!agent.identity(dir, files)) brokenReason = '凭据不可用';
+        const auth = agent.id === 'codex' && readRelay(files['auth.json']);
+        if (auth) {
+          const { relay } = relayStatus(auth, scan ??= scanRelayUsage(agent.homeDir), readProfileMeta(agent.id, p).relayProbe);
+          detail = ` [中转] ${relay.host} · ${relaySummary(relay)}`;
+        }
       } catch (error) {
         brokenReason = (error as Error).message || '凭据读取失败';
       }
@@ -42,7 +53,7 @@ export async function runList(agents: BaseAgent[], filterAgentId?: string): Prom
       const isActive = p === active;
       const marker = isActive ? chalk.green('● ') : chalk.dim('○ ');
       const name = isActive ? chalk.bold.green(p) : p;
-      console.log(`  ${marker}${name}`);
+      console.log(`  ${marker}${name}${detail}`);
     }
   }
 

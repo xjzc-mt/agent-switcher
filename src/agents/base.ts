@@ -22,6 +22,7 @@ export interface QuotaDetail {
 export type QueryState = 'ok' | 'error' | 'expired' | 'unsupported' | 'unverified' | 'signed-out';
 export interface StatusResult {
   available: boolean;
+  relay?: import('../codex-relay').RelayStatus;
   account?: string;
   plan?: string;
   extra?: string;
@@ -181,7 +182,7 @@ export abstract class BaseAgent {
     };
   }
   auxiliaryCredentials(_requireAllReadable = false): AuxiliaryCredential[] { return []; }
-  writeCredentials(dir: string, files: Record<string, Buffer | null>): void { replaceFiles(dir, files); }
+  writeCredentials(dir: string, files: CredentialFiles, _profile?: string, _journal?: LiveMutationJournal): void { replaceFiles(dir, files); }
 
   credentials(dir: string, files = this.readCredentials(dir)): CredentialFiles {
     if (!this.identity(dir, files)) throw new Error(`${this.label} 没有可用的认证凭据`);
@@ -208,7 +209,7 @@ export abstract class BaseAgent {
     if (fingerprint && fingerprint !== options.expectedSwitchFingerprint) {
       throw new Error('确认期间当前凭据已变化，未执行切换，请重新核对');
     }
-    return this.commitSwitch(files, options, () => this.writeCredentials(this.homeDir, files));
+    return this.commitSwitch(files, options, () => this.writeCredentials(this.homeDir, files, name, options.journal));
   }
 
   protected commitSwitch(files: CredentialFiles, options: UseOptions, write: () => void | string): UseResult {

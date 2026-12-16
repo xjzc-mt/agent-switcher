@@ -78,3 +78,15 @@ header { height:38px; padding:0 10px; display:flex; align-items:center; gap:4px;
 .switch-actions { display:flex; justify-content:flex-end; gap:6px; }
 .switch-actions button { background:var(--bg); padding:4px 9px; font-size:11.5px; }
 #confirmSwitch { background:var(--brand); color:white; }
+
+#current:has(.relay-values) { height:76px; display:grid; grid-template-rows:16px 23px 14px; align-content:space-between; font-variant-numeric:tabular-nums; }
+.tray-latency { margin-left:auto; flex:none; }
+.relay-values { display:grid; grid-template-columns:1fr 1fr; align-items:baseline; }
+.relay-values b { margin-left:3px; font-size:17.5px; line-height:22px; }
+.relay-summary { font-size:10.5px; color:var(--text-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.relay-col { flex:none; width:46px; text-align:center; }
+.plan-group-count:has(+.relay-col) { margin-right:auto; }
+.relay-chip { color:var(--text); background:none; box-shadow:none; }
+.relay-ample { color:#15803d; }
+.relay-low { color:#b45309; }
+.relay-error { color:#dc2626; }

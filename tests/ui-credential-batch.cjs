@@ -6,7 +6,7 @@ module.exports = suite(
   async ({ window: w, run, load, pause, capture }) => {
     await load();
     await run(`localStorage.clear();openSaveModal('codex')`);
-    assert.deepEqual(await run(`[...document.querySelectorAll('[data-add-tab]')].map(tab => tab.textContent)`), ['本地登录','导入']);
+    assert.deepEqual(await run(`[...document.querySelectorAll('[data-add-tab]')].map(tab => tab.textContent)`), ['本地登录','导入','中转站']);
     await run(`const transfer = new DataTransfer(); transfer.items.add(new File(['test'], 'drop.ags'));
       $('saveModalOverlay').dispatchEvent(new DragEvent('drop', { bubbles:true, dataTransfer:transfer }));`);
     await pause(45);

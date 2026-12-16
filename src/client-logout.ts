@@ -9,7 +9,9 @@ import { isolatedCodexPids } from './codex-process';
 
 /** Logout is deliberately narrower than switching: uncertain backends stay intact. */
 export function logoutSupport(agent: BaseAgent): string | undefined {
-  if (process.platform !== 'darwin') return '此系统的客户端退出尚未验证，请在官方客户端退出';
+  if (process.platform !== 'darwin' && !(agent.id === 'codex' && agent.identity()?.id.startsWith('relay:'))) {
+    return '此系统的客户端退出尚未验证，请在官方客户端退出';
+  }
   return agent.clientLogoutIssue();
 }
 
@@ -18,11 +20,11 @@ export async function runningCodexSessions(options: { failClosed?: boolean } = {
     const pids = await windowsCodexProcesses(isolatedCodexPids);
     return pids.filter(pid => !isolatedCodexPids.has(pid));
   }
-  if (process.platform !== 'darwin') {
+  if (process.platform !== 'darwin' && process.platform !== 'linux') {
     if (options.failClosed) throw new Error('此系统尚未实现 Codex 会话探测');
     return [];
   }
-  return sharedCliSessions(isolatedCodexPids, command => ['codex', 'codex-cli'].includes(path.basename(command)));
+  return sharedCliSessions(isolatedCodexPids, command => ['codex', 'codex-cli'].includes(path.basename(command).toLowerCase()));
 }
 
 export async function assertLogoutReady(agent: BaseAgent): Promise<void> {

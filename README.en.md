@@ -8,7 +8,7 @@
     put them in one desktop window: see who still has quota left at a glance, switch in one click without breaking flow or overwriting your unsaved primary login.
   </p>
   <p>
-    <a href="docs/release-0.1.7.md"><img src="https://img.shields.io/badge/release-0.1.7-4F46E5?style=flat-square" alt="0.1.7 release" /></a>
+    <a href="docs/release-0.1.8.md"><img src="https://img.shields.io/badge/release-0.1.8-4F46E5?style=flat-square" alt="0.1.8 release" /></a>
     <img src="https://img.shields.io/badge/desktop-macOS_%C2%B7_Windows_x64-172033?style=flat-square" alt="macOS Apple Silicon, macOS Intel, Windows x64" />
     <img src="https://img.shields.io/badge/agents-Codex_%C2%B7_Antigravity-6366F1?style=flat-square" alt="Codex and Antigravity" />
     <img src="https://img.shields.io/badge/privacy-Zero_Backend_%C2%B7_AES--256--GCM-0D9488?style=flat-square" alt="Zero Backend · AES-256-GCM" />
@@ -19,7 +19,7 @@
     <a href="#visual-tour">Visual Tour</a> ·
     <a href="#security--platform-support">Security &amp; Support</a> ·
     <a href="#quick-install">Quick Install</a> ·
-    <a href="docs/release-0.1.7.md">0.1.7 Release Notes</a> ·
+    <a href="docs/release-0.1.8.md">0.1.8 Release Notes</a> ·
     <a href="#beyond-the-gate">✦ Beyond the Gate</a>
   </p>
 </div>
@@ -34,7 +34,7 @@
 
 ### 1. Check quota without guessing
 
-Your active account stays pinned at the top while backup accounts are grouped by plan and sorted by remaining availability in **Card** or **Row** view. Codex separates `5h / 7d` windows and Credits; Antigravity leads with `Gemini` and shows `Claude / GPT` model groups independently, rendering missing values honestly as `—` without blending totals.
+Your active account stays pinned at the top while backup accounts are grouped by plan and sorted by remaining availability in **Card** or **Row** view. Codex separates `5h / 7d` windows and Credits and also manages **Codex relay stations** directly in the same encrypted pool — tracking local output throughput, cache hit rate, reference API value, and tokens used with zero background proxy; Antigravity leads with `Gemini` and shows `Claude / GPT` model groups independently, rendering missing values honestly as `—` without blending totals.
 
 On macOS, click the AGS menu bar icon to immediately see your active quota and backup accounts in aligned two-column pills. Switching platforms keeps the menu on the same display.
 
@@ -44,7 +44,7 @@ On macOS, click the AGS menu bar icon to immediately see your active quota and b
 
 ### 2. Add accounts without signing out
 
-Sign in through the official website to add accounts one after another **while your desktop client stays signed in**. On Windows, choosing private sign-in copies the link so you can paste it into a private browser window. Drag in `.ags` backups, `.zip` / `.json` files, or paste official Refresh Tokens to preview, rename, and deduplicate by identity; newer or expired credentials for an existing account update in place while keeping your nickname and subscription date (see [Import Format](docs/session-import.md)).
+Sign in through the official website to add accounts one after another **while your desktop client stays signed in**. On Windows, choosing private sign-in copies the link so you can paste it into a private browser window. For Codex, you can also add encrypted relay stations in the Relay tab, pick visible client models, and manually check connectivity. Drag in `.ags` backups, `.zip` / `.json` files, or paste official Refresh Tokens to preview, rename, and deduplicate by identity; newer or expired credentials for an existing account update in place while keeping your nickname and subscription date (see [Import Format](docs/session-import.md)).
 
 | Isolated Browser Login · Incognito & continuous add | Batch Import Preview · Rename, dedup & in-place update |
 | --- | --- |
@@ -62,23 +62,23 @@ Select accounts and set a dedicated password of at least 6 characters to export 
 
 ## Security & Platform Support
 
-- **Zero custom backend, open to audit**: No proprietary servers, no analytics SDKs, and no telemetry. Sign-in only allows official OpenAI and Google auth domains, and you can also run straight from source.
+- **Zero custom backend, open to audit**: No proprietary servers, no desktop analytics SDKs, and no telemetry. Official sign-in only allows OpenAI and Google auth domains; user-added Codex relay stations write native client config with zero local proxy and are only probed on explicit manual refresh. You can also run straight from source.
 - **Strong local encryption**: AGS encrypts stored credentials with `AES-256-GCM`. macOS Keychain or Windows DPAPI protects the master key for the current user. Exported `.ags` backups use a separate password.
 - **No silent overwrites or side effects**: Switching away from an unsaved active login triggers a protection prompt first. AGS only swaps login credentials — never touching chat history or project configs, and never auto-switching in the background.
 - **Clear boundaries**: Only add someone else’s account with explicit permission; this release is strictly local to your machine. See [Account Management Flow](docs/account-management.md) and [Quota Refresh](docs/refresh-behavior.md) for details (docs in Chinese).
 
 | Platform | Status | Capabilities & Requirements |
 | --- | :---: | --- |
-| **Codex** (`codex`) | ✅ Supported | Isolated sign-in, `auth.json` switching, `5h / 7d` quota & Credits (uses the Codex CLI bundled with the desktop app or installed separately; Keychain-only storage is unsupported; API keys have no subscription quota) |
+| **Codex** (`codex`) | ✅ Supported | Isolated sign-in, `auth.json` switching, `5h / 7d` quota & Credits, plus **direct Codex relay station management** (native config switching with zero local proxy, local throughput / cache / estimated value stats, visible model selection, and manual connectivity checks; official accounts use bundled or standalone Codex CLI; Keychain-only storage unsupported; official API keys have no subscription quota) |
 | **Antigravity** (`agy`) | ✅ Supported | Save, import, and manually switch personal Google accounts on macOS and Windows with just the Antigravity 2.x desktop app; model-group quotas and isolated browser sign-in require official `agy` 1.5.9+ CLI (enterprise auth is unverified) |
 
-**0.1.7 Cross-Platform Status**: Verified installation, launch, and automated regression checks across macOS (Apple Silicon / Intel) and Windows x64, with full end-to-end verification completed on Windows 11 for standalone/Microsoft Store Codex and Antigravity 2.x (including official `agy` 1.5.9+ quota renewal and desktop quit/reopen). Two-account round trips under a clean macOS test user still await independent sign-off.
+**0.1.8 Cross-Platform Status**: Verified installation, launch, and automated regression checks across macOS (Apple Silicon / Intel) and Windows x64, covering isolated end-to-end Codex relay switching, multi-file atomic rollback, and local throughput stats. Real-device Windows Codex relay checks and two-account round trips under a clean macOS test user still await independent sign-off.
 
 ---
 
 ## Quick Install
 
-Existing `0.1.0` ~ `0.1.6` users can upgrade in one click inside **Settings → App & Updates → Install & Restart** (`0.1.5+` uses ~560 KB incremental patches automatically). For fresh installs (or replacing an early `1.0.x` test build cleanly at `0.1.7` while keeping all saved accounts), run the one-line installer:
+Existing `0.1.0` ~ `0.1.7` users can upgrade in one click inside **Settings → App & Updates → Install & Restart** (`0.1.5+` uses ~560 KB incremental patches automatically). For fresh installs (or replacing an early `1.0.x` test build cleanly at `0.1.8` while keeping all saved accounts), run the one-line installer:
 
 ```bash
 # macOS (requires macOS 13+, auto-detects Apple Silicon / Intel and installs into /Applications)
@@ -90,15 +90,15 @@ curl -fsSL https://xjzc-mt.github.io/agent-switcher/install.sh | bash
 irm https://xjzc-mt.github.io/agent-switcher/install.ps1 | iex
 ```
 
-Or download a `0.1.7` installer directly:
-[macOS · Apple Silicon (DMG)](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.7/AgentSwitcher-0.1.7-arm64.dmg) · [macOS · Intel (DMG)](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.7/AgentSwitcher-0.1.7-x64.dmg) · [Windows · x64 (EXE)](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.7/AgentSwitcher-Setup-0.1.7-x64.exe)
+Or download a `0.1.8` installer directly:
+[macOS · Apple Silicon (DMG)](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.8/AgentSwitcher-0.1.8-arm64.dmg) · [macOS · Intel (DMG)](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.8/AgentSwitcher-0.1.8-x64.dmg) · [Windows · x64 (EXE)](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.8/AgentSwitcher-Setup-0.1.8-x64.exe)
 
 - **macOS** — Open the DMG and drag AGS into **Applications**. Finish active tasks in the official client before switching. With your confirmation, AGS quits and reopens the desktop client if it was running. For Antigravity, first close any `agy` or IDE sessions that share the login.
 - **Windows** — Run the EXE installer. Finish any CLI or IDE sessions that share the login before switching; if the Codex or Antigravity desktop app is running, AGS can close and reopen it after your confirmation.
 
 ```bash
 shasum -a 256 AgentSwitcher-*.dmg   # macOS. Compare the result with SHA256SUMS from the same release.
-# Windows PowerShell: Get-FileHash .\AgentSwitcher-Setup-0.1.7-x64.exe
+# Windows PowerShell: Get-FileHash .\AgentSwitcher-Setup-0.1.8-x64.exe
 ```
 
 > [!IMPORTANT]
@@ -128,6 +128,7 @@ npm ci && npm run build && npm run gui
 
 # Common CLI commands (close the desktop client before switching; unsaved active accounts require --save-current or --discard-current)
 ags save codex work      # Save the current login
+ags add-relay team --url https://your-relay.example/v1 --key-stdin  # Add an encrypted Codex relay station
 ags list                 # List saved accounts
 ags status               # Inspect active status
 ags use codex work       # Switch to a saved account
@@ -169,4 +170,4 @@ Today, lending an account to a friend still means exporting credentials, while i
 
 </details>
 
-<sub>Note: This teaser previews an upcoming standalone product. AgentSwitcher is strictly local account and quota management with no online relay or sharing features.</sub>
+<sub>Note: This teaser previews an upcoming standalone product for sharing your own machine's spare quota. AgentSwitcher manages local accounts and direct client switching to your existing Codex relay endpoints, with no outbound sharing service.</sub>

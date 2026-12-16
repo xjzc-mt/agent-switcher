@@ -299,5 +299,9 @@ contextBridge.exposeInMainWorld('api', {
    if((id==='codex'||data.find(a=>a.id===id)?.management?.isolatedLogin) && (!browserLogin || browserLogin.ready || browserLogin.updateProfile!==updateProfile)) browserLogin={attempt:++loginSequence,ready:false,isolated:true,account:'等待浏览器登录',updateProfile};
    calls.push({method:'login',id,mode,attempt:browserLogin?.attempt,updateProfile});
    return {ok:true,message:mode==='copy'||(mode==='private'&&!settings.openPrivateLogin)?'链接已复制，可在本机无痕窗口中打开':mode==='private'?'已打开无痕窗口，请完成登录':'已打开浏览器，登录后即可保存账号'};
- },restartClient:async()=>({canceled:true}),cancelLogin:async()=>{browserLogin=undefined;return {ok:true};},
+ },
+ ...(process.argv.includes('--test-relay') && Object.fromEntries(
+   ['getStatus','refreshAccount','addRelay','probeRelay','editRelay','saveCurrentRelay','previewDeleteProfile'].map(method =>
+     [method,(...args)=>ipcRenderer.invoke('fixture-relay',method,...args)]))),
+ restartClient:async()=>({canceled:true}),cancelLogin:async()=>{browserLogin=undefined;return {ok:true};},
 });

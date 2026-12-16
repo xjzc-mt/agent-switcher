@@ -47,6 +47,7 @@ export const isAutoBackup = (name: string) => /^backup-\d+$/.test(name);
 export const compareImportedCredentials = compareCredentialBytes;
 
 export function importGrant(agent: BaseAgent, identity: Identity, bytes: Buffer): string {
+  if (agent.id === 'codex' && identity.id.startsWith('relay:')) return identity.id;
   const token = extractRefreshToken(bytes);
   const apiKey = !token && agent.id === 'codex' && parseJsonBytes<{ OPENAI_API_KEY?: string }>(bytes)?.OPENAI_API_KEY;
   // Codex members and workspaces remain distinct even when an input repeats a token.

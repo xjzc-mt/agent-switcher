@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { processProbeError } from './diagnostics';
 
@@ -22,12 +23,35 @@ export async function macDesktopRunning(name: string, failClosed = false): Promi
   }
 }
 
+// comm contains the executable path without arguments, so a CLI argument can't match a bundle.
+async function executablePaths() {
+  const { stdout } = await run('/bin/ps', ['-xww', '-o', 'comm='], { timeout: 400 });
+  return stdout;
+}
+
+export async function drainMacCodexChildren(probe = executablePaths, wait: (ms: number) => Promise<void> = delay) {
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const started = performance.now();
+    let paths: string;
+    try { paths = await probe(); }
+    catch { return; }
+    if (!/\/(?:ChatGPT|Codex)\.app\/(?:.*\/)?codex[ \t]*$/m.test(paths)) {
+      await wait(250);
+      return;
+    }
+    if (attempt < 15) await wait(Math.max(0, 150 - (performance.now() - started)));
+  }
+}
+
 export async function quitMacDesktop(name: string): Promise<void> {
   await run('osascript', ['-e', `tell ${appReference(name)} to quit`], { timeout: 10000 });
   for (let attempt = 0; attempt < 50; attempt++) {
-    if (!(await macDesktopRunning(name, true))) return;
+    if (!(await macDesktopRunning(name, true))) {
+      if (name === 'Codex') await drainMacCodexChildren();
+      return;
+    }
     if (attempt === 49) throw new Error(`${name} 未能正常退出，请手动退出后重试`);
-    await new Promise(resolve => setTimeout(resolve, 200));
+    await delay(200);
   }
 }
 

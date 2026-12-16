@@ -55,7 +55,7 @@ export function spareQuotaActivity(previous: StatusResult | undefined, current: 
 
 /** The timer, panel-open hint and query cache use the same identity and observation. */
 export function quotaRefreshTimes(status: StatusResult | undefined, interval: RefreshInterval, identity: string, spare: boolean, now = Date.now()) {
-  if (interval === 'manual' || status?.available === false || ['expired', 'unsupported', 'signed-out'].includes(status?.state || '')) {
+  if (interval === 'manual' || (spare && status?.relay) || status?.available === false || ['expired', 'unsupported', 'signed-out'].includes(status?.state || '')) {
     return { refreshAt: Infinity, hotRefreshAt: Infinity };
   }
   const checked = Date.parse(status?.checkedAt || '');

@@ -9,7 +9,7 @@ const ops = ['refresh','switch','save','login','update','import','export','remov
 const triggers = ['manual','automatic','tray','cli','unknown'] as const;
 const agents = [...agentIds,'none'] as const;
 export const codexRpcSteps = ['rpc-initialize','rpc-account-read','rpc-rate-limits','rpc-refresh'] as const;
-const steps = ['cached','cooldown','live-session','read-only','access-valid','access-expired','access-missing',
+const steps = ['relay-probe','cached','cooldown','live-session','read-only','access-valid','access-expired','access-missing',
   'query-start','query-end','query-limited','query-unavailable','query-network','query-access-rejected','query-login-prompt','credential-write','confirm','client-restart','status-read','storage-unavailable',
   'process-unknown','shared-renewal','shared-login-unchanged','rotation','recovery-found','recovery-complete','pending-commit','refresh-revoked','refresh-reused','refresh-expired',
   'recovery-writer','recovery-owner-unknown','recovery-missing','recovery-conflict','recovery-stored',
@@ -27,7 +27,8 @@ type RecordEntry = {
 };
 type RpcDetails = { rpcCode?: number; httpStatus?: number; reason?: 'workspace-routing' | 'token-refresh-failed' };
 function safeRpcDetails(step: Step, details?: RpcDetails): RpcDetails {
-  if (!details || !codexRpcSteps.some(s => s === step)) return {};
+  if (!details || (step !== 'relay-probe' && !codexRpcSteps.some(s => s === step))) return {};
+  if (step === 'relay-probe') details = { httpStatus: details.httpStatus };
   const { rpcCode, httpStatus, reason } = details;
   return {
     rpcCode: typeof rpcCode === 'number' && [-32700,-32600,-32601,-32602,-32603].includes(rpcCode) ? rpcCode : undefined,

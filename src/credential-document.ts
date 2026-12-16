@@ -1,3 +1,4 @@
+import { relayAuth, relayName } from './codex-relay';
 import type { AgentId } from './agents/metadata';
 import { validateName } from './store';
 import { decodeBase64Json, DuplicateFieldError, parseCredentialJson } from './credential-json';
@@ -178,7 +179,9 @@ function normalize(value: ObjectValue, selectedAgent?: string): { agent: AgentId
     ? value.token.trim() : undefined;
   const hasExplicitRefresh = refreshKeys.some(key => own(value, key));
   const flat = [...accessKeys, ...refreshKeys].some(key => own(value, key)) || Boolean(scalarToken);
-  if (!codexTokens && !apiKey && !flat && !token) return;
+  const relay = value.auth_mode === 'ags_relay';
+  if (relay && (codexTokens || apiKey || flat || token)) throw new Error('同一项包含多种登录凭据，请拆分后导入');
+  if (!relay && !codexTokens && !apiKey && !flat && !token) return;
   const explicitRefresh = hasExplicitRefresh ? stringField(value, refreshKeys) : undefined;
   if (explicitRefresh && scalarToken && unwrapAgyRt(explicitRefresh) !== unwrapAgyRt(scalarToken)) {
     throw new Error('同一项包含冲突的凭据字段，请检查后重新导入');
@@ -190,7 +193,7 @@ function normalize(value: ObjectValue, selectedAgent?: string): { agent: AgentId
         ? 'agy'
         : isCodexRt(flatRefresh) ? 'codex' : undefined)
     : undefined;
-  const detected = codexTokens || apiKey ? 'codex' : token ? 'agy' : flatAgent || selectedAgent;
+  const detected = relay || codexTokens || apiKey ? 'codex' : token ? 'agy' : flatAgent || selectedAgent;
   if (detected !== 'codex' && detected !== 'agy') throw new Error('无法识别该平台的客户端凭据');
   if (selectedAgent && detected !== selectedAgent) {
     throw new Error(`凭据属于 ${detected === 'agy' ? 'Antigravity' : 'Codex'}，请切换平台后导入`);
@@ -198,6 +201,10 @@ function normalize(value: ObjectValue, selectedAgent?: string): { agent: AgentId
   const platforms: Record<string, string> = { codex: 'codex', openai: 'codex', chatgpt: 'codex', agy: 'agy', antigravity: 'agy', gemini: 'agy' };
   if (hints.some(hint => own(platforms, hint) && platforms[hint] !== detected)) throw new Error('凭据的平台标识与所选平台不一致');
   if (detected === 'codex') {
+    if (relay) {
+      codexMode(value, 'ags_relay');
+      return { agent: detected, auth: relayAuth(value) };
+    }
     if (apiKey) return { agent: detected, auth: { OPENAI_API_KEY: stringField(value, ['OPENAI_API_KEY'], true), auth_mode: codexMode(value, 'apikey') } };
     const tokenSource = codexTokens ? nestedObject(value.tokens) : value;
     const codexRefresh = codexTokens ? stringField(tokenSource, refreshKeys) : (explicitRefresh ?? scalarToken);
@@ -332,6 +339,7 @@ export function parseCredentialDocument(data: Buffer, agent?: string): { entries
     try { credentials = normalize(value, agent); }
     catch (error) { add({ name, error: (error as Error).message }); return; }
     if (credentials) {
+      if (!name && credentials.auth.auth_mode === 'ags_relay') name = relayName(String(credentials.auth.base_url));
       const bytes = Buffer.from(JSON.stringify(credentials.auth));
       add(bytes.length > 1024 * 1024 ? { name, error: '单个账号凭据超过 1 MB' } : { name, data: bytes, agent: credentials.agent });
       return; // Never descend into tokens or accidentally interpret one account twice.

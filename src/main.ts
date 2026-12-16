@@ -2,7 +2,7 @@ import { app, BrowserWindow, ipcMain, dialog, Tray, Menu, nativeImage, clipboard
 import path from 'path';
 import fs from 'fs';
 import { pathToFileURL } from 'url';
-import { ALL_AGENTS, resolveAgent, dashboard, saveAccount, useAccount, prepareSwitchTarget, previewTraySwitch, removeAccount, previewRemoveAccount, switchBackupNotice, clientSwitchRevision, setCriticalCommitTracker, renameAccount, setAccountSubscription, refreshAccount, prepareLogin, loginStatus, cancelLogin, RemovalPreview } from './accounts';
+import { saveCurrentRelay, addRelayAccount, editRelayAccount, probeRelayDraft, ALL_AGENTS, resolveAgent, dashboard, saveAccount, useAccount, prepareSwitchTarget, previewTraySwitch, removeAccount, previewRemoveAccount, switchBackupNotice, clientSwitchRevision, setCriticalCommitTracker, renameAccount, setAccountSubscription, refreshAccount, prepareLogin, loginStatus, cancelLogin, RemovalPreview } from './accounts';
 import { antigravityLogin } from './antigravity-login';
 import { antigravityCliGuide } from './antigravity-cli';
 import { antigravityAgent } from './agents/antigravity';
@@ -25,7 +25,6 @@ import { AppUpdates } from './app-updates';
 import { createQuitGuard } from './app-quit';
 import { createTrayPanel, type TraySnapshot, type WindowCommand } from './tray-menu';
 import { initializeDiagnostics, runDiagnostic, resultDiagnostic, stepDiagnostic, exportDiagnostics, sourceDiagnosticVersion } from './diagnostics';
-import type { StatusResult } from './agents/base';
 const deletePreviews = new Map<string, { id: string; preview: RemovalPreview; expires: number }>();
 let pendingImport: { id: string; parsed?: ParsedBackup; encrypted?: Buffer; target?: CredentialUpdateTarget; batch?: CredentialBatch; archiveBatch?: CredentialBatch } | undefined;
 let importGeneration = 0;
@@ -355,7 +354,7 @@ app.on('will-quit', () => { quitGuard.markWillQuit(); appUpdates?.stop(); });
 const accountOperations = new Set([
   'save-profile', 'update-from-login', 'delete-profile', 'rename-profile', 'set-profile-subscription', 'use-profile',
   'export-profiles', 'import-refresh-tokens', 'commit-import', 'commit-credential-update', 'launch-login',
-  'save-settings', 'restart-client',
+  'save-settings', 'restart-client', 'add-relay', 'edit-relay', 'save-current-relay',
 ]);
 function handle(channel: string, callback: (...args: any[]) => unknown) {
   ipcMain.handle(channel, async (event, ...args) => {
@@ -368,11 +367,6 @@ function handle(channel: string, callback: (...args: any[]) => unknown) {
       };
       const execute = async () => accountOperations.has(channel) ? quitGuard.run(invoke) : invoke();
       switch (channel) {
-        case 'refresh-account': {
-          const trigger = args[3] === 'tray' ? 'tray' : args[3] === 'automatic' || args[3] === 'on-open' ? 'automatic' :
-            (args[2] || args[3] === 'manual') ? 'manual' : 'automatic';
-          return await runDiagnostic('refresh', args[0], trigger, args[1], execute);
-        }
         case 'use-profile': return await runDiagnostic('switch', args[0], args[2] === 'tray' ? 'tray' : 'manual', args[1], execute);
         case 'save-profile': return await runDiagnostic('save', args[0], 'manual', args[1], execute);
         case 'update-from-login': return await runDiagnostic('update', args[0], 'manual', args[1], execute);
@@ -455,16 +449,15 @@ handle('recheck-antigravity-cli', async () => {
   return getDashboard();
 });
 handle('login-status', async (id: string) => (await isolatedLogin(id))?.status() ?? loginStatus(resolveAgent(id)));
+handle('save-current-relay', saveCurrentRelay);
+handle('add-relay', addRelayAccount);
+handle('edit-relay', editRelayAccount);
+handle('probe-relay', probeRelayDraft);
 handle('refresh-account', async (id: string, name?: string, force = false, source?: string) => {
   if (quitGuard.isClosing()) throw new Error('正在准备退出 AgentSwitcher，请稍后重试');
   if ((suspended || screenLocked) && (source === 'automatic' || source === 'on-open')) return { skipped: true };
-  const result: StatusResult = await refreshAccount(resolveAgent(id), name, force,
-    source === 'on-open' || source === 'automatic' || source === 'detail' ? source : undefined);
-  if (result.authFailure) stepDiagnostic(result.authFailure);
-  const outcome = result.state === 'ok' ? 'ok' : result.state === 'unsupported' ? 'unsupported' :
-    result.state === 'expired' ? 'expired' : result.state === 'unverified' ? 'waiting' : 'failed';
-  resultDiagnostic(outcome, result.fetchedAt);
-  return result;
+  return refreshAccount(resolveAgent(id), name, force,
+    source === 'on-open' || source === 'automatic' || source === 'detail' || source === 'manual' || source === 'tray' ? source : undefined);
 });
 handle('export-diagnostics', async () => {
   const { canceled, filePath } = await dialog.showSaveDialog(mainWindow!, {
