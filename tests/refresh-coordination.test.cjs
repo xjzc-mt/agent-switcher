@@ -20,6 +20,8 @@ function put(name, token = 'first') {
 beforeEach(t => {
   t.mock.timers.enable({ apis: ['Date'], now: 2000000000000 });
   fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+  fs.mkdirSync(store.STORE_DIR, { recursive: true });
+  atomicWrite(path.join(store.STORE_DIR, 'settings.json'), JSON.stringify({ showResetTimes: true, openPrivateLogin: true, liveRefreshInterval: '1m', spareRefreshInterval: '5m' }));
   agent.queryLiveRpc = async () => success();
 });
 
@@ -67,6 +69,7 @@ test('manual refresh reuses a completed query for 30 seconds without extending i
   const changed = accounts.dashboard()[0].profiles.find(profile => profile.name === 'A');
   assert.equal(changed.meta.snapshot.state, 'unverified');
   assert.ok(changed.refreshAt <= Date.now());
+  fs.rmSync(path.join(store.STORE_DIR, 'settings.json'), { force: true });
   fs.mkdirSync(path.join(store.STORE_DIR, 'settings.json')); // Unreadable preferences must preserve local status and explicit refresh.
   assert.equal(accounts.dashboard()[0].profiles.find(p => p.name === 'A').refreshAt, Infinity);
   agent.queryLiveRpc = async () => { queries++; return success(); };

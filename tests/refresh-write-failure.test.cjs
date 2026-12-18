@@ -20,6 +20,7 @@ const quota = { rates: { rateLimits: { primary: { usedPercent: 12 } } } };
 
 test('failed quota metadata commit reports its error, rate limits retries, and later recovers', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 2000000000000 });
+  await require('../dist/settings').saveSettings({ showResetTimes: true, openPrivateLogin: true, liveRefreshInterval: '1m', spareRefreshInterval: '5m' });
   const name = 'metadata', dir = store.profileDir('codex', name);
   utils.atomicWrite(path.join(dir, 'auth.json'), auth(name, 'one'));
   const rpc = t.mock.method(agent, 'queryLiveRpc', async () => quota);

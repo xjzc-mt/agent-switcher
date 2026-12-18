@@ -14,10 +14,12 @@ export function manualRefreshCooldownMs(status?: StatusResult): number {
   return MIN_REFRESH_INTERVAL_MS;
 }
 
-export const refreshPeriodMs: Record<RefreshInterval, number> = {
-  '1m': 60000, '3m': 180000, '5m': 300000,
-  '15m': 900000, '30m': 1800000, manual: Infinity,
-};
+export function refreshPeriodMs(interval: RefreshInterval): number {
+  if (interval === 'manual') return Infinity;
+  const match = /^(\d{1,5})m$/.exec(interval);
+  const minutes = match ? Math.max(1, Math.min(1440, Number(match[1]))) : 5;
+  return minutes * 60000;
+}
 
 function quotaWindows(status?: StatusResult) {
   const windows = new Map<string, QuotaWindow>();
@@ -60,10 +62,10 @@ export function quotaRefreshTimes(status: StatusResult | undefined, interval: Re
   }
   const checked = Date.parse(status?.checkedAt || '');
   if (!status || !Number.isFinite(checked)) return { refreshAt: now, hotRefreshAt: now };
-  const period = refreshPeriodMs[interval];
+  const period = refreshPeriodMs(interval);
   const fraction = createHash('sha256').update(JSON.stringify([identity, checked])).digest().readUInt32BE(0) / 0xffffffff;
   const windows = [...quotaWindows(status).values()];
-  const floor = checked + (interval === '1m' ? 52000 : MIN_REFRESH_INTERVAL_MS);
+  const floor = checked + (period <= 60000 ? 52000 : MIN_REFRESH_INTERVAL_MS);
   const exhausted = spare && (status.state === 'ok' || status.state === 'error')
     ? windows.filter(w => w.usedPercent >= 100 && (w.resetsAt || 0) * 1000 > checked) : [];
   const reset = Math.min(...exhausted.map(w => w.resetsAt! * 1000));
@@ -76,9 +78,9 @@ export function quotaRefreshTimes(status: StatusResult | undefined, interval: Re
   }
   const activity = spare && status.state === 'ok' ? status.spareActivity : undefined;
   let base = period, ceiling = Infinity;
-  if (activity?.activeRounds) base = Math.max(300000, period / 2);
+  if (activity?.activeRounds) base = Math.min(period, Math.max(300000, period / 2));
   else if (activity && activity.unchangedRounds >= 3) {
-    ceiling = refreshPeriodMs['30m'];
+    ceiling = Math.max(period, 1800000);
     base = Math.min(ceiling, period * 2);
   }
   let refreshAt = checked + Math.min(ceiling, Math.round(base * (0.88 + 0.27 * fraction)));

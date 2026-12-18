@@ -14,7 +14,7 @@ const dir=name=>store.profileDir('codex',name),file=d=>path.join(d,'auth.json');
 const put=(d,user,v,dated)=>atomicWrite(file(d),auth(user,v,dated));
 const version=d=>JSON.parse(readCredentialFile(file(d))).tokens.refresh_token;
 const success=()=>({account:{type:'chatgpt',planType:'plus'},rates:{rateLimits:{primary:{usedPercent:30,windowDurationMins:300}}}});
-beforeEach(()=>{fs.rmSync(store.STORE_DIR,{recursive:true,force:true});fs.rmSync(agent.homeDir,{recursive:true,force:true});agent.queryLiveRpc=async()=>success();});
+beforeEach(()=>{fs.rmSync(store.STORE_DIR,{recursive:true,force:true});fs.mkdirSync(store.STORE_DIR,{recursive:true});atomicWrite(path.join(store.STORE_DIR,'settings.json'),JSON.stringify({showResetTimes:true,openPrivateLogin:true,liveRefreshInterval:'1m',spareRefreshInterval:'5m'}));fs.rmSync(agent.homeDir,{recursive:true,force:true});agent.queryLiveRpc=async()=>success();});
 
 test('an email conflict backs off on both the dashboard and backend until registration is corrected', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
@@ -294,8 +294,24 @@ test('live refresh avoids forcing refreshToken rotation while desktop client is 
     const result = await accounts.refreshAccount(rpcAgent, undefined, true);
     assert.equal(result.state, 'error');
     assert.equal(result.authExpired, false);
-    assert.match(result.extra, /客户端正在运行/);
+    assert.equal(result.authFailure, 'authentication-rejected');
+    assert.match(result.extra, /官方拒绝.*更新凭据/);
   } finally { clients.runningClients = prev; }
+});
+
+test('local login only replaces a saved card with a proven newer generation', async () => {
+  put(dir('saved'),'local',2);
+  store.writeProfileMeta('codex','saved',{snapshot:{available:true,state:'expired',authExpired:true}});
+  for (const v of [2,1,0,3]) {
+    put(agent.homeDir,'local',v,!!v);
+    assert.equal(accounts.loginStatus(agent).existingProfileUpdatable,v===3);
+    if (v===3) break;
+    await assert.rejects(accounts.saveAccount(agent,'alias'),/已存在/);
+    assert.equal(store.readProfileMeta('codex','saved').snapshot.state,'expired');
+  }
+  assert.equal((await accounts.saveAccount(agent,'alias')).profile,'saved');
+  assert.equal(version(dir('saved')),'refresh-local-3');
+  assert.equal(accounts.dashboard()[0].active,'saved');
 });
 
 test('a busy Codex client owns live renewal while a spare account can still rotate', async t => {

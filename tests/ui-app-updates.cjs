@@ -83,7 +83,7 @@ module.exports = suite(
     await click('#utilitySettings');
     await until(`(() => { const v = document.querySelector('#workspaceContent').getBoundingClientRect(), p = document.querySelector('#appUpdatePanel')?.getBoundingClientRect(); return !!p && p.bottom <= v.bottom + 1; })()`);
     const inSettings = await badgeInfo();
-    assert.ok(inSettings.hidden && !inSettings.btnState && inSettings.title === '返回账号' && inSettings.aria === '返回账号');
+    assert.ok(inSettings.hidden && !inSettings.btnState && inSettings.title === '返回' && inSettings.aria === '返回');
     assert.deepEqual(await run(`({ state: document.querySelector('#appUpdatePanel').dataset.updateState, badge: document.querySelector('#appUpdateBadge').textContent, diffBorder: getComputedStyle(document.querySelector('.app-update-card')).borderTopColor !== getComputedStyle(document.querySelector('.settings-preferences')).borderTopColor })`), { state: 'downloaded', badge: '待安装', diffBorder: true });
     await run(`sessionStorage.removeItem('fixtureAppUpdateState')`);
     window.setSize(880, 740);
@@ -208,7 +208,7 @@ module.exports = suite(
       assert.equal(await run(`document.documentElement.scrollWidth > innerWidth || document.querySelector('#appUpdatePanel').scrollWidth > document.querySelector('#appUpdatePanel').clientWidth`), false);
       const layout = await run(`(()=>{const panel=document.querySelector('.settings-layout').getBoundingClientRect(),area=document.querySelector('#workspaceContent').getBoundingClientRect();return {width:panel.width,center:Math.abs((panel.left-area.left)-(area.right-panel.right)),rows:[...document.querySelectorAll('.setting-row')].map(row=>{const label=row.querySelector('strong').getBoundingClientRect(),options=row.querySelector('.setting-options'),rect=options.getBoundingClientRect();return {height:row.getBoundingClientRect().height,optWidth:Math.round(rect.width),clipped:[...options.querySelectorAll('span')].some(s=>s.scrollWidth>s.clientWidth+1),aligned:Math.abs((label.top+label.bottom)/2-(rect.top+rect.bottom)/2)<1}})}})()`);
       assert.ok(layout.width <= 560 && layout.center < 2, JSON.stringify(layout));
-      assert.ok(layout.rows.length === 4 && layout.rows.every(row=>row.aligned&&row.height<=50&&row.optWidth===layout.rows[0].optWidth&&!row.clipped), JSON.stringify(layout));
+      assert.ok(layout.rows.length === 2 && layout.rows.every(row=>row.aligned&&row.height<=50&&row.optWidth===layout.rows[0].optWidth&&!row.clipped), JSON.stringify(layout));
     }
   },
 );

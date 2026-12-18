@@ -29,7 +29,7 @@ export function initialWindowHeight(platform: NodeJS.Platform, workAreaHeight?: 
 }
 
 export function windowChromeOptions(platform: NodeJS.Platform): Partial<BrowserWindowConstructorOptions> {
-  if (platform === 'darwin') return { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 18, y: 18 } };
+  if (platform === 'darwin') return { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 16, y: 14 } };
   if (platform === 'win32') {
     return {
       titleBarStyle: 'hidden',

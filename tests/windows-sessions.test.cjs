@@ -164,6 +164,21 @@ test('Windows restarts the registered Codex desktop and waits for its backend wh
   running = [terminal,other]; // The user quit during the confirmation dialog.
   await assert.rejects(clients.quitClients(reopenConfirmed),/已退出/);
   assert.equal(launch.mock.callCount(),1);
+  // Drain the remembered closed target, then verify cold-launching Store Codex without a prior quit.
+  await clients.openClients(['Codex']);
+  assert.equal(launch.mock.callCount(),2);
+  const prevLocal = process.env.LOCALAPPDATA;
+  process.env.LOCALAPPDATA = root;
+  const storeMock = t.mock.method(require('../dist/windows-codex').codexStore, 'packageRoots', () => [packageRoot]);
+  try {
+    running = [terminal];
+    await clients.openClients(['Codex']);
+    assert.equal(launch.mock.callCount(),3);
+  } finally {
+    storeMock.mock.restore();
+    if (prevLocal === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = prevLocal;
+  }
 
   const regular = path.join(root, 'Programs', 'OpenAI', 'Codex', 'Codex.exe');
   const resources = path.join(path.dirname(regular), 'resources');

@@ -27,10 +27,8 @@ interface Handlers {
 
 // Only transport and process lifetime are shared; each caller owns its protocol.
 export function startCodexProcess(binary: string, home: string, handlers: Handlers) {
-  if (process.platform === 'win32') {
-    const issue = codexFileIssue(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), true);
-    if (issue) throw new Error(issue);
-  }
+  const issue = codexFileIssue(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), true);
+  if (issue) throw new Error(issue);
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of Object.keys(env)) {
     if (isolatedVariables.has(key.toUpperCase())) delete env[key];

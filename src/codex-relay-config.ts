@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { parse } from 'smol-toml';
+import { parse, stringify } from 'smol-toml';
+import { inspectCodexConfig, type CodexConfig } from './codex-file-auth';
 import type { CredentialFiles, LiveMutationJournal } from './agents/base';
 import { atomicWrite, fingerprint, parseJsonBytes, readBuffer, replaceFiles } from './utils';
 import { normalizeRelayBaseUrl, readRelay, relayAuth, relayName, relayProviderId, type RelayAuth } from './codex-relay';
@@ -110,23 +111,45 @@ function* statements(text: string) {
   if (start < text.length) yield { raw: text.slice(start), comment: comment < 0 ? '' : text.slice(comment) };
 }
 
-function patchConfig(home: string, original: string, auth: RelayAuth | undefined, name: string, catalog?: string) {
+function patchConfig(home: string, original: string, auth: RelayAuth | undefined, name: string, drop: Set<string>, catalog?: string) {
   const eol = original.includes('\r\n') ? '\r\n' : '\n';
   const roots: string[] = [], tables: string[] = [];
   const overrides = new Set<string>();
   parse(original); // Validate the whole file before removing even AGS-managed tables.
-  let root = true, managed = false;
+  let root = true, managed = false, providerTable = false;
+  const removeProvider = (key: string) => key.startsWith('ags_') || (key === 'openai' && drop.has('openai'));
   for (const { raw, comment } of statements(original)) {
     const line = raw.trimStart();
     if (line.startsWith('[')) {
       root = false;
       const section = parse(raw) as Config;
-      managed = Object.keys(section.model_providers ?? {}).some(k => k.startsWith('ags_'));
+      const keys = Object.keys(section.model_providers ?? {});
+      providerTable = !!section.model_providers && !keys.length;
+      managed = keys.some(removeProvider);
     }
     if (!root) {
-      if (!managed || !line.trim() || line.startsWith('#')) tables.push(raw);
+      const skip = managed || (providerTable && !line.startsWith('[') && Object.keys(parse(raw)).some(removeProvider));
+      if (!skip || !line.trim() || line.startsWith('#')) tables.push(raw);
       else if (comment) tables.push(comment);
       continue;
+    }
+    if (drop.size && line.trim() && !line.startsWith('#')) {
+      const fields = parse(raw);
+      const key = Object.keys(fields)[0];
+      if (key !== 'openai' && drop.has(key)) {
+        if (comment) roots.push(comment);
+        continue;
+      }
+      // Dotted assignments and inline provider maps need the same treatment as table headers.
+      if (key === 'model_providers' && typeof fields[key] === 'object' && fields[key]) {
+        const entries = Object.entries(fields[key]);
+        const keep = entries.filter(([id]) => !removeProvider(id));
+        if (keep.length !== entries.length) {
+          if (comment) roots.push(comment);
+          if (keep.length) tables.push(stringify({ model_providers: Object.fromEntries(keep) }) + eol);
+          continue;
+        }
+      }
     }
     // Undo only our own previous overrides before deciding which keys to take over.
     if (/^# ags:override [a-f0-9]{64}$/.test(comment.trim()) && /^(model|model_catalog_json) = /.test(line)) {
@@ -202,12 +225,28 @@ export function liveRelay(home: string, bytes: Buffer | null) {
 
 const same = (a: Buffer | null, b: Buffer | null) => a === b || !!(a && b && a.equals(b));
 export class CodexJournal implements LiveMutationJournal {
-  private changes: { file: string; before: Buffer | null; after: Buffer | null }[] = [];
+  constructor(private readonly restoreConfig = false) {}
+
+  private backup(home: string, key: string, bytes: Buffer) {
+    const base = path.join(home, key + '.bak');
+    const file = fs.existsSync(base) ? base + '.' + Date.now() : base;
+    const fd = fs.openSync(file, 'wx', 0o600);
+    try {
+      fs.writeFileSync(fd, bytes);
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
+    this.changes.push({ file, before: null, after: bytes, backupOf: path.join(home, key) });
+    if (!same(readBuffer(file), bytes)) throw new Error('无法确认配置备份，已取消切换');
+  }
+
+  private changes: { file: string; before: Buffer | null; after: Buffer | null; backupOf?: string }[] = [];
   hasMutations() { return this.changes.length > 0; }
   restore() {
     const failures: unknown[] = [];
-    for (const { file, before, after } of this.changes.splice(0).reverse()) {
+    for (const { file, before, after, backupOf } of this.changes.splice(0).reverse()) {
       try {
+        // Keep the only original if a later external edit or rollback failure prevented restoration.
+        if (backupOf && !same(readBuffer(backupOf), after)) continue;
         if (!same(readBuffer(file), after)) continue;
         if (before) atomicWrite(file, before);
         else fs.rmSync(file, { force: true });
@@ -216,19 +255,46 @@ export class CodexJournal implements LiveMutationJournal {
     if (failures.length) throw new AggregateError(failures, '未能完整恢复 Codex 配置，请核对客户端文件');
   }
   apply(home: string, bytes: Buffer | null, findBinary: () => string | undefined, name?: string) {
+    const state = inspectCodexConfig(home);
+    if (state.blocked) throw new Error(state.blocked);
+    if (state.recovery && !this.restoreConfig) throw new Error(state.recovery + ' 请先确认恢复配置');
     const auth = readRelay(bytes);
     const before: CredentialFiles = {};
     for (const file of [configFile, authFile, catalogFile]) before[file] = readBuffer(path.join(home, file));
+    const profile = state.profileFile && path.join(home, state.profileFile);
+    const profileBefore = profile ? readBuffer(profile) : null;
     const catalog = modelCatalog(home, auth?.starred_models ?? [], findBinary);
     const original = before[configFile]?.toString() ?? '';
-    const config = patchConfig(home, original, auth, name || (auth ? relayName(auth.base_url) : ''), catalog ? path.resolve(home, catalogFile) : undefined);
+    const config = patchConfig(home, state.broken === configFile ? '' : original, auth, name || (auth ? relayName(auth.base_url) : ''), state.drop, catalog ? path.resolve(home, catalogFile) : undefined);
+    const verify = (checked: CodexConfig) => {
+      if (checked.blocked || checked.recovery || (checked.provider ?? 'openai') !== (auth ? relayProviderId(auth) : 'openai')) {
+        throw new Error('无法确认目标模型服务和文件登录配置，已取消切换');
+      }
+    };
+    verify(inspectCodexConfig(home, false, undefined, config));
     const target: CredentialFiles = {
       [catalogFile]: catalog,
       [configFile]: config === original ? before[configFile] : Buffer.from(config),
       [authFile]: auth ? Buffer.from(JSON.stringify({ auth_mode: 'apikey', OPENAI_API_KEY: auth.api_key })) : bytes,
     };
+    if (state.broken && state.broken !== configFile) {
+      before[state.broken] = profileBefore;
+      target[state.broken] = null;
+    }
     try {
+      if (state.backupAuth && before[authFile]) this.backup(home, authFile, before[authFile]);
+      for (const key of new Set([state.broken, state.backupConfig ? configFile : undefined])) {
+        if (!key) continue;
+        const bytes = before[key];
+        if (!bytes) throw new Error('待备份配置已变化，请重新核对');
+        this.backup(home, key, bytes);
+      }
       for (const [key, after] of Object.entries(target)) {
+        if (profile && !same(readBuffer(profile), profileBefore)) throw new Error('Codex 配置档案已变化，请重新核对');
+        if (key === authFile) {
+          if (!same(readBuffer(path.join(home, configFile)), target[configFile])) throw new Error('客户端配置已变化，请重新核对');
+          verify(inspectCodexConfig(home));
+        }
         if (same(before[key], after)) continue;
         const file = path.join(home, key);
         if (!same(readBuffer(file), before[key])) throw new Error('客户端配置已变化，请重新核对');

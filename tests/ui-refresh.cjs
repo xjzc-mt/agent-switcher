@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const {antigravityRenewalHint}=require('../dist/agents/antigravity');
 
 module.exports = suite(
-  { width: 1120, height: 740, additionalArguments: ['--test-manual-refresh'] },
+  { width: 1120, height: 740 },
   async ({ window, run, load, pause, until }) => {
     const calls=()=>run(`window.testApi.calls().filter(c=>c.method==='refresh')`);
     const idle=async()=>{for(let i=0;i<100;i++){if(await run(`refreshQueue.jobs.size===0&&!refreshBatches.size`))return;await pause(20);}throw new Error('refresh did not finish');};
@@ -11,18 +11,33 @@ module.exports = suite(
     const close=()=>run(`{const d=document.querySelector('dialog[open]');d.querySelector('[data-close-dialog]').click();d.dismissAccountDialog();}`);
 
     const setIntervals=async(live,spare)=>{
-      await run(`selectTab('settings')`);
-      if (await run(`settings.liveRefreshInterval!=='${live}'`)) {
-        await run(`document.querySelector('[name="liveRefreshInterval"][value="${live}"]').click()`);
-        await until(`settings.liveRefreshInterval==='${live}'&&!document.querySelector('.setting-options input').disabled`);
-      }
-      if (await run(`settings.spareRefreshInterval!=='${spare}'`)) {
-        await run(`document.querySelector('[name="spareRefreshInterval"][value="${spare}"]').click()`);
-        await until(`settings.spareRefreshInterval==='${spare}'&&!document.querySelector('.setting-options input').disabled`);
-      }
       await run(`selectTab('codex')`);
+      if (await run(`!refreshPopoverOpen`)) await run(`$('btnRefreshClock').click()`);
+      assert.equal(await run(`!$('refreshPopover').hidden`),true);
+      for (const [kind, val] of [['live', live], ['spare', spare]]) {
+        const wantOn = val !== 'manual';
+        if (wantOn) {
+          const mins = String(Number.parseInt(val, 10));
+          await run(`{const inp=$('refresh-${kind}-input');inp.focus();inp.value=${JSON.stringify(mins)};inp.dispatchEvent(new Event('input',{bubbles:true}));inp.blur();}`);
+        } else if (await run(`$('refresh-${kind}-switch').getAttribute('aria-checked')==='true'`)) {
+          await run(`$('refresh-${kind}-switch').click()`);
+        }
+      }
+      await run(`document.body.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}))`);
+      assert.equal(await run(`$('refreshPopover').hidden`),true);
+      await until(`settings.liveRefreshInterval==='${live}'&&settings.spareRefreshInterval==='${spare}'`);
     };
     await load();await idle();
+    assert.equal(await run(`$('refreshClockSummary').textContent`),'手动');
+    await run(`$('btnRefreshClock').click()`);
+    assert.deepEqual(await run(`[
+      $('refresh-live-input').value, $('refresh-live-switch').getAttribute('aria-checked'),
+      $('refresh-spare-input').value, $('refresh-spare-switch').getAttribute('aria-checked'),
+    ]`), ['1', 'false', '5', 'false'], 'First-time manual default pre-fills 1m and 5m while keeping both switches off');
+    await run(`$('btnRefreshClock').click()`);
+    await run(`selectTab('settings')`);
+    assert.equal(await run(`document.querySelectorAll('[name="liveRefreshInterval"],[name="spareRefreshInterval"]').length`),0,'Refresh frequency controls moved from settings to workbench popover');
+    await run(`selectTab('codex')`);
     assert.equal((await calls()).length,0,'Manual startup must not query overdue accounts');
     window.webContents.send('quota-open', 'codex');
     await pause(1100);
@@ -37,10 +52,17 @@ module.exports = suite(
     await run(`document.querySelector('#btnRefresh').click()`);await idle();
     assert.equal((await calls()).length-beforeManualAll,4,'Manual mode keeps the explicit full refresh available');
     await setIntervals('5m','30m');
+    assert.equal(await run(`$('refreshClockSummary').textContent`),'5m/30m');
+    await setIntervals('390m','manual');
+    assert.equal(await run(`$('refreshClockSummary').textContent`),'主6.5h');
+    await setIntervals('manual','300m');
+    assert.equal(await run(`$('refreshClockSummary').textContent`),'备5h');
+    await setIntervals('5m','30m');
     const beforeQueued=(await calls()).length;
     await run(`window.refreshTestApi.blockAll();window.importBatch=Promise.all(agentsData[0].profiles.map(p=>requestRefresh('codex',p.name,true,1)));void 0`);
     await until(`refreshQueue.running===3&&refreshQueue.jobs.size===4`);
     await setIntervals('1m','manual');
+    assert.equal(await run(`$('refreshClockSummary').textContent`),'主1m');
     await run(`window.refreshTestApi.releaseAll();window.importBatch`);await idle();
     assert.equal((await calls()).length-beforeQueued,3,'Switching spare to manual drops queued spare jobs while keeping live interval independent');
     await setIntervals('5m','30m');

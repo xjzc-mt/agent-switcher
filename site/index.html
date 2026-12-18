@@ -1,12 +1,12 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-release-version="0.1.8">
+<html lang="zh-CN" data-release-version="0.1.9">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>AgentSwitcher · AGS — AI 编程 Agent 多账号与额度管理工具</title>
     <meta
       name="description"
-      content="把个人号、团队号、Codex 中转站或伙伴借用的 Codex、Antigravity 账号放进同一个桌面窗口：余量与速率一眼看清，点一下顺手切换。零自建后端，本地 AES-256-GCM 加密，支持 macOS 与 Windows。"
+      content="把个人号、团队号、Codex API 或伙伴借用的 Codex、Antigravity 账号放进同一个桌面窗口：余量、余额与速率一眼看清，点一下顺手切换。零自建后端，本地 AES-256-GCM 加密，支持 macOS 与 Windows。"
     />
     <meta property="og:type" content="website" />
     <meta property="og:title" content="AgentSwitcher · AGS" />
@@ -102,7 +102,7 @@
               <div>
                 <p class="hero-motto" data-i18n="hero.motto">与 Agent 并肩，与伙伴同行，携手走向 AGI 之门。</p>
                 <div class="hero-version-line">
-                  <span class="version-pill" id="heroReleaseTag">v0.1.8</span>
+                  <span class="version-pill" id="heroReleaseTag">v0.1.9</span>
                   <span class="hero-compat" data-i18n="hero.compat">支持 macOS 13+ 与 Windows x64 · Codex &amp; Antigravity</span>
                 </div>
               </div>
@@ -110,7 +110,7 @@
 
             <h1 data-i18n="hero.title">多个 AI 编程账号，余量一眼看清，点一下就切</h1>
             <p class="hero-lead" data-i18n="hero.lead">
-              写到一半触发限额，不用挨个登出试运气。把个人号、团队号、Codex 中转站或伙伴借用的 Codex 与 Antigravity 放进同一个桌面窗口：余量与中转速率一目了然，切号不丢聊天记录，也不误覆盖原有主号。
+              写到一半触发限额，不用挨个登出试运气。把个人号、团队号、Codex API 或伙伴借用的 Codex 与 Antigravity 放进同一个桌面窗口：余量、余额与速率一目了然，支持框选多选与拖拽调序，切号不丢聊天记录，也不误覆盖原有主号。
             </p>
           </div>
 
@@ -168,7 +168,7 @@
                 <a
                   id="heroMacArmLink"
                   class="dock-link"
-                  href="https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.8/AgentSwitcher-0.1.8-arm64.dmg"
+                  href="https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.9/AgentSwitcher-0.1.9-arm64.dmg"
                   data-os-only="mac"
                   data-track-download="mac-arm:hero"
                   data-i18n="hero.dlMacArm"
@@ -178,7 +178,7 @@
                 <a
                   id="heroMacIntelLink"
                   class="dock-link"
-                  href="https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.8/AgentSwitcher-0.1.8-x64.dmg"
+                  href="https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.9/AgentSwitcher-0.1.9-x64.dmg"
                   data-os-only="mac"
                   data-track-download="mac-intel:hero"
                   data-i18n="hero.dlMacIntel"
@@ -188,7 +188,7 @@
                 <a
                   id="heroWinLink"
                   class="dock-link"
-                  href="https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.8/AgentSwitcher-Setup-0.1.8-x64.exe"
+                  href="https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.9/AgentSwitcher-Setup-0.1.9-x64.exe"
                   data-os-only="win"
                   data-track-download="win-x64:hero"
                   data-i18n="hero.dlWin"
@@ -270,7 +270,7 @@
               />
               <figcaption>
                 <span id="stageCaption" data-i18n="stage.capCards">
-                  当前账号置顶，备用账号按套餐归组并按可用余量排好序，右侧点一下即可顺手切换。
+                  当前使用置顶，其他备用按套餐归组并按可用余量排好序，支持拖拽分组调序、按类型搜索与一键启动客户端。
                 </span>
                 <span class="stage-note" data-i18n="stage.demoNote">
                   真实桌面界面截图（演示数据，不含真实凭据）
@@ -296,7 +296,7 @@
                 <p class="pain-quote" data-i18n="w1.pain">「限额弹窗来了，手里五六个号，哪个还有余量全靠盲试？」</p>
                 <h3 data-i18n="w1.title">看余量，不盲猜；异常直接说清原因</h3>
                 <p class="story-desc" data-i18n="w1.desc">
-                  当前账号置顶，备用池按套餐归组并按可用余量排序，账号多时一键切到紧凑单行横向比对。Codex 分列 5h / 7d 与 Credits，同时支持直接托管 Codex 中转站——零本地代理直写原生配置，按本机记录展示输出吞吐速率、缓存命中与参考价值；Antigravity 以 Gemini 为主并独立展示 Claude / GPT 模型组。遇到网络波动或接口限流直接给出四字原因；macOS 还可从菜单栏小窗点选速切。
+                  当前使用置顶，其他备用按套餐归组并按可用余量排序，支持拖拽分组调序、自定义分钟自动刷新与紧凑单行对比。Codex 分列 5h / 7d 与 Credits，并支持直接托管官方与中转 Codex API——零本地代理直写原生配置，手动刷新可查主流平台剩余余额并展示本机吞吐与缓存；Antigravity 以 Gemini 为主并独立展示 Claude / GPT 模型组。遇到网络波动或接口限流直出原因；macOS 还可从菜单栏小窗速切。
                 </p>
                 <div class="pill-tabs" role="tablist">
                   <button
@@ -341,7 +341,7 @@
                 <p class="pain-quote" data-i18n="w2.pain">「新添号或导入朋友借的号，生怕把当前主号挤掉线？」</p>
                 <h3 data-i18n="w2.title">添号不掉线，拖入文件或粘贴 Token 一步到位</h3>
                 <p class="story-desc" data-i18n="w2.desc">
-                  浏览器独立授权支持无痕与连续添加，当前客户端全程保持登录；Codex 还可在「中转站」标签填写接口地址与密钥加密托管，按需勾选可见模型并手动测速验活。也支持直接拖入 <code>.ags</code> 备份、<code>.zip</code> / <code>.json</code> 文件，或粘贴一行/多行官方 Refresh Token，导入前逐条筛选、改名并按账号身份去重。
+                  浏览器独立授权支持无痕与连续添加，当前客户端全程保持登录；Codex 还可在「API」标签加密托管接口地址与密钥，按需勾选可见模型并手动测速查余额。主窗口任意页面可直接拖入 <code>.ags</code> 备份、<code>.zip</code> / <code>.json</code> 文件，或粘贴一行/多行官方 Refresh Token，导入前逐条筛选、改名并按账号身份去重。
                 </p>
                 <div class="pill-tabs" role="tablist">
                   <button
@@ -386,7 +386,7 @@
                 <p class="pain-quote" data-i18n="w3.pain">「换电脑迁移怕漏号，删号怕把聊天记录和配置一起清掉？」</p>
                 <h3 data-i18n="w3.title">加密迁移随身带，移除前摊开核对范围</h3>
                 <p class="story-desc" data-i18n="w3.desc">
-                  勾选账号并设置独立密码，即可导出 <code>.ags</code> 加密备份，在 Mac 与 Windows 之间安全恢复，避免明文凭据散落。移除账号前先明确列出影响范围，默认仅清理 AGS 内的备份，完整保留官方客户端登录、聊天历史与项目配置。
+                  在工作区拉框多选或点击「管理」勾选条目，设置独立密码即可导出 <code>.ags</code> 加密备份，在 Mac 与 Windows 之间安全恢复，避免明文凭据散落。移除前先明确列出影响范围，默认仅清理 AGS 内的备份，完整保留官方客户端登录、聊天历史与项目配置。
                 </p>
                 <div class="pill-tabs" role="tablist">
                   <button
@@ -452,7 +452,7 @@
                   <div>
                     <strong data-i18n="security.p1Title">零自建后端，桌面端无遥测</strong>
                     <p data-i18n="security.p1Desc">
-                      桌面应用不含任何统计 SDK 与遥测上报，官方授权仅放行 OpenAI 与 Google 域名，手动添加的 Codex 中转站仅在点击刷新/测速时验活、绝不后台轮询，更新直连 GitHub 并核验 Ed25519 签名。
+                      桌面应用不含任何统计 SDK 与遥测上报，官方授权仅放行 OpenAI 与 Google 域名，手动添加的 Codex API 仅在点击刷新/测速时验活查额、绝不后台轮询，更新直连 GitHub 并核验 Ed25519 签名。
                     </p>
                   </div>
                 </li>
@@ -521,7 +521,7 @@
                         <span class="status-badge status-ready" data-i18n="support.bothOs">macOS · Win</span>
                       </td>
                       <td data-i18n="support.codexDesc">
-                        支持独立登录、<code>auth.json</code> 切换、5h / 7d 额度与 Credits，并支持 <strong>Codex 中转站直连管理</strong>（原生配置零代理切换、本机吞吐/缓存/参考价值统计、可见模型勾选与手动验活；官方账号需 Codex CLI，暂不支持仅存钥匙串登录）。
+                        支持独立登录、<code>auth.json</code> 切换、5h / 7d 额度与 Credits，并支持 <strong>Codex API 直连管理</strong>（原生配置零代理切换、主流平台手动查余额、本机吞吐/缓存统计、可见模型勾选与配置异常一键恢复；官方账号需 Codex CLI，暂不支持仅存钥匙串登录）。
                       </td>
                     </tr>
                     <tr>
@@ -588,7 +588,7 @@
                   <span data-i18n="install.tabWin">Windows (x64)</span>
                 </button>
               </div>
-              <span class="version-pill" id="installVersionPill">v0.1.8</span>
+              <span class="version-pill" id="installVersionPill">v0.1.9</span>
             </div>
 
             <div class="install-pane" id="installPaneMac" data-os-pane="mac">
@@ -625,7 +625,7 @@
                   <a
                     id="macArmDownload"
                     class="btn btn-primary"
-                    href="https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.8/AgentSwitcher-0.1.8-arm64.dmg"
+                    href="https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.9/AgentSwitcher-0.1.9-arm64.dmg"
                     data-track-download="mac-arm:install"
                     data-i18n="install.btnMacArm"
                   >
@@ -634,7 +634,7 @@
                   <a
                     id="macIntelDownload"
                     class="btn btn-secondary"
-                    href="https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.8/AgentSwitcher-0.1.8-x64.dmg"
+                    href="https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.9/AgentSwitcher-0.1.9-x64.dmg"
                     data-track-download="mac-intel:install"
                     data-i18n="install.btnMacIntel"
                   >
@@ -701,7 +701,7 @@
                   <a
                     id="windowsDownload"
                     class="btn btn-primary"
-                    href="https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.8/AgentSwitcher-Setup-0.1.8-x64.exe"
+                    href="https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.9/AgentSwitcher-Setup-0.1.9-x64.exe"
                     data-track-download="win-x64:install"
                     data-i18n="install.btnWin"
                   >
@@ -723,14 +723,14 @@
                       type="button"
                       class="copy-btn"
                       id="winVerifyCopyBtn"
-                      data-copy="Get-FileHash .\AgentSwitcher-Setup-0.1.8-x64.exe"
+                      data-copy="Get-FileHash .\AgentSwitcher-Setup-0.1.9-x64.exe"
                       data-track-command="verify-win"
                       data-i18n="common.copy"
                     >
                       复制
                     </button>
                   </div>
-                  <pre><code id="winVerifyCode">Get-FileHash .\AgentSwitcher-Setup-0.1.8-x64.exe</code></pre>
+                  <pre><code id="winVerifyCode">Get-FileHash .\AgentSwitcher-Setup-0.1.9-x64.exe</code></pre>
                 </div>
               </div>
             </div>
@@ -824,7 +824,7 @@ ags use codex work    # 切换至指定账号</code></pre>
             <details class="faq-item" data-track-details="faq-migrate">
               <summary data-i18n="faq.q3">换新电脑怎么把所有账号安全搬过去？</summary>
               <p data-i18n="faq.a3">
-                点击账号列表右上角的「管理」，勾选要带走的账号并导出 <code>.ags</code> 加密备份（需设独立密码）。在新电脑打开 AGS，将 <code>.ags</code> 文件直接拖进「添加账号」弹窗，输密码预览后即可一键恢复，支持 macOS 与 Windows 跨系统迁移。
+                在工作区拉框多选或点右上角「管理」勾选要带走的条目，导出 <code>.ags</code> 加密备份（需设独立密码）。在新电脑打开 AGS，把 <code>.ags</code> 文件直接拖进主窗口，输密码预览后即可一键恢复，支持 macOS 与 Windows 跨系统迁移。
               </p>
             </details>
 
@@ -892,7 +892,7 @@ ags use codex work    # 切换至指定账号</code></pre>
                 去 GitHub 点 Star 并订阅 Releases
               </a>
               <p class="gate-footnote" data-i18n="gate.footnote">
-                彩蛋预告下一代「本机对外共享」独立产品。当前 AgentSwitcher 仅在本机管理账号与直连已有中转站。
+                彩蛋预告下一代「本机对外共享」独立产品。当前 AgentSwitcher 仅在本机管理账号与直连已有 API。
               </p>
             </div>
           </div>

@@ -4,7 +4,7 @@ import { execFile, execFileSync, spawn } from 'node:child_process';
 import { codexNames, desktopCandidates, desktopCommand, userProcesses, windowsProcessError, type WindowsProcess } from './windows-processes';
 import { windowsHelper } from './windows-helper';
 import { processProbeError } from './diagnostics';
-import { CODEX_STORE_FAMILY } from './windows-codex';
+import { CODEX_STORE_FAMILY, codexStore } from './windows-codex';
 
 type Desktop = 'Codex' | 'Antigravity';
 type Launch = { file: string } & ({ revision: string; appId?: never } | { appId: string; revision?: never });
@@ -230,10 +230,22 @@ async function startTarget(name: Desktop, target: Launch) {
   });
 }
 
+function coldDesktopFile(name: Desktop): string | undefined {
+  const direct = defaultFiles(name).find(candidate => fs.existsSync(candidate));
+  if (direct || name !== 'Codex' || !process.env.LOCALAPPDATA) return direct;
+  for (const root of codexStore.packageRoots(process.env.LOCALAPPDATA)) {
+    const candidates = ['Codex.exe', 'ChatGPT.exe']
+      .map(exe => path.join(root, 'app', exe))
+      .filter(isCodexStoreDesktop);
+    const found = candidates.find(candidate => fs.existsSync(candidate)) || candidates[0];
+    if (found) return found;
+  }
+}
+
 export async function openWindowsDesktop(name: Desktop): Promise<void> {
   let target = closed.get(name);
   if (!target) {
-    const file = defaultFiles(name).find(candidate => fs.existsSync(candidate));
+    const file = coldDesktopFile(name);
     if (!file) throw new Error(`无法确认 ${name} 桌面的安装位置，请手动打开`);
     target = await launchTarget(name, file);
   }

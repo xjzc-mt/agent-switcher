@@ -5,7 +5,7 @@ const {createTrayPanel}=require('../dist/tray-menu.js');
 const { BrowserWindow, ipcMain } = require('electron');
 
 module.exports = suite(
-  { width: 880, height: 700, titleBarStyle: 'hiddenInset', trafficLightPosition: {x: 18, y: 18}, additionalArguments: ['--test-tray-menu'] },
+  { width: 880, height: 700, titleBarStyle: 'hiddenInset', trafficLightPosition: {x: 16, y: 14}, additionalArguments: ['--test-tray-menu'] },
   async ({ window, run, until, load, pause, capture }) => {
     const tray = new EventEmitter();
     tray.setIgnoreDoubleClickEvents = () => {};
@@ -72,7 +72,9 @@ module.exports = suite(
     await run(`agentsData[0].status.quota.credits.balance='11.5';renderWorkbench();document.querySelector('#accountSearch').focus();showToast('账号额度已刷新')`);await pause(200);
     const toast=await run(`(()=>{const t=document.querySelector('.toast-item'),r=t.getBoundingClientRect(),header=document.querySelector('.workspace-topbar').getBoundingClientRect();return {centerX:r.x+r.width/2,top:r.top,bottom:r.bottom,headerBottom:header.bottom,w:innerWidth,h:innerHeight,focus:document.activeElement.id,popover:document.querySelector('#toastBox').matches(':popover-open'),role:t.getAttribute('role')};})()`);
     assert.ok(Math.abs(toast.centerX-toast.w/2)<1&&toast.top>toast.headerBottom&&toast.top<=toast.headerBottom+16&&toast.bottom<toast.h/4,JSON.stringify(toast));
-    assert.equal(toast.focus,'accountSearch');assert.equal(toast.popover,true);assert.equal(toast.role,'status');await capture('chrome-top-feedback');
+    assert.equal(toast.focus,'accountSearch');assert.equal(toast.popover,true);assert.equal(toast.role,'status');
+    assert.deepEqual(await run(`(()=>{const s=getComputedStyle(document.querySelector('#accountSearch'));return [s.outlineStyle,s.borderTopColor];})()`),['none','rgb(129, 140, 248)']);
+    await capture('chrome-top-feedback');
     await run(`showToast('第一次刷新');showToast('第二次刷新')`);assert.equal(await run(`document.querySelectorAll('.toast-item').length`),1);
     await pause(3300);assert.equal(await run(`document.querySelector('#toastBox').matches(':popover-open')`),false);
     // A refresh response can arrive while an account dialog is open.
@@ -225,6 +227,22 @@ module.exports = suite(
     await prompt();
     assert.match(await panelRun("document.querySelector('#switchPrompt').innerText"),/Codex[\s\S]*中断[\s\S]*CLI 登录 fixture@example.test 尚未保存[\s\S]*私有登录文件[\s\S]*直接切换[\s\S]*保存并切换/);
     key('Escape');await panelUntil("document.activeElement.matches('.alternative') && document.querySelector('#switchPrompt').hidden");
+    await run(`{
+      const original=agentsData[0], a=agentsData[0]=structuredClone(original);
+      a.profiles.forEach(p=>p.isActive=false); delete a.active;
+      a.status={state:'signed-out',available:false};
+      a.management={...a.management,canSaveCurrent:false,notice:'当前模型服务配置不完整或无效。'};
+      syncTray(true); agentsData[0]=original;
+    }`);
+    await panelUntil("$('current').innerText.includes('当前模型服务配置不完整')");
+    assert.doesNotMatch(await panelRun("$('current').innerText"),/尚未登录/);
+    await run("accountTestApi.trayConfirmation({token:'test',clients:['Codex'],recovery:'恢复默认服务，保留钥匙串登录。',unsaved:{detail:'原登录尚未保存。',saveByDefault:true}})");
+    await prompt();
+    assert.match(await panelRun("$('switchPrompt').innerText"),/退出 Codex[\s\S]*恢复默认服务[\s\S]*尚未保存[\s\S]*不保存并切换[\s\S]*保存并切换/);
+    assert.ok(await panelRun("$('switchPrompt').scrollWidth <= $('switchPrompt').clientWidth"));
+    key('Escape');await panelUntil("$('switchPrompt').hidden");
+    await run('syncTray(true)');
+    await panelUntil("!!$('current').querySelector('.nickname')");
     await prompt();await panelRun("document.querySelector('#agy').click()");
     assert.equal(await panelRun("document.querySelector('#switchPrompt').hidden"), true);
     await prompt();window.focus();
@@ -274,8 +292,8 @@ module.exports = suite(
     host.hide();
     const relayLayout = await panelRun(`(() => {
       const relay = { used:'18.4M',input:'15.2M',output:'3.2M',totalTokens:18400000,cache:'78%',value:'$14.60',
-        latencyMs:138,throughput:'94 tok/s',throughputCompact:'94 t/s',tpsTone:'ample',cacheTone:'ample' };
-      const item = { name:'Station',label:'Station',group:'中转站',plan:'中转',windows:[],relay };
+        latencyMs:138,throughput:'94 tok/s',throughputCompact:'94 t/s',tpsTone:'',cacheTone:'' };
+      const item = { name:'Station',label:'Station',group:'API',plan:'API',windows:[],relay };
       const codex = { id:'codex',total:2,canRefresh:true,current:item,alternates:[{...item,name:'Standby'}] };
       snapshot={groups:[codex]}; agent='codex'; render();
       const result = [
@@ -299,9 +317,9 @@ module.exports = suite(
       render();
       return [...result,$('current').offsetHeight,!!document.querySelector('.tray-latency'),document.querySelector('.relay-summary').innerText];
     })()`);
-    const title='Station · 中转站 · 吞吐 94 tok/s · 缓存 78% · 已用 18.4M';
+    const title='Station · API · 吞吐 94 tok/s · 缓存 78% · 已用 18.4M';
     assert.deepEqual(relayLayout,[272,76,'已用 18.4M（入 15.2M · 出 3.2M） · 约 $14.60','138ms',['94 t/s','78%'],
-      ['点选切换 · 中转站 (1)','吞吐','缓存'],32,title+' · 上次连通测速 138ms',[[46,20,'94 t/s'],[46,20,'78%']],
+      ['点选切换 · API (1)','吞吐','缓存'],32,title+' · 上次连通测速 138ms',[[46,20,'94 t/s'],[46,20,'78%']],
       2,19,['吞吐','缓存'],76,'连接超时','连接超时','超时',title+' · 连接超时 · 超时详情',76,false,'local.test/v1']);
     await run(`localStorage.clear()`);
   },

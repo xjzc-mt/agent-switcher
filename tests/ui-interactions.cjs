@@ -31,7 +31,7 @@ module.exports = suite(
         }).map(e=>e.tagName+'.'+(e.getAttribute('class')||''));
         return {region:getComputedStyle(header).getPropertyValue('-webkit-app-region'),top:h.top,height:h.height,win32:document.documentElement.dataset.windowChrome==='win32-overlay',overlaps};
       })()`);
-      assert.equal(state.region,enabled?'drag':'no-drag');assert.equal(state.top,0);assert.equal(state.height,state.win32?44:52);
+      assert.equal(state.region,enabled?'drag':'no-drag');assert.equal(state.top,0);assert.equal(state.height,state.win32?44:40);
       if(enabled)assert.deepEqual(state.overlaps,[],'Clipped content must not subtract native titlebar drag regions');
     };
     const threeCards=async()=>{
@@ -95,7 +95,8 @@ module.exports = suite(
     await pause(80);await threeCards();
     await run(`writeLayout('sidebarWidth',152);applySidebar()`);await minimum(748);window.setSize(880,740);await pause(80);
     assert.equal(await run(`getComputedStyle(document.querySelector('.workspace-topbar')).getPropertyValue('-webkit-app-region')`),'drag');
-    for(const selector of ['#sidebarToggle','.topbar-actions'])assert.equal(await run(`getComputedStyle(document.querySelector('${selector}')).getPropertyValue('-webkit-app-region')`),'no-drag');
+    assert.equal(await run(`getComputedStyle(document.querySelector('#sidebarToggle')).getPropertyValue('-webkit-app-region')`),'no-drag');
+    assert.equal(await run(`(()=>{const btn=document.querySelector('#btnRefresh'),box=btn?.closest('.refresh-split')||btn,card=document.querySelector('.active-session-card');return !!btn?.closest('.current-section-head')&&Math.abs(box.getBoundingClientRect().right-card.getBoundingClientRect().right)<=1;})()`),true);
     for(let i=0;i<2;i++){
       await click('#sidebarToggle');await minimum(i%2===0?636:748);
       assert.equal(await run(`(()=>{const button=document.querySelector('#sidebarToggle'),header=button.closest('.workspace-topbar'),r=button.getBoundingClientRect(),h=header?.getBoundingClientRect();return header?.parentElement===document.body&&r.x>=h.x&&r.right<=h.right&&r.y>=h.y&&r.bottom<=h.bottom;})()`),true,'Toggle must stay inside its own draggable header, in both states');
@@ -104,8 +105,8 @@ module.exports = suite(
     await run(`document.documentElement.dataset.windowChrome='win32-overlay';showToast('顶栏间距检查')`);
     for(const collapsed of [false,true]){
       await run(`writeLayout('sidebarCollapsed','${collapsed}');applySidebar()`);await minimum(collapsed?636:748);await checkDrag();
-      const overlay=await run(`(()=>{const toggle=$('sidebarToggle').getBoundingClientRect(),title=$('viewTitle').getBoundingClientRect(),actions=document.querySelector('.topbar-actions').getBoundingClientRect(),toast=$('toastBox').getBoundingClientRect();return {toggleX:toggle.x,titleX:title.x,actionGap:actions.left-title.right,rightClearance:innerWidth-actions.right,toastTop:toast.top,mark:getComputedStyle(document.querySelector('.workspace-topbar'),'::before').content,brand:getComputedStyle(document.querySelector('.workspace-topbar'),'::after').content};})()`);
-      assert.equal(Math.round(overlay.toggleX),collapsed?13:110);assert.equal(Math.round(overlay.titleX),collapsed?72:168);assert.ok(overlay.actionGap>=8&&overlay.actionGap<=14,JSON.stringify(overlay));assert.ok(overlay.rightClearance>=153.5);assert.equal(Math.round(overlay.toastTop),56);
+      const overlay=await run(`(()=>{const toggle=$('sidebarToggle').getBoundingClientRect(),title=$('viewTitle').getBoundingClientRect(),toast=$('toastBox').getBoundingClientRect();return {toggleX:toggle.x,titleX:title.x,toastTop:toast.top,mark:getComputedStyle(document.querySelector('.workspace-topbar'),'::before').content,brand:getComputedStyle(document.querySelector('.workspace-topbar'),'::after').content};})()`);
+      assert.equal(Math.round(overlay.toggleX),collapsed?13:110);assert.equal(Math.round(overlay.titleX),collapsed?72:168);assert.equal(Math.round(overlay.toastTop),56);
       assert.equal(overlay.mark==='none',collapsed);assert.equal(overlay.brand,collapsed?'none':'"AGS"');
     }
     await run(`document.querySelector('#toastBox').hidePopover();delete document.documentElement.dataset.windowChrome;writeLayout('sidebarCollapsed','false');applySidebar()`);await minimum(748);
@@ -151,6 +152,53 @@ module.exports = suite(
     await click(card,true);await until(`exportSelection.size===0`);
     await run(`endSelection()`);
     assert.equal(await run(`window.testApi.calls().length`),operations);
+    // Rubber-band marquee drag auto-enters batch selection, plain re-drag replaces, Shift adds, and blank click exits.
+    await run(`accountLayout='cards';renderWorkbench()`);
+    const marqueeResult = await run(`(async () => {
+      const wc = $('workspaceContent');
+      const cards = [...document.querySelectorAll('#accountGrid .account-card')].map(el => el.getBoundingClientRect());
+      const drag = (x1, y1, x2, y2, shiftKey = false) => {
+        wc.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 2, clientX: x1, clientY: y1, shiftKey }));
+        window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, button: 0, pointerId: 2, clientX: x2, clientY: y2, shiftKey }));
+        window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0, pointerId: 2, clientX: x2, clientY: y2, shiftKey }));
+      };
+      drag(cards[0].left + 4, cards[0].top + 4, cards[1].right - 4, cards[1].bottom - 4);
+      const firstSweep = [selecting, exportSelection.size];
+      drag(cards[2].left + 4, cards[2].top + 4, cards[2].right - 4, cards[2].bottom - 4);
+      const replacedSweep = [selecting, [...exportSelection]];
+      drag(cards[0].left + 4, cards[0].top + 4, cards[0].right - 4, cards[0].bottom - 4, true);
+      const additiveSweep = exportSelection.size;
+      wc.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 3, clientX: cards[0].left + 4, clientY: cards[0].top + 4 }));
+      window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, button: 0, pointerId: 3, clientX: cards[0].left + 18, clientY: cards[0].top + 18 }));
+      await loadStatus(true, async () => structuredClone(agentsData));
+      const boxAliveMidRefresh = !!wc.querySelector('.marquee-box');
+      window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, button: 0, pointerId: 3, clientX: cards[1].right - 4, clientY: cards[1].bottom - 4 }));
+      window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0, pointerId: 3, clientX: cards[1].right - 4, clientY: cards[1].bottom - 4 }));
+      const visibleSelected = [...document.querySelectorAll('#accountGrid .account-card.is-selected')].map(c => profileKey('codex', c.dataset.profile)).sort();
+      const midRefreshMatch = boxAliveMidRefresh && visibleSelected.length === 2 && JSON.stringify(visibleSelected) === JSON.stringify([...exportSelection].sort());
+      await new Promise(resolve => setTimeout(resolve, 0));
+      wc.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: wc.getBoundingClientRect().left + 2, clientY: wc.getBoundingClientRect().bottom - 2 }));
+      return { firstSweep, replacedSweep, additiveSweep, midRefreshMatch, afterBlank: [selecting, exportSelection.size] };
+    })()`);
+    assert.deepEqual(marqueeResult.firstSweep, [true, 2]);
+    assert.equal(marqueeResult.replacedSweep[0], true);
+    assert.equal(marqueeResult.replacedSweep[1].length, 1);
+    assert.equal(marqueeResult.additiveSweep, 2);
+    assert.equal(marqueeResult.midRefreshMatch, true, 'Background status refresh must not wipe active marquee box or desync visible selection');
+    assert.deepEqual(marqueeResult.afterBlank, [false, 0]);
+    // Whole-page external file drop opens Add -> Import directly and previews the dropped file.
+    await run(`(() => {
+      const dt = new DataTransfer();
+      dt.items.add(new File(['encrypted'], 'direct-drop.ags'));
+      window.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      if ($('pageDropOverlay').hidden) throw new Error('Expected whole-page drop overlay');
+      window.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+    })()`);
+    await until(`$('saveModalOverlay').open && !$('backupPasswordField').hidden`);
+    assert.equal(await run(`$('pageDropOverlay').hidden`), true);
+    assert.equal(await run(`$('backupFileName').textContent`), 'direct-drop.ags');
+    await run(`closeSaveModal()`);
+    await until(`!$('saveModalOverlay').open`);
     await run(`window.providerTestApi.setup();loadStatus()`);
     await run(`selectTab('agy');startSelection()`);
     await click('.credential-card .account-main-name');

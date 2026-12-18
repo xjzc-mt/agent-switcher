@@ -199,6 +199,7 @@ test('credential expiry preserves historical quota and plan but stops automatic 
   const result=await accounts.refreshAccount(agent,'expired',true);
   assert.equal(result.state,'expired');assert.equal(result.authExpired,true);
   assert.deepEqual(result.quota,JSON.parse(JSON.stringify(previous.quota)));assert.equal(result.plan,previous.plan);assert.equal(result.fetchedAt,previous.fetchedAt);
+  await require('../dist/settings').saveSettings({ showResetTimes:true, openPrivateLogin:true, liveRefreshInterval:'1m', spareRefreshInterval:'5m' });
   await accounts.refreshAccount(agent,'expired');assert.equal(calls,1);
 });
 test('encrypted backups normalize passphrases and reject changed ciphertext', async () => {
@@ -282,6 +283,7 @@ test('Codex CLI is found inside the current ChatGPT app bundle', () => {
 });
 
 test('live quota cache is invalidated after external login changes identity', async () => {
+  await require('../dist/settings').saveSettings({ showResetTimes:true, openPrivateLogin:true, liveRefreshInterval:'1m', spareRefreshInterval:'5m' });
   putLive('A'); await accounts.refreshAccount(agent, undefined, true);
   putLive('C'); let calls = 0;
   agent.queryLiveRpc = async () => { calls++; return {account:{email:'C@example.test'},rates:{rateLimits:{primary:{usedPercent:5}}}}; };
@@ -292,14 +294,21 @@ test('live quota cache is invalidated after external login changes identity', as
 
 test('preferences migrate legacy files and preserve independent options on partial writes', async () => {
   const settings = require('../dist/settings');
-  assert.deepEqual(settings.readSettings(), {showResetTimes:true,openPrivateLogin:true,liveRefreshInterval:'1m',spareRefreshInterval:'5m'});
+  assert.deepEqual(settings.readSettings(), {showResetTimes:true,openPrivateLogin:true,liveRefreshInterval:'manual',spareRefreshInterval:'manual'});
   fs.mkdirSync(store.STORE_DIR,{recursive:true});
+  fs.writeFileSync(path.join(store.STORE_DIR,'settings.json'), JSON.stringify({showResetTimes:true,autoRefreshInterval:'5m'}));
+  assert.deepEqual(settings.readSettings(), {showResetTimes:true,openPrivateLogin:true,liveRefreshInterval:'1m',spareRefreshInterval:'5m'});
   fs.writeFileSync(path.join(store.STORE_DIR,'settings.json'), JSON.stringify({showResetTimes:false,priorities:['reset','week','5h'],autoRefreshInterval:'15m'}));
   assert.deepEqual(settings.readSettings(), {showResetTimes:false,openPrivateLogin:true,liveRefreshInterval:'3m',spareRefreshInterval:'15m'});
   await settings.saveSettings({showResetTimes:false,openPrivateLogin:false,liveRefreshInterval:'1m',spareRefreshInterval:'manual'});
   await settings.saveSettings({showResetTimes:true});
   const value = {showResetTimes:true,openPrivateLogin:false,liveRefreshInterval:'1m',spareRefreshInterval:'manual'};
   assert.deepEqual(settings.readSettings(),value);
+  await settings.saveSettings({showResetTimes:true,liveRefreshInterval:'390m',spareRefreshInterval:'9999m'});
+  assert.deepEqual(settings.readSettings(), {showResetTimes:true,openPrivateLogin:false,liveRefreshInterval:'390m',spareRefreshInterval:'1440m'});
+  await settings.saveSettings({showResetTimes:true,liveRefreshInterval:'0m',spareRefreshInterval:'invalid'});
+  assert.deepEqual(settings.readSettings(), {showResetTimes:true,openPrivateLogin:false,liveRefreshInterval:'manual',spareRefreshInterval:'manual'});
+  await settings.saveSettings(value);
   await assert.rejects(settings.saveSettings({showResetTimes:'false'}), /无效/);
   await assert.rejects(settings.saveSettings({showResetTimes:true,openPrivateLogin:'false'}), /无效/);
   assert.deepEqual(settings.readSettings(), value);
@@ -311,7 +320,7 @@ test('refresh deadlines honor independent intervals and query once after each re
   const status = {state:'ok',checkedAt:new Date(checked).toISOString()};
   const policy = require('../renderer/account-policy');
   const deadline = (status, interval, identity = 'fixture') => quotaRefreshTimes(status, interval, identity, false, checked).refreshAt;
-  for (const [interval, minutes, staleMinutes] of [['1m',1,5], ['3m',3,5], ['5m',5,5], ['15m',15,16], ['30m',30,31], ['manual',Infinity,30]]) {
+  for (const [interval, minutes, staleMinutes] of [['1m',1,5], ['3m',3,5], ['5m',5,5], ['15m',15,16], ['30m',30,31], ['60m',60,61], ['390m',390,391], ['manual',Infinity,30]]) {
     const delay = deadline(status, interval) - checked;
     assert.ok(minutes * 60000 * 0.88 <= delay && delay <= minutes * 60000 * 1.15);
     assert.equal(deadline(status, interval), checked + delay);
@@ -338,9 +347,18 @@ test('refresh deadlines honor independent intervals and query once after each re
   status.refreshFailures=3;
   assert.equal(deadline(status,'1m'),reset+910000);
   status.state='expired'; assert.equal(deadline(status,'1m'),Infinity);
+  const idle60 = quotaRefreshTimes({ state:'ok', checkedAt:new Date(checked).toISOString(), spareActivity:{ activeRounds:0, unchangedRounds:3 } }, '60m', 'fixture', true, checked).refreshAt - checked;
+  assert.ok(idle60 >= 60 * 60000 * 0.88, 'Custom spare intervals > 30m must not be compressed down to 30m after idle rounds');
+  for (const [interval, expectedBaseMins] of [['1m', 1], ['4m', 4], ['5m', 5], ['15m', 7.5]]) {
+    const normal = quotaRefreshTimes({ state:'ok', checkedAt:new Date(checked).toISOString() }, interval, 'fixture', true, checked).refreshAt - checked;
+    const active = quotaRefreshTimes({ state:'ok', checkedAt:new Date(checked).toISOString(), spareActivity:{ activeRounds:2, unchangedRounds:0 } }, interval, 'fixture', true, checked).refreshAt - checked;
+    assert.ok(active <= normal, `Active spare refresh for ${interval} must never slow down beyond normal interval`);
+    assert.ok(active >= Math.max(expectedBaseMins === 1 ? 52000 : 30000, expectedBaseMins * 60000 * 0.88) && active <= expectedBaseMins * 60000 * 1.15);
+  }
 });
 
 test('reset refresh bypasses ordinary cache but never invents restored quota', async () => {
+  await require('../dist/settings').saveSettings({ showResetTimes:true, openPrivateLogin:true, liveRefreshInterval:'1m', spareRefreshInterval:'5m' });
   putProfile('reset','reset');
   let calls=0;
   agent.queryLiveRpc=async()=>{calls++; return {rates:{rateLimits:{primary:{usedPercent:100,windowDurationMins:300,resetsAt:Math.floor(Date.now()/1000)-28}}}};};

@@ -41,7 +41,7 @@ module.exports = suite(
     assert.equal(await run(`document.querySelectorAll('.provider-notice').length`),1);
     await run(`openAccountDetails('agy',agentsData.find(a=>a.id==='agy').profiles[0].name)`);
     assert.doesNotMatch(await run(`document.querySelector('[data-account-details]').textContent`),/Credits|未取得|上次更新|刷新额度/);
-    assert.deepEqual(await run(`[...document.querySelectorAll('[data-account-details] .account-actions button')].map(b=>b.textContent)`),['删除账号','导出账号']);
+    assert.deepEqual(await run(`[...document.querySelectorAll('[data-account-details] .account-actions button')].map(b=>b.textContent)`),['删除','导出']);
     await run(`document.querySelector('[data-account-details]').dismissAccountDialog(false)`);
     await run(`selectTab('agy');openSaveModal('agy')`);await pause(100);
     assert.equal(await run(`activeDialog.tab`),'session');
@@ -152,12 +152,17 @@ module.exports = suite(
     // Verify first-run onboarding empty states (blank & local detected) and Palette A bar token.
     assert.deepEqual(await run(`(()=>['ample','low'].map(t=>{const el=document.createElement('div');el.dataset.tone=t;document.body.append(el);const s=getComputedStyle(el);const v=[s.getPropertyValue('--tone-bar').trim(),s.getPropertyValue('--tone-bar-fill').includes('linear-gradient')];el.remove();return v;}))()`), [['#1e9566',true],['#c47312',true]]);
     await run(`{ const a=agentsData.find(x=>x.id==='codex'); a.profiles=[]; a.active=undefined; a.status={available:false,state:'signed-out'}; selectTab('codex'); renderWorkbench(); }`);
-    assert.match(await run(`document.querySelector('.platform-empty h2')?.textContent || ''`), /添加你的第一个 Codex 账号/);
+    assert.match(await run(`document.querySelector('.platform-empty h2')?.textContent || ''`), /连接你的 Codex 账号或 API/);
     assert.match(await run(`document.querySelector('.empty-trust-bar')?.textContent || ''`), /AES-256-GCM/);
-    await run(`document.querySelector('.platform-empty [data-tab="session"]').click()`);
+    await run(`document.querySelector('.platform-empty [data-tab="relay"]').click()`);
+    assert.equal(await run(`$('saveModalOverlay').open && activeDialog.tab==='relay' && $('btnConfirmSave').textContent==='保存'`), true);
+    await run(`closeSaveModal(); document.querySelector('.platform-empty [data-tab="session"]').click()`);
     assert.equal(await run(`$('saveModalOverlay').open && activeDialog.tab==='session'`), true);
     await run(`closeSaveModal(); { const a=agentsData.find(x=>x.id==='codex'); a.status={available:true,state:'ok',account:'first@example.test',plan:'plus'}; renderWorkbench(); }`);
     assert.match(await run(`document.querySelector('.empty-detected-email')?.textContent || ''`), /first@example\.test/);
     assert.match(await run(`document.querySelector('.platform-empty h2')?.textContent || ''`), /欢迎使用 AgentSwitcher/);
+    await run(`document.querySelector('.platform-empty [data-tab="relay"]').click()`);
+    assert.equal(await run(`$('saveModalOverlay').open && activeDialog.tab==='relay'`), true);
+    await run(`closeSaveModal()`);
   },
 );

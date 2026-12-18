@@ -33,7 +33,7 @@ program.command('add-relay [name]')
     let key = '';
     for await (const chunk of process.stdin.setEncoding('utf8')) key += chunk;
     const result = await addRelayAccount({ name, base_url: options.url, api_key: key, starred_models: options.star });
-    console.log('✔ 已保存 Codex 中转站 / ' + result.profile);
+    console.log('✔ 已保存 Codex API / ' + result.profile);
   });
 
 // ── save ──────────────────────────────────────────────────────────────────────
@@ -55,12 +55,13 @@ program
   .description('Switch <agent> to a saved <profile>')
   .option('--save-current', 'Save an unmanaged current account before switching')
   .option('--discard-current', 'Switch without saving an unmanaged current account')
+  .option('--restore-config', 'Restore user Codex provider settings before switching')
   .option('--allow-file-storage', 'Allow Antigravity to use its two private OAuth files and retire its previous system credential for a long login')
   .addHelpText('after', `\n  Example: ags use codex work\n           ags use agy  personal`)
   .action(async (agentId: string, profileName: string, options) => {
     if (options.saveCurrent && options.discardCurrent) throw new Error('只能选择一种当前账号处理方式');
     await runUse(resolveAgent(agentId), profileName, { saveUnmanaged: options.saveCurrent ? true : options.discardCurrent ? false : undefined,
-      allowFileMigration: !!options.allowFileStorage });
+      restoreConfig: !!options.restoreConfig, allowFileMigration: !!options.allowFileStorage });
   });
 
 // ── list ──────────────────────────────────────────────────────────────────────

@@ -15,6 +15,11 @@ let accountLayout = readLayout('accountLayout', 'cards') === 'rows' ? 'rows' : '
 let inputModality = 'pointer';
 const exportSelection = new Set();
 let selecting = false, filter = '';
+let refreshPopoverOpen = false, refreshPopoverRehydrated = false, refreshDraft = null;
+let lastLiveMinutes = Math.max(1, Math.min(1440, Number.parseInt(readLayout('refreshMinutes.live', '1'), 10) || 1));
+let lastSpareMinutes = Math.max(1, Math.min(1440, Number.parseInt(readLayout('refreshMinutes.spare', '5'), 10) || 5));
+let groupDragState = null, groupSettleFinish = null, groupCleanupTimer = null, suppressGroupClick = false;
+let marqueeState = null, suppressMarqueeClick = false, deferredWorkbenchRender = false;
 let loading;
 const refreshBatches = new Map();
 let switchingAccount = false;
@@ -144,11 +149,11 @@ const ICON_PATHS = {
   check: 'm6 12 4 4 8-8',
   close: 'm6 6 12 12M6 18 18 6',
   chevron: 'm9 5 7 7-7 7',
-  up: 'M12 20V4m-7 7 7-7 7 7',
-  down: 'M12 4v16m-7-7 7 7 7-7',
   shield: 'M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6l7-3zm-2.8 9 2 2 3.8-4',
   globe: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18',
   import: 'M12 16V4m-4 4 4-4 4 4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2',
+  relaunch: 'M11 20H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v5M3 8h18M21 15v4h-4M21 19a5 5 0 1 0-1.4 3.4',
+  relay: 'M13 2 4 14h7l-1 8 9-12h-7l1-8Z',
 };
 function icon(name) {
   return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${ICON_PATHS[name]}"/></svg>`;
@@ -211,7 +216,7 @@ function syncSettingsUpdateBadge() {
   const kind = currentTab === 'settings' ? '' : pendingAppUpdate();
   const rawVersion = appUpdateState.release?.version?.trim() || '';
   const version = rawVersion ? (rawVersion.startsWith('v') ? rawVersion : `v${rawVersion}`) : '';
-  const label = currentTab === 'settings' ? '返回账号' : !kind ? '设置'
+  const label = currentTab === 'settings' ? '返回' : !kind ? '设置'
     : kind === 'downloaded' ? `设置 · 新版本${version ? ` ${version}` : ''} 待安装`
     : kind === 'error' ? `设置 · 新版本${version ? ` ${version}` : ''} 下载失败`
     : `设置 · 发现新版本${version ? ` ${version}` : ''}`;
@@ -222,16 +227,33 @@ function syncSettingsUpdateBadge() {
   badge.textContent = updateBadgeText(kind);
   if (kind) badge.dataset.state = kind; else delete badge.dataset.state;
 }
+function cancelWorkbenchGestures() {
+  if (groupSettleFinish) groupSettleFinish();
+  if (groupCleanupTimer) { clearTimeout(groupCleanupTimer); groupCleanupTimer = null; }
+  if (groupDragState) { groupDragState.slotEl?.remove(); groupDragState = null; }
+  if (marqueeState) {
+    if (marqueeState.scrollRaf) cancelAnimationFrame(marqueeState.scrollRaf);
+    marqueeState.boxEl?.remove();
+    marqueeState = null;
+  }
+  deferredWorkbenchRender = false;
+}
+function pruneExportSelection() {
+  if (!agentsData.length || !exportSelection.size) return;
+  const valid = new Set(agentsData.flatMap(a => a.profiles.map(p => profileKey(a.id, p.name))));
+  for (const key of exportSelection) if (!valid.has(key)) exportSelection.delete(key);
+}
 function selectTab(id, _profile, trigger) {
   if (id !== 'settings' && !agentEnabled(id)) return;
   const changed = currentTab !== id;
   if (id !== 'settings') lastAgentTab = id;
+  cancelWorkbenchGestures();
   currentTab = id; filter = ''; selecting = false; exportSelection.clear();
+  refreshPopoverOpen = false; refreshPopoverRehydrated = false; refreshDraft = null;
   document.querySelectorAll('.nav-item').forEach(el => {const active=el.id===`nav-${id}`;el.classList.toggle('active',active);if(active)el.setAttribute('aria-current','page');else el.removeAttribute('aria-current');});
-  $('viewTitle').textContent = id === 'settings' ? '设置' : `${agentsData.find(a => a.id === id)?.label || id} 账号管理`;
-  $('btnRefresh').hidden = id === 'settings';
+  $('viewTitle').textContent = id === 'settings' ? '设置' : '';
   $('utilitySettings').dataset.agent = id === 'settings' ? lastAgentTab : 'settings';
-  $('settingsLabel').textContent = id === 'settings' ? '返回账号' : '设置';
+  $('settingsLabel').textContent = id === 'settings' ? '返回' : '设置';
   $('utilitySettings').classList.toggle('active',id==='settings');
   syncSettingsUpdateBadge();
   if (changed && $('workspaceContent')) $('workspaceContent').scrollTop = 0;
@@ -280,6 +302,63 @@ function expiryPill(badge, date) {
   const tip = date ? ` data-tooltip-instant data-tooltip="${escapeHTML(`到期日期：${date}`)}"` : '';
   return `<span class="account-expiry-pill" data-expiry="${badge.level}"${tip}>${escapeHTML(badge.text)}</span>`;
 }
+function parseIntervalMinutes(value) {
+  const match = typeof value === 'string' && /^(\d{1,5})m$/.exec(value.trim());
+  if (!match) return null;
+  const n = Number(match[1]);
+  return Number.isFinite(n) && n >= 1 ? Math.min(1440, n) : null;
+}
+function clampRefreshMinutes(raw, fallback) {
+  const n = Number.parseInt(String(raw ?? '').trim(), 10);
+  return Number.isFinite(n) && n >= 1 ? Math.min(1440, n) : fallback;
+}
+function rememberRefreshMinutes() {
+  const live = parseIntervalMinutes(settings.liveRefreshInterval);
+  if (live) { lastLiveMinutes = live; writeLayout('refreshMinutes.live', String(live)); }
+  const spare = parseIntervalMinutes(settings.spareRefreshInterval);
+  if (spare) { lastSpareMinutes = spare; writeLayout('refreshMinutes.spare', String(spare)); }
+}
+function formatCompactRefreshMinutes(mins) {
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.round((mins / 60) * 10) / 10;
+  return Number.isInteger(hours) ? `${hours}h` : `${hours.toFixed(1)}h`;
+}
+function refreshSummaryHtml(liveOn, liveMin, spareOn, spareMin) {
+  if (liveOn === undefined) {
+    const l = parseIntervalMinutes(settings.liveRefreshInterval), s = parseIntervalMinutes(settings.spareRefreshInterval);
+    liveOn = !!l; liveMin = l || lastLiveMinutes; spareOn = !!s; spareMin = s || lastSpareMinutes;
+  }
+  if (liveOn && spareOn) return `${formatCompactRefreshMinutes(liveMin)}/${formatCompactRefreshMinutes(spareMin)}`;
+  if (liveOn) return `<span class="refresh-badge-prefix">主</span>${formatCompactRefreshMinutes(liveMin)}`;
+  if (spareOn) return `<span class="refresh-badge-prefix">备</span>${formatCompactRefreshMinutes(spareMin)}`;
+  return '手动';
+}
+function initRefreshDraft() {
+  const live = parseIntervalMinutes(settings.liveRefreshInterval), spare = parseIntervalMinutes(settings.spareRefreshInterval);
+  return { liveOn: !!live, liveMin: live || lastLiveMinutes, spareOn: !!spare, spareMin: spare || lastSpareMinutes };
+}
+function renderRefreshPopoverHtml() {
+  const d = refreshDraft || initRefreshDraft();
+  const row = (kind, label, on, mins) => `<div class="refresh-pop-row" data-refresh-kind="${kind}"><span class="refresh-pop-label">${label}</span><div class="refresh-pop-controls"><div class="refresh-pop-phrase ${on ? '' : 'is-off'}" data-refresh-phrase="${kind}"><input id="refresh-${kind}-input" class="refresh-num-input" data-refresh-input="${kind}" type="text" inputmode="numeric" aria-label="${label}刷新间隔（分）" value="${mins}"><span>分</span></div><button type="button" role="switch" id="refresh-${kind}-switch" class="refresh-switch" data-action="toggleRefreshSwitch" data-refresh-kind="${kind}" aria-label="${label}自动刷新" aria-checked="${on}"></button></div></div>`;
+  return `<div class="refresh-popover ${refreshPopoverRehydrated ? 'is-rehydrated' : ''}" id="refreshPopover" role="group" aria-label="自动刷新设置"${refreshPopoverOpen ? '' : ' hidden'}><svg class="refresh-popover-beak" width="12" height="7" viewBox="0 0 12 7" aria-hidden="true"><path d="M0.5 7 L0.5 5.6 L5.2 1.1 Q6 0.35 6.8 1.1 L11.5 5.6 L11.5 7 Z" fill="#ffffff"/><path d="M0.8 5.6 L5.2 1.1 Q6 0.35 6.8 1.1 L11.2 5.6" fill="none" stroke="#d6deeb" stroke-width="1"/></svg>${row('live', '当前使用', d.liveOn, d.liveMin)}${row('spare', '其他备用', d.spareOn, d.spareMin)}</div>`;
+}
+function currentSectionHead(caption, agent, loadingFailed = false) {
+  const hidden = agent ? (!hasQuota(agent) && !!agent.management?.cliStatus) : false;
+  const disabled = agent ? false : !loadingFailed;
+  const title = agent ? (hasQuota(agent) ? `刷新全部 ${agent.label} 状态；右键可在详情中单独刷新` : '刷新列表') : '刷新实时额度与状态';
+  const refreshSvg = `<svg id="refreshIcon" width="13" height="13" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>`;
+  if (agent && hasQuota(agent)) {
+    const d = refreshDraft || initRefreshDraft();
+    const clockSvg = `<svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><circle cx="12" cy="12.5" r="8"/><path d="M12 8.5v4l2.5 1.5"/><path d="M9.5 2.5h5"/></svg>`;
+    return `<div class="current-section-head"><div class="section-caption">${caption}</div><div class="refresh-split-wrap"><div class="refresh-split"><button type="button" id="btnRefresh" data-action="loadStatus" title="${escapeHTML(title)}">${refreshSvg}<span id="refreshLabel">刷新全部</span></button><button type="button" class="refresh-split-clock ${refreshPopoverOpen ? 'is-open' : ''}" id="btnRefreshClock" data-action="toggleRefreshPopover" aria-label="刷新间隔设置" aria-expanded="${refreshPopoverOpen}" title="自动刷新间隔">${clockSvg}<span id="refreshClockSummary">${refreshSummaryHtml(d.liveOn, d.liveMin, d.spareOn, d.spareMin)}</span></button></div>${renderRefreshPopoverHtml()}</div></div>`;
+  }
+  return `<div class="current-section-head"><div class="section-caption">${caption}</div><button class="btn btn-sm" id="btnRefresh" data-action="loadStatus" title="${escapeHTML(title)}"${hidden ? ' hidden' : ''}${disabled ? ' disabled' : ''}>${refreshSvg}<span id="refreshLabel">刷新全部</span></button></div>`;
+}
+function restartClientButton(agent) {
+  if (!['codex', 'agy'].includes(agent.id)) return '';
+  const label = `启动或重启 ${agent.label} 客户端`;
+  return `<button type="button" class="btn-icon-ghost btn-restart-client" data-action="handleRestartClient" data-agent="${escapeHTML(agent.id)}" aria-label="${escapeHTML(label)}" data-tooltip-instant data-tooltip="${escapeHTML(label)}">${icon('relaunch')}</button>`;
+}
 function renderProviderCurrent(agent, current, status) {
   const title=current?.meta?.label||current?.name||(status.available?'已登录':status.state==='signed-out'?'尚未登录':'登录状态未确认');
   const managed=agent.management?.storage==='unified'||agent.management?.storage==='unknown';
@@ -288,41 +367,42 @@ function renderProviderCurrent(agent, current, status) {
   const selectable=selecting&&current,checked=selectable&&exportSelection.has(profileKey(agent.id,current.name));
   const interaction=selectable?`data-account-context tabindex="0" data-action="toggleExport" role="button" aria-pressed="${!!checked}"`:status.available?'data-account-context tabindex="0" aria-haspopup="dialog" aria-keyshortcuts="Enter Shift+F10"':'';
   const sub=current?profileSubscription(agent, current):undefined;
-  return `<section class="current-section"><div class="section-caption">${status.available?'当前使用':'客户端登录'}</div>
+  return `<section class="current-section">${currentSectionHead(status.available?'当前使用':'客户端登录', agent)}
     <article class="active-session-card provider-session-card ${selectable?'selectable':''} ${checked?'is-selected':''}" ${interaction} data-agent="${agent.id}" data-profile="${escapeHTML(current?.name||'')}">
       <div class="session-card-header"><div class="session-meta-group"><div class="platform-logo-big">${agentLogo(agent.id, 'current')}</div>
         <div class="session-title-group"><div class="detail-title"><strong class="account-name">${escapeHTML(managed?'Antigravity':title)}</strong>${knownPlan(status)?planLabel(status,'current-plan',agent.id):''}${expiryPill(sub?.cardBadge,sub?.detailDate)}</div><div class="session-account-line"><span class="session-account-email" data-tooltip-overflow data-tooltip="${escapeHTML(account)}">${escapeHTML(account)}</span></div></div></div>
-        <div class="detail-header-actions">${selectable?`<span class="selection-check ${checked?'checked':''}" aria-hidden="true">${checked?'✓':''}</span>`:button('handleOfficialLogin',action,agent.id,undefined,'btn btn-sm')}${!selecting&&status.available&&!current&&canSaveLocal(agent)?button('openSaveModal','保存账号',agent.id):''}</div>
+        <div class="detail-header-actions">${selectable?`<span class="selection-check ${checked?'checked':''}" aria-hidden="true">${checked?'✓':''}</span>`:button('handleOfficialLogin',action,agent.id,undefined,'btn btn-sm')}${!selecting&&status.available&&!current&&canSaveLocal(agent)?button('openSaveModal','保存',agent.id):''}</div>
       </div>${providerNotice(agent.management)}
     </article></section>`;
 }
 function renderCurrentSectionHtml(agent, current, status, statusTip) {
-  if (!hasQuota(agent)) return renderProviderCurrent(agent,current,status);
-  if (!current && status.available) current = { name: '', meta: {label:'当前登录（未保存）'}, unsaved:true };
+  const pending = !current && status.available && agent.pendingSyncProfile;
+  if (!hasQuota(agent) && !pending) return renderProviderCurrent(agent,current,status);
+  if (!current && status.available) current = { name: '', meta: {label:pending ? `${pending}（待重启生效）` : '当前登录（未保存）'}, unsaved:true };
   if (current) {
     const relay = status.relay;
     const account = relay?.host || status.account || current.meta?.email || '未检测到登录账号';
-    const title = current.unsaved && relay ? relay.name || relay.host : current.meta?.label || current.name || agent.label;
+    const title = !pending && current.unsaved && relay ? relay.name || relay.host : current.meta?.label || current.name || agent.label;
     const problem = status.state === 'error' && !credentialsExpired(status);
     const problemTip = problem ? (status.extra ? (windows(status).length ? `${status.extra}（当前显示上次额度）` : status.extra) : (statusTip || '暂时无法查询额度，请稍后重试')) : '';
     const activeChecked = exportSelection.has(profileKey(agent.id, current.name));
     const sub = profileSubscription(agent, current);
     return `
-      <section class="current-section"><div class="section-caption">当前使用</div>
-      <article class="active-session-card ${selecting && !current.unsaved ? 'selectable' : ''} ${selecting && activeChecked ? 'is-selected' : ''}" data-account-context data-agent="${agent.id}" data-profile="${escapeHTML(current.name)}" tabindex="0" ${selecting && !current.unsaved ? `data-action="toggleExport" role="button" aria-pressed="${activeChecked}"` : 'aria-haspopup="dialog" aria-keyshortcuts="Enter Shift+F10"'} aria-label="当前使用账号 ${escapeHTML(title)}">
+      <section class="current-section">${currentSectionHead('当前使用', agent)}
+      <article class="active-session-card ${selecting && !current.unsaved ? 'selectable' : ''} ${selecting && activeChecked ? 'is-selected' : ''}" data-account-context data-agent="${agent.id}" data-profile="${escapeHTML(current.name)}" tabindex="0" ${selecting && !current.unsaved ? `data-action="toggleExport" role="button" aria-pressed="${activeChecked}"` : 'aria-haspopup="dialog" aria-keyshortcuts="Enter Shift+F10"'} aria-label="当前使用 ${escapeHTML(title)}">
         <div class="session-card-header">
           <div class="session-meta-group"><div class="platform-logo-big">${agentLogo(agent.id, 'current')}</div><div class="session-title-group"><div class="detail-title"><strong class="account-name" data-tooltip-overflow data-tooltip="${escapeHTML(title)}">${escapeHTML(title)}</strong>${relay ? relayBadge(current.unsaved) : (status.plan ? planLabel(status,'current-plan') : '') + expiryPill(sub.cardBadge,sub.detailDate)}${problem ? `<span class="pill-badge pill-query-error" data-tooltip-instant data-tooltip="${escapeHTML(problemTip)}">${escapeHTML(AccountPolicy.errorLabel(status) || stateLabels[status.state])}</span>` : ''}</div><div class="session-account-line"><span class="session-account-email ${relay?'relay-mono':''}" ${relay?'':'data-tooltip-overflow'} data-tooltip="${escapeHTML(relay?.baseUrl || account)}">${escapeHTML(account)}</span></div></div></div>
-          ${creditBadge(status,true)}<div class="detail-header-actions">${resetTicket(agent,current,status)}${current.unsaved && !relay ? button('openSaveModal', '保存当前账号', agent.id) : selecting ? `<span class="selection-check ${activeChecked ? 'checked' : ''}" aria-hidden="true">${activeChecked ? '✓' : ''}</span>` : `${canUpdateCredentials(current, status) ? button('openCredentialUpdate', '更新', agent.id, current.name) : !status.available ? button('reloginAccount', '登录', agent.id, current.name) : ''}${['codex', 'agy'].includes(agent.id) ? button('handleRestartClient', `${icon('restart')} 重启客户端`, agent.id, undefined, 'btn btn-sm btn-restart-client') : ''}`}</div>
+          ${relay ? relayHeaderBalance(relay) : creditBadge(status,true)}<div class="detail-header-actions">${resetTicket(agent,current,status)}${pending ? button('handleSwitchProfile', '应用新凭据', agent.id, pending) : current.unsaved && !relay ? button('openSaveModal', '保存当前登录', agent.id) : selecting ? `<span class="selection-check ${activeChecked ? 'checked' : ''}" aria-hidden="true">${activeChecked ? '✓' : ''}</span>` : `${canUpdateCredentials(current, status) ? button('openCredentialUpdate', '更新', agent.id, current.name) : !status.available ? button('reloginAccount', '登录', agent.id, current.name) : ''}${restartClientButton(agent)}`}</div>
         </div>
         <div class="current-quota">${relay ? relayMetrics(relay) : quotaCells(status, agent.id, true)}</div>
       </article></section>`;
   }
   const loginError = status.state === 'error' && status.extra;
   return `
-    <section class="current-section"><div class="section-caption">当前使用</div>
+    <section class="current-section">${currentSectionHead('当前使用', agent)}
     <article class="active-session-card unassigned-session-card">
       <div class="session-card-header">
-        <div class="session-meta-group"><div class="platform-logo-big unassigned-logo">${agentLogo(agent.id, 'current')}</div><div class="session-title-group"><div class="detail-title"><strong class="unassigned-title">${loginError ? '登录状态待核对' : '暂未激活账号'}</strong></div><div class="session-account-line"><span class="unassigned-tip">${escapeHTML(loginError || '当前未选择任何账号，请从下方备用账号列表中点击「切换」使用')}</span></div></div></div>
+        <div class="session-meta-group"><div class="platform-logo-big unassigned-logo">${agentLogo(agent.id, 'current')}</div><div class="session-title-group"><div class="detail-title"><strong class="unassigned-title">${loginError ? '登录状态待核对' : '暂未激活'}</strong></div><div class="session-account-line"><span class="unassigned-tip">${escapeHTML(loginError || (agent.id === 'codex' && agent.management?.notice) || '当前未选择任何项，请从下方其他备用中点击「切换」使用')}</span></div></div></div>
         ${loginError ? `<div class="detail-header-actions">${button('recheckLogin', '重新核对', agent.id, undefined, 'btn btn-sm')}</div>` : ''}
       </div>
     </article></section>`;
@@ -334,36 +414,47 @@ function renderEmptyWorkbench(agent, status) {
   const loginText = agent.management?.loginLabel || (isAgy ? '登录 Antigravity 账号' : '通过官方浏览器登录');
   const cliNotice = !hasQuota(agent) ? providerNotice(agent.management) : '';
   const emblem = `<div class="empty-icon-wrap">${agentLogo(agent.id, 'current')}<span class="empty-gate-badge" aria-hidden="true"><img src="../assets/gate-mark.png" width="14" height="14" alt=""></span></div>`;
-  const trustBar = `<div class="empty-trust-bar"><span class="empty-trust-item">${icon('shield')} 零自建后端</span><span>·</span><span>本机 AES-256-GCM 加密</span><span>·</span><span>${isAgy?'仅放行官方域名':'中转站仅手动测速'}</span></div>`;
+  const trustBar = `<div class="empty-trust-bar"><span class="empty-trust-item">${icon('shield')} 零自建后端</span><span>·</span><span>本机 AES-256-GCM 加密</span><span>·</span><span>${isAgy?'仅放行官方域名':'API 仅手动测速'}</span></div>`;
   if (detected) {
     const account = status.account || '当前客户端账号';
     const plan = knownPlan(status) ? planLabel(status, 'empty-detected-plan', agent.id) : '';
-    return `<div class="platform-empty platform-empty-detected">${emblem}<h2>欢迎使用 AgentSwitcher</h2><p>把多个 ${escapeHTML(agent.label)} 账号收进同一窗口，余量一目了然，随时顺手切换。</p>
+    const quickLinks = isAgy
+      ? `<button type="button" class="empty-import-link" data-action="openSaveModal" data-agent="${escapeHTML(agent.id)}" data-tab="session">或直接导入 .ags 备份 / Refresh Token</button>`
+      : `<div class="empty-quick-links"><button type="button" class="empty-import-link" data-action="openSaveModal" data-agent="${escapeHTML(agent.id)}" data-tab="relay">接入 API</button><span class="empty-link-sep" aria-hidden="true">·</span><button type="button" class="empty-import-link" data-action="openSaveModal" data-agent="${escapeHTML(agent.id)}" data-tab="session">导入 .ags 备份 / Token</button></div>`;
+    return `<div class="platform-empty platform-empty-detected">${emblem}<h2>欢迎使用 AgentSwitcher</h2><p>把多个 ${escapeHTML(agent.label)} ${isAgy ? '账号' : '账号与 API'}收进同一窗口，余量一目了然，随时顺手切换。</p>
       <div class="empty-detected-card"><div class="empty-detected-head"><div class="empty-detected-meta"><span class="empty-detected-status">检测到本机 ${escapeHTML(agent.label)} 已登录</span><strong class="empty-detected-email" data-tooltip-overflow data-tooltip="${escapeHTML(account)}">${escapeHTML(account)}</strong></div>${plan}</div>
-      <div class="empty-detected-actions">${button('openSaveModal', '一键保存为首个账号', agent.id, undefined, 'btn btn-primary')}${button('handleLaunchLogin', '登录其他号', agent.id, undefined, 'btn')}</div></div>
-      <button type="button" class="empty-import-link" data-action="openSaveModal" data-agent="${escapeHTML(agent.id)}" data-tab="session">或直接导入 .ags 备份 / Refresh Token</button>${cliNotice}${trustBar}</div>`;
+      <div class="empty-detected-actions">${button('openSaveModal', '一键保存', agent.id, undefined, 'btn btn-primary')}${button('handleLaunchLogin', '登录其他号', agent.id, undefined, 'btn')}</div></div>
+      ${quickLinks}${cliNotice}${trustBar}</div>`;
   }
+  const title = isAgy ? `添加你的第一个 ${agent.label} 账号` : `连接你的 ${agent.label} 账号或 API`;
   const desc = isAgy
     ? '添加多个 Google 个人号，集中对比 Gemini 与 Claude / GPT 模型组余量，一键切换不串号。'
-    : '把个人号、团队号或伙伴借用的账号收进同一窗口，谁还有余量一眼看清，点一下顺手切换。';
-  return `<div class="platform-empty">${emblem}<h2>添加你的第一个 ${escapeHTML(agent.label)} 账号</h2><p>${desc}</p>
-    <div class="empty-actions"><button type="button" class="btn btn-primary" data-action="openSaveModal" data-agent="${escapeHTML(agent.id)}" data-tab="local">${icon('globe')} ${escapeHTML(loginText)}</button><button type="button" class="btn" data-action="openSaveModal" data-agent="${escapeHTML(agent.id)}" data-tab="session">${icon('import')} 导入 .ags 备份或 Token</button></div>${cliNotice}${trustBar}</div>`;
+    : '官方订阅号与各类直连或自建 API 同窗管理，余量、吞吐与消耗一目了然，点一下顺手切换。';
+  const relayBtn = isAgy ? '' : `<button type="button" class="btn btn-brand-soft" data-action="openSaveModal" data-agent="${escapeHTML(agent.id)}" data-tab="relay">${icon('relay')} 接入 API</button>`;
+  return `<div class="platform-empty">${emblem}<h2>${escapeHTML(title)}</h2><p>${desc}</p>
+    <div class="empty-actions"><button type="button" class="btn btn-primary" data-action="openSaveModal" data-agent="${escapeHTML(agent.id)}" data-tab="local">${icon('globe')} ${escapeHTML(loginText)}</button>${relayBtn}<button type="button" class="btn" data-action="openSaveModal" data-agent="${escapeHTML(agent.id)}" data-tab="session">${icon('import')} 导入备份或 Token</button></div>${cliNotice}${trustBar}</div>`;
 }
 
-function renderWorkbench() {
+function renderWorkbench(allowDuringGesture = false) {
   const container = $('workspaceContent');
   if (!container) return;
   if (currentTab === 'settings') { if (!$('appUpdatePanel')) renderSettings(); return; }
+  if (allowDuringGesture !== true && (groupDragState || marqueeState)) {
+    deferredWorkbenchRender = true;
+    return;
+  }
+  if (groupSettleFinish) groupSettleFinish(true);
+  if (groupCleanupTimer) { clearTimeout(groupCleanupTimer); groupCleanupTimer = null; }
+  deferredWorkbenchRender = false;
+  pruneExportSelection();
   const agent = agentsData.find(a => a.id === currentTab);
   if (!agent) {
     const failed = statusRetryAt > 0;
     const label = DEFAULT_AGENTS.find(a => a.id === currentTab)?.label || currentTab;
-    $('btnRefresh').hidden = false;
-    $('btnRefresh').disabled = !failed;
-    container.innerHTML = `<section class="current-section"><div class="section-caption">当前使用</div>
+    container.innerHTML = `<section class="current-section">${currentSectionHead('当前使用', null, failed)}
       <article class="active-session-card unassigned-session-card">
         <div class="session-card-header">
-          <div class="session-meta-group"><div class="platform-logo-big unassigned-logo">${agentLogo(currentTab, 'current')}</div><div class="session-title-group"><div class="detail-title"><strong class="unassigned-title">${failed ? '账号状态暂未加载' : '正在读取账号状态…'}</strong></div><div class="session-account-line"><span class="unassigned-tip">${escapeHTML(failed ? (statusLoadError || `暂时无法读取 ${label} 本机账号状态，请重试`) : `正在读取本机 ${label} 账号与凭据状态，请稍候…`)}</span></div></div></div>
+          <div class="session-meta-group"><div class="platform-logo-big unassigned-logo">${agentLogo(currentTab, 'current')}</div><div class="session-title-group"><div class="detail-title"><strong class="unassigned-title">${failed ? '状态暂未加载' : '正在读取状态…'}</strong></div><div class="session-account-line"><span class="unassigned-tip">${escapeHTML(failed ? (statusLoadError || `暂时无法读取 ${label} 本机状态，请重试`) : `正在读取本机 ${label} 状态，请稍候…`)}</span></div></div></div>
           ${failed ? `<div class="detail-header-actions">${button('retryLoadStatus', '重新加载', currentTab, undefined, 'btn btn-sm')}</div>` : ''}
         </div>
       </article></section>`;
@@ -372,36 +463,35 @@ function renderWorkbench() {
   const current = agent.profiles.find(p => p.isActive), status = agent.status;
   const poolCount = agent.profiles.filter(p => !p.isActive).length;
   const allSelected = agent.profiles.length > 0 && agent.profiles.every(p => exportSelection.has(profileKey(agent.id, p.name)));
-  $('btnRefresh').hidden = !hasQuota(agent) && !!agent.management?.cliStatus;
-  $('btnRefresh').title = hasQuota(agent)?`刷新全部 ${agent.label} 账号额度；右键账号可在详情中单独刷新`:'刷新账号列表';
   if (!agent.profiles.length && !status.relay && !(status.state === 'error' && status.extra) && (hasQuota(agent) || canSaveLocal(agent) || hasIsolatedLogin(agent.id))) {
     container.innerHTML = renderEmptyWorkbench(agent, status);
     syncRefreshUi();
     return;
   }
   const focus = document.activeElement;
-  const focusedControl = focus?.id==='accountSearch' ? focus.id : null;
+  const focusedControl = ['accountSearch', 'refresh-live-input', 'refresh-spare-input', 'refresh-live-switch', 'refresh-spare-switch'].includes(focus?.id) ? focus.id : null;
   const focusedGroup = focus?.closest('.account-group-head button')?.dataset;
-  const searchSelection = focus?.id === 'accountSearch' ? [focus.selectionStart, focus.selectionEnd] : null;
+  const textSelection = ['accountSearch', 'refresh-live-input', 'refresh-spare-input'].includes(focus?.id) ? [focus.selectionStart, focus.selectionEnd] : null;
+  if (refreshPopoverOpen) refreshPopoverRehydrated = true;
   container.innerHTML = `${renderCurrentSectionHtml(agent, current, status, status.extra || `额度更新：${time(status.fetchedAt)}`)}
     <section class="account-section ${agent.id==='agy'&&hasQuota(agent)?'model-account-section':''} ${hasQuota(agent)?'':'credentials-section'} ${!poolCount?'empty-pool':''}" data-layout="${accountLayout}" data-reset-format="${settings.showResetTimes?'countdown':'date'}">
-      <div class="matrix-section-header"><div class="matrix-title"><h4>${selecting ? '管理账号' : hasQuota(agent)?'备用账号':'已保存账号'} <span class="pool-badge">${selecting ? `已选 ${exportSelection.size}` : poolCount}</span></h4></div><div class="pool-tools">
-        <input type="search" id="accountSearch" aria-label="搜索账号" placeholder="搜索账号" value="${escapeHTML(filter)}">
-        <div class="layout-toggle" role="group" aria-label="账号展示方式"><button type="button" data-action="setAccountLayout" data-layout="cards" aria-label="紧凑卡片" aria-pressed="${accountLayout==='cards'}" data-tooltip="紧凑卡片">${icon('grid')}</button><button type="button" data-action="setAccountLayout" data-layout="rows" aria-label="单行比较" aria-pressed="${accountLayout==='rows'}" data-tooltip="单行比较">${icon('rows')}</button></div>
+      <div class="matrix-section-header"><div class="matrix-title"><h4>${selecting ? '批量管理' : '其他备用'} <span class="pool-badge">${selecting ? `已选 ${exportSelection.size}` : poolCount}</span></h4></div><div class="pool-tools">
+        <input type="search" id="accountSearch" aria-label="搜索名称或类型" placeholder="搜索…" value="${escapeHTML(filter)}">
+        <div class="layout-toggle" role="group" aria-label="列表展示方式"><button type="button" data-action="setAccountLayout" data-layout="cards" aria-label="紧凑卡片" aria-pressed="${accountLayout==='cards'}" data-tooltip="紧凑卡片">${icon('grid')}</button><button type="button" data-action="setAccountLayout" data-layout="rows" aria-label="单行比较" aria-pressed="${accountLayout==='rows'}" data-tooltip="单行比较">${icon('rows')}</button></div>
         <div class="detail-header-actions">${selecting ? `
         ${button('selectAllExport', allSelected ? '取消全选' : `全选全部 ${agent.profiles.length} 个`, agent.id)}
         ${button('handleDeleteSelected', '删除', agent.id, undefined, 'btn btn-sm btn-danger-ghost', !exportSelection.size)}
         ${button('exportSelected', '导出', agent.id, undefined, 'btn btn-sm', !exportSelection.size)}
         ${button('endSelection', '完成', agent.id, undefined, 'btn btn-primary btn-sm')}` : `
         ${agent.profiles.length ? button('startSelection', '管理', agent.id) : ''}
-        ${button('openSaveModal', '+ 添加账号', agent.id, undefined, 'btn btn-primary btn-sm')}`}</div></div></div>
-      <div class="account-list" id="accountGrid" aria-label="备用账号"></div>
+        ${button('openSaveModal', '+ 添加', agent.id, undefined, 'btn btn-primary btn-sm')}`}</div></div></div>
+      <div class="account-list" id="accountGrid" aria-label="其他备用"></div>
     </section>`;
   renderCards();
   syncRefreshUi();
   if (focusedGroup) focusAccountGroup(focusedGroup.family, focusedGroup.action, focusedGroup.direction);
-  if (focusedControl) $(focusedControl)?.focus();
-  if (searchSelection) { $('accountSearch').focus(); $('accountSearch').setSelectionRange(...searchSelection); }
+  if (focusedControl) $(focusedControl)?.focus({ preventScroll: true });
+  if (focusedControl && textSelection) $(focusedControl)?.setSelectionRange(...textSelection);
 }
 function sortedProfiles(agent) {
   const now = Date.now();
@@ -432,9 +522,11 @@ function trayAccount(agent, profile, positions, freshRows) {
   const groupInfo = AccountPolicy.planInfo(status, agent.id);
   if (status?.relay) {
     const { used, input, output, cache, cacheTone, value, host, totalTokens,
-      throughput, throughputCompact, tpsTone, latencyMs, probeError, detail } = status.relay;
-    return { name:profile.name, label:nickname, group:groupInfo.label, plan:'中转', windows:[], weeklyPro:false, expired:false,
-      relay:{ used, input, output, cache, cacheTone, value, host, totalTokens, throughput, throughputCompact, tpsTone, latencyMs, probeError, detail } };
+      throughput, throughputCompact, throughputTight, tpsTone, latencyMs, probeError, detail,
+      hasBalance, balanceText, balanceCompact, balanceTight, balanceTone, balanceCached } = status.relay;
+    return { name:profile.name, label:nickname, group:groupInfo.label, plan:'API', windows:[], weeklyPro:false, expired:false,
+      relay:{ used, input, output, cache, cacheTone, value, host, totalTokens, throughput, throughputCompact, throughputTight, tpsTone, latencyMs, probeError, detail,
+        hasBalance, balanceText, balanceCompact, balanceTight, balanceTone, balanceCached } };
   }
   const plan = knownPlan(status) && groupInfo.label;
   const slots = hasQuota(agent) && !expired ? AccountPolicy.quotaSlots(status, agent.id) : [];
@@ -478,8 +570,11 @@ function syncTray(rebuild = false, cacheChanged = false) {
       const alternates = agent.switchUnsupported ? [] : pool
         .filter(p => !canUpdateCredentials(p, profileStatus(agent, p)) && p.meta.snapshot?.available !== false)
         .map(p => trayAccount(agent, p, positions, freshTrayRows));
-      const unmanaged = !active && agent.status.available && canSaveLocal(agent);
-      const unavailable = !active && !unmanaged && agent.status.state !== 'signed-out' ? '登录状态未确认' : undefined;
+      const unmanaged = !active && !agent.pendingSyncProfile && agent.status.available && canSaveLocal(agent);
+      const unavailable = active || unmanaged ? undefined :
+        agent.pendingSyncProfile ? `${agent.pendingSyncProfile}（待重启生效）` :
+        (id === 'codex' && (agent.management?.notice || agent.switchUnsupported)) ||
+        (agent.status.state !== 'signed-out' ? '登录状态未确认' : undefined);
       return { id, current: active && trayAccount(agent, active, positions, freshTrayRows), unmanaged, unavailable, canRefresh:hasQuota(agent),
         alternates, total:pool.length, hasTargets: hasQuota(agent) && refreshTargets(agent, 'tray', pool).length > 0 };
     });
@@ -537,7 +632,7 @@ async function handleTrayCommand({action, agent:id, name, operation, decision}) 
     return;
   }
   if (action === 'save') {
-    if (!agent.active && agent.status.available && canSaveLocal(agent)) { selectTab(id); return openSaveModal(id); }
+    if (!agent.active && !agent.pendingSyncProfile && agent.status.available && canSaveLocal(agent)) { selectTab(id); return openSaveModal(id); }
     return;
   }
   const profile = agent.profiles.find(p => p.name === name);
@@ -554,7 +649,7 @@ const invalidGroup = { key: '__invalid__', label: '凭据失效' };
 function invalidCredentialLabel(status) {
   return status.available === false ? '凭据不可用' : invalidGroup.label;
 }
-function renderCardHTML(agent, p, invalid = false) {
+function renderCardHTML(agent, p, invalid = false, relayHasBalance = false) {
   const status = profileStatus(agent, p);
   const relay = status?.relay;
   const email = relay?.host || p.meta.email || status?.account || '账号信息未识别';
@@ -565,7 +660,7 @@ function renderCardHTML(agent, p, invalid = false) {
   const badge=expiryPill(sub?.cardBadge, sub?.detailDate);
   if (!hasQuota(agent)) return `<article class="account-card credential-card ${selecting?'selectable':''} ${selecting&&checked?'is-selected':''}" role="listitem" data-account-context data-agent="${agent.id}" data-profile="${escapeHTML(p.name)}" ${selecting?'data-action="toggleExport"':'tabindex="0" aria-haspopup="dialog" aria-keyshortcuts="Enter Shift+F10"'} aria-label="${escapeHTML(p.meta.label||p.name)}"><div class="account-summary"><div class="account-title-row"><strong class="account-main-name" data-tooltip-overflow data-tooltip="${escapeHTML(p.meta.label||p.name)}">${escapeHTML(p.meta.label||p.name)}</strong>${accountLayout==='rows'?badge:''}${knownPlan(status)?planLabel(status,'plan-tier',agent.id):''}</div><div class="account-secondary">${accountLayout==='cards'?badge:''}<span class="account-email-sub" data-tooltip-overflow data-tooltip="${escapeHTML(email)}">${escapeHTML(email)}</span></div></div><div class="card-actions">${selecting?`<input type="checkbox" class="account-select" data-action="toggleExport" data-agent="${agent.id}" data-profile="${escapeHTML(p.name)}" ${checked?'checked':''} aria-label="选择 ${escapeHTML(p.name)}">`:agent.switchUnsupported?'':button('handleSwitchProfile','切换',agent.id,p.name,'btn btn-brand-soft btn-switch',needsLogin||status?.available===false)}</div></article>`;
   let resources;
-  if (relay) resources = relayCompact(relay, accountLayout === 'rows');
+  if (relay) resources = relayCompact(relay, accountLayout === 'rows', relayHasBalance);
   else if (invalid) {
     const label = invalidCredentialLabel(status);
     const detail = status.extra || (needsLogin ? '请更新此账号的凭据' : label);
@@ -601,18 +696,21 @@ function toggleAccountGroup(id, _profile, target) {
   renderCards();
   focusAccountGroup(family);
 }
-function moveAccountGroup(id, _profile, target) {
-  if (!selecting || filter.trim()) return;
-  const keys = [...document.querySelectorAll('#accountGrid .account-plan-group[data-family]')].map(group => group.dataset.family).filter(key => key !== invalidGroup.key);
-  const from = keys.indexOf(target.dataset.family), to = from + Number(target.dataset.direction);
-  if (from < 0 || to < 0 || to >= keys.length) return;
-  [keys[from], keys[to]] = [keys[to], keys[from]];
+function persistAccountGroupOrder(id, keys) {
   const saved = readAccountGroups(id);
   saved.order = [...keys, ...saved.order.filter(key => !keys.includes(key))];
   writeLayout(`accountGroups.${id}`, JSON.stringify(saved));
   syncTray(true);
+}
+function stepAccountGroupOrder(id, family, direction) {
+  if (filter.trim()) return;
+  const keys = [...document.querySelectorAll('#accountGrid .account-plan-group[data-family]')].map(group => group.dataset.family).filter(key => key !== invalidGroup.key);
+  const from = keys.indexOf(family), to = from + direction;
+  if (from < 0 || to < 0 || to >= keys.length) return;
+  [keys[from], keys[to]] = [keys[to], keys[from]];
+  persistAccountGroupOrder(id, keys);
   renderCards();
-  focusAccountGroup(target.dataset.family, 'moveAccountGroup', String(-Number(target.dataset.direction)));
+  focusAccountGroup(family);
 }
 function sizeAccountRows(grid, agent, groups, pool, states) {
   if (accountLayout !== 'rows') return;
@@ -637,11 +735,23 @@ function renderCards() {
   const agent = agentsData.find(a => a.id === currentTab);
   const pool = sortedProfiles(agent);
   const query = filter.trim().toLowerCase();
-  const matches = (p, plan, state = '') => !query ||
-    [p.name, p.meta.email, p.meta.label, p.meta.snapshot?.relay?.host, plan.label, plan.tier, state].join(' ').toLowerCase().includes(query);
+  const compactQuery = query.replace(/×/g, 'x').replace(/[\s·_$-]+/g, '');
+  const normalizePlan = value => String(value || '').toLowerCase().replace(/×/g, 'x').replace(/[\s·_$-]+/g, '');
+  const matches = (p, plan, status, state = '') => {
+    if (!query) return true;
+    const raw = [
+      p.name, p.meta.email, p.meta.label, p.meta.snapshot?.relay?.host, p.meta.snapshot?.relay?.baseUrl,
+      plan.label, plan.tier, plan.key === '__relay__' ? 'api relay 中转站' : '',
+      AccountPolicy.isFreePlan(status, agent.id) ? '免费 free' : '', state,
+    ].join(' ').toLowerCase();
+    if (raw.includes(query)) return true;
+    if (!compactQuery) return false;
+    return [`${plan.label}${plan.tier}`, plan.label, plan.tier, plan.label.replace(/×/g, '')]
+      .map(normalizePlan).filter(Boolean).some(token => token.includes(compactQuery));
+  };
   if (!hasQuota(agent)) {
-    const profiles = pool.filter(p => matches(p, AccountPolicy.planInfo(profileStatus(agent,p), agent.id)));
-    grid.innerHTML=profiles.length?`<div class="account-plan-group credential-group"><div class="accounts-grid" role="list">${profiles.map(p=>renderCardHTML(agent,p)).join('')}</div></div>`:`<div class="empty-accounts-box"><div>${filter?'没有符合条件的账号':'暂无已保存账号'}</div><div class="empty-accounts-sub">${filter?'试试其他关键词':'可导入已有的文件凭据或账号备份'}</div></div>`;
+    const profiles = pool.filter(p => { const s = profileStatus(agent,p); return matches(p, AccountPolicy.planInfo(s, agent.id), s); });
+    grid.innerHTML=profiles.length?`<div class="account-plan-group credential-group"><div class="accounts-grid" role="list">${profiles.map(p=>renderCardHTML(agent,p)).join('')}</div></div>`:`<div class="empty-accounts-box"><div>${filter?'没有符合条件的项':'暂无备用项'}</div><div class="empty-accounts-sub">${filter?'试试其他关键词':'可导入已有的文件凭据或备份'}</div></div>`;
     syncRefreshUi(); return;
   }
   const groups = new Map(), quotaStates = [];
@@ -652,7 +762,7 @@ function renderCards() {
     if (info !== invalidGroup) quotaStates.push(status);
     if (!groups.has(info.key)) groups.set(info.key, { info, profiles:[], samples:[] });
     const group = groups.get(info.key), slots = info === invalidGroup ? [] : AccountPolicy.quotaSlots(status,agent.id);
-    if (matches(p, plan, info === invalidGroup ? `${info.label} ${invalidCredentialLabel(status)}` : (status?.state === 'error' ? `查询失败 ${AccountPolicy.errorLabel(status)}` : ''))) group.profiles.push(p);
+    if (matches(p, plan, status, info === invalidGroup ? `${info.label} ${invalidCredentialLabel(status)}` : (status?.state === 'error' ? `查询失败 ${AccountPolicy.errorLabel(status)}` : ''))) group.profiles.push(p);
     if (slots.length) group.samples.push(slots);
   }
   for (const group of groups.values()) {
@@ -666,6 +776,7 @@ function renderCards() {
   const movableCount = ordered.length, invalid = groups.get(invalidGroup.key);
   if (invalid?.profiles.length) ordered.push(invalid);
   const credits = accountLayout === 'rows' && quotaStates.some(status => creditBadge(status));
+  const relayBalance = accountLayout === 'rows' && quotaStates.some(status => status?.relay?.hasBalance);
   const summary = accountLayout === 'rows' && agent.id==='agy' && quotaStates.some(status => AccountPolicy.modelBucket(status,'claude'));
   grid.classList.toggle('has-credits', credits);
   grid.classList.toggle('has-model-summary', summary);
@@ -679,24 +790,18 @@ function renderCards() {
     const pending = collapsed && !isInvalidGroup && !relayGroup ? group.profiles.filter(p => !AccountPolicy.quotaConfirmed(profileStatus(agent,p), now, agent.id)).length : 0;
     const warning = `${pending} 个额度待确认`;
     const groupId = `account-group-${index}`;
-    const moves = selecting && !isInvalidGroup ? `<div class="account-group-actions">${[-1, 1].map(direction => {
-      const text = `${direction < 0 ? '上移' : '下移'} ${label}`;
-      const disabled = searching || index + direction < 0 || index + direction >= movableCount;
-      return `<button type="button" data-action="moveAccountGroup" data-family="${family}" data-direction="${direction}" aria-label="${text}" data-tooltip="${searching ? '清空搜索后调整顺序' : text}" ${disabled ? 'disabled' : ''}>${icon(direction < 0 ? 'up' : 'down')}</button>`;
-    }).join('')}</div>` : '';
-    const columnHeads = relayGroup ? '<span>吞吐</span><span>缓存</span><span>已用</span>' : pro ? `<span>${shared && windowCount === 1 && ws.length ? escapeHTML(quotaWindowLabel(ws[0]))+' 剩余' : '周期额度 · 剩余'}</span><span>档位</span>` : shared && ws.length ? ws.map(w=>`<span${agent.id==='agy'?' data-tooltip="Gemini 剩余额度"':''}>${escapeHTML(quotaWindowLabel(w))} 剩余</span>`).join('') : '<span class="row-window-label">周期额度 · 剩余</span>';
-    return `<section class="account-plan-group ${shared?'shared-windows':'mixed-windows'} ${pro&&windowCount>1?'pro-multi':''} ${collapsed?'is-collapsed':''}" data-family="${family}"><div class="account-group-head">
+    const movable = !searching && !isInvalidGroup && movableCount > 1;
+    const columnHeads = relayGroup ? `<span>吞吐</span><span>缓存</span><span>已用</span>${relayBalance ? '<span>余额</span>' : ''}` : pro ? `<span>${shared && windowCount === 1 && ws.length ? escapeHTML(quotaWindowLabel(ws[0]))+' 剩余' : '周期额度 · 剩余'}</span><span>档位</span>` : shared && ws.length ? ws.map(w=>`<span${agent.id==='agy'?' data-tooltip="Gemini 剩余额度"':''}>${escapeHTML(quotaWindowLabel(w))} 剩余</span>`).join('') : '<span class="row-window-label">周期额度 · 剩余</span>';
+    return `<section class="account-plan-group ${shared?'shared-windows':'mixed-windows'} ${pro&&windowCount>1?'pro-multi':''} ${relayGroup&&relayBalance?'has-relay-balance':''} ${collapsed?'is-collapsed':''}" data-family="${family}"${movable?' data-movable="true"':''}><div class="account-group-head">
       <h4><button type="button" class="account-group-toggle" data-action="toggleAccountGroup" data-family="${family}" aria-expanded="${!collapsed}" aria-controls="${groupId}" ${searching?'disabled':''}>${icon('chevron')}<span class="account-group-name" data-tooltip-overflow data-tooltip="${label}">${label}</span><span class="group-count">${group.profiles.length}</span></button>${pending ? `<button type="button" class="account-group-alert" data-action="toggleAccountGroup" data-family="${family}" aria-label="${label}：${warning}，展开查看" data-tooltip="${warning}">${icon('warning')}<span>${pending}</span></button>` : ''}</h4>
-      ${accountLayout==='rows'?`<div class="row-column-head"><div class="row-window-head">${isInvalidGroup?'凭据状态':columnHeads}</div>${!isInvalidGroup&&summary?'<span class="row-model-head" data-tooltip="Claude / GPT 剩余额度">Claude / GPT</span>':''}${!isInvalidGroup&&!relayGroup&&credits?'<span class="row-credit-head">Credits</span>':''}</div>${moves||'<span class="row-action-head">操作</span>'}`:moves}</div><div class="accounts-grid" id="${groupId}" role="list" ${collapsed?'hidden':''}>${group.profiles.map(p=>renderCardHTML(agent,p,isInvalidGroup)).join('')}</div></section>`;
-  }).join('') : `<div class="empty-accounts-box"><div>${filter?'没有符合条件的账号':'暂无备用账号'}</div><div class="empty-accounts-sub">${filter?'试试其他关键词':'点击「+ 添加账号」录入其他账号'}</div></div>`;
+      ${accountLayout==='rows'?`<div class="row-column-head"><div class="row-window-head">${isInvalidGroup?'凭据状态':columnHeads}</div>${!isInvalidGroup&&summary?'<span class="row-model-head" data-tooltip="Claude / GPT 剩余额度">Claude / GPT</span>':''}${!isInvalidGroup&&!relayGroup&&credits?'<span class="row-credit-head">Credits</span>':''}</div><span class="row-action-head" aria-hidden="true"></span>`:''}</div><div class="account-group-body"><div class="account-group-body-inner"><div class="accounts-grid" id="${groupId}" role="list" ${collapsed?'hidden':''}>${group.profiles.map(p=>renderCardHTML(agent,p,isInvalidGroup,relayBalance)).join('')}</div></div></div></section>`;
+  }).join('') : `<div class="empty-accounts-box"><div>${filter?'没有符合条件的项':'暂无备用项'}</div><div class="empty-accounts-sub">${filter?'试试其他关键词':'点击「+ 添加」录入新的登录或 API'}</div></div>`;
   sizeAccountRows(grid, agent, groups, pool, quotaStates);
   syncRefreshUi();
 }
 function renderSettings() {
   const preferences = [
     ['showResetTimes', '额度重置时间', [[true, '倒计时'], [false, '日期时间']]],
-    ['liveRefreshInterval', '当前账号自动刷新', [['1m', '1分'], ['3m', '3分'], ['5m', '5分'], ['manual', '手动']]],
-    ['spareRefreshInterval', '备用账号自动刷新', [['5m', '5分'], ['15m', '15分'], ['30m', '30分'], ['manual', '手动']]],
     ['openPrivateLogin', '无痕登录入口', [[true, '自动打开'], [false, '仅复制链接']]],
   ];
   $('workspaceContent').innerHTML = `<div class="settings-layout">
@@ -873,7 +978,7 @@ function accountDialog(id,name,title,content,trigger) {
 function detailAccount(id,name) {
   const agent=agentsData.find(a=>a.id===id);
   const p=name?agent?.profiles.find(p=>p.name===name):agent?.profiles.find(p=>p.isActive)||
-    (agent?.status.available?{name:'',meta:{label:'当前登录（未保存）'},unsaved:true}:undefined);
+    (agent?.status.available?{name:'',meta:{label:agent.pendingSyncProfile?`${agent.pendingSyncProfile}（待重启生效）`:'当前登录（未保存）'},unsaved:true}:undefined);
   return {agent,p,status:p&&!p.unsaved?profileStatus(agent,p):agent?.status};
 }
 function accountDetailActions(id,p,status,dialog) {
@@ -882,11 +987,11 @@ function accountDetailActions(id,p,status,dialog) {
   if(dialog?.hasAttribute('data-delete-confirm')) {
     const preview=dialog.deletePreview;
     const scope=preview?'仅移除此账号的本机备份。':'正在核对删除范围…';
-    const logout=preview?.current?`<label class="delete-logout-choice"><input type="checkbox" data-delete-logout ${dialog.deleteLogout?'checked':''} ${preview.logoutUnsupported?'disabled':''}>${status?.relay?'同时清除当前客户端中转配置':'同时退出当前客户端登录'}</label>${preview.logoutUnsupported?`<span>${escapeHTML(preview.logoutUnsupported)}</span>`:''}`:'';
+    const logout=preview?.current?`<label class="delete-logout-choice"><input type="checkbox" data-delete-logout ${dialog.deleteLogout?'checked':''} ${preview.logoutUnsupported?'disabled':''}>${status?.relay?'同时清除当前客户端 API 配置':'同时退出当前客户端登录'}</label>${preview.logoutUnsupported?`<span>${escapeHTML(preview.logoutUnsupported)}</span>`:''}`:'';
     return `<div class="detail-delete-confirm" role="group" aria-label="删除账号确认"><p>从 AGS 移除「${escapeHTML(p.meta.label||p.name)}」？</p><span>${dialog.dataset.deleteError&&!preview?'未能取得删除范围，请重新核对。':scope}</span>${logout}<span class="delete-retained">${dialog.deleteLogout?'客户端历史记录和项目文件将保留。':'客户端登录、历史记录和项目文件将保留。'}</span>${dialog.dataset.deleteError?`<p class="detail-delete-error" role="alert">${escapeHTML(dialog.dataset.deleteError)}</p>`:''}<div class="detail-actions">${button('cancelDeleteProfile','取消',id,name)}${dialog.dataset.deleteError?button('handleDeleteProfile','重新核对',id,name):''}${button('confirmDeleteProfile',dialog.deleteLogout?'退出并移除':'从 AGS 移除',id,name,'btn btn-danger',!preview)}</div></div>`;
   }
   const update = canUpdateCredentials(p, status) ? button('openCredentialUpdate', '更新凭据', id, name, 'btn btn-sm btn-brand-soft') : '';
-  return `<div class="detail-actions account-actions">${button('handleDeleteProfile',`${icon('delete')}<span>删除账号</span>`,id,name,'btn detail-account-action btn-delete-account')}${button('handleExportProfile',`${icon('export')}<span>导出账号</span>`,id,name,'btn detail-account-action')}${update}</div>`;
+  return `<div class="detail-actions account-actions">${button('handleDeleteProfile',`${icon('delete')}<span>删除</span>`,id,name,'btn detail-account-action btn-delete-account')}${button('handleExportProfile',`${icon('export')}<span>导出</span>`,id,name,'btn detail-account-action')}${update}</div>`;
 }
 function accountDetailStatus(status, id) {
   const expired = credentialsExpired(status);
@@ -936,6 +1041,8 @@ function updateAccountDetails() {
     if(dialog.hasAttribute('data-deleting')||dialog.hasAttribute('data-saving-expiry'))return;
     const relayEdit = dialog.querySelector('.relay-edit');
     const relayField = dialog.querySelector('.relay-search');
+    const modelScroll = dialog.querySelector('.model-scroll-box')?.scrollTop ?? 0;
+    const starFocus = dialog.contains(document.activeElement) ? document.activeElement.dataset?.starModel : null;
     const refocus = document.activeElement === relayField || relayEdit?.contains(document.activeElement) ? document.activeElement : null;
     const expiryInput=dialog.querySelector('.account-expiry-input');
     const focusExpiryInput=dialog.contains(document.activeElement)&&document.activeElement===expiryInput;
@@ -944,24 +1051,34 @@ function updateAccountDetails() {
     dialog.querySelector('.account-dialog-body').innerHTML=accountDetailsContent(dialog.dataset.agent,dialog.dataset.profile,dialog);
     // A partially entered native date has an empty .value. Keep its edit state across status updates.
     if(relayEdit)dialog.querySelector('.relay-edit')?.replaceWith(relayEdit);
-    if(relayField && dialog.relayExpanded) dialog.querySelector('.relay-search')?.replaceWith(relayField);
+    if(relayField && (dialog.relayExpanded ?? true)) dialog.querySelector('.relay-search')?.replaceWith(relayField);
+    const nextModelBox = dialog.querySelector('.model-scroll-box');
+    if (nextModelBox) nextModelBox.scrollTop = modelScroll;
     refocus?.focus({preventScroll:true});
     if(expiryInput)dialog.querySelector('.account-expiry-input')?.replaceWith(expiryInput);
     if(focusExpiryInput)expiryInput.focus({preventScroll:true});
+    else if(starFocus)[...dialog.querySelectorAll('[data-star-model]')].find(el=>el.dataset.starModel===starFocus)?.focus({preventScroll:true});
     else if(focusAction)[...dialog.querySelectorAll('[data-action]')].find(el=>el.dataset.action===focusAction)?.focus({preventScroll:true});
     if(focusLogout)dialog.querySelector('[data-delete-logout]')?.focus({preventScroll:true});
   });
   syncRefreshUi();
 }
 function openAccountDetails(id,name,trigger) {
+  closeRefreshPopover();
   const {p,status}=detailAccount(id,name);if(!p)return;
   const dialog=accountDialog(id,name,p.meta.label||p.name,accountDetailsContent(id,name),trigger);
   dialog.dataset.accountDetails='';dialog.dataset.agent=id;dialog.dataset.profile=name||'';
   if(!p.unsaved) {
     installAccountNameEditor(dialog);
     if(status?.relay) dialog.querySelector('.account-name-display').insertAdjacentHTML('beforeend',relayBadge());
-    dialog.addEventListener('keydown',event=>{if(event.key==='Escape'&&dialog.hasAttribute('data-editing-expiry')){event.preventDefault();event.stopPropagation();cancelProfileExpiry(dialog.dataset.agent,dialog.dataset.profile,dialog);}});
-    dialog.addEventListener('cancel',event=>{if(dialog.hasAttribute('data-editing-expiry')){event.preventDefault();event.stopImmediatePropagation();cancelProfileExpiry(dialog.dataset.agent,dialog.dataset.profile,dialog);}},{capture:true});
+    dialog.addEventListener('keydown',event=>{
+      if(event.key==='Escape'&&dialog.relayEditing){event.preventDefault();event.stopPropagation();dialog.relayEditing=false;updateAccountDetails();return;}
+      if(event.key==='Escape'&&dialog.hasAttribute('data-editing-expiry')){event.preventDefault();event.stopPropagation();cancelProfileExpiry(dialog.dataset.agent,dialog.dataset.profile,dialog);}
+    });
+    dialog.addEventListener('cancel',event=>{
+      if(dialog.relayEditing){event.preventDefault();event.stopImmediatePropagation();dialog.relayEditing=false;updateAccountDetails();return;}
+      if(dialog.hasAttribute('data-editing-expiry')){event.preventDefault();event.stopImmediatePropagation();cancelProfileExpiry(dialog.dataset.agent,dialog.dataset.profile,dialog);}
+    },{capture:true});
   }
   syncRefreshUi();
 }
@@ -971,23 +1088,46 @@ function openResetCards(id,name,trigger) {
   accountDialog(id,name,`重置卡 ${summary.availableCount} 张`,`<p class="account-dialog-email">${escapeHTML(p?.meta?.label||name||status?.account||'当前账号')}</p>${details?.length?details.map(c=>`<div class="reset-credit-detail"><strong>${escapeHTML(c.title||'额度重置卡')}</strong>${c.description?`<p>${escapeHTML(c.description)}</p>`:''}<p>${c.expiresAt===null?'无到期时间':Number.isFinite(c.expiresAt)?`${AccountPolicy.resetText(c.expiresAt)} 到期`:'有效期未提供'}${c.status==='redeeming'?' · 正在处理':c.status==='redeemed'?' · 已使用':''}</p></div>`).join(''):'<p class="detail-note">已取得张数，适用范围和有效期待刷新。</p>'}${details&&details.length<summary.availableCount?'<p class="detail-note">其余重置卡详情待刷新。</p>':''}<p class="detail-note">使用重置卡请在 Codex 客户端操作。</p>`,trigger);
 }
 function startSelection() { selecting = true; exportSelection.clear(); renderWorkbench(); }
-function endSelection() { selecting = false; exportSelection.clear(); renderWorkbench(); }
-function toggleExport(id, name) {
+function endSelection() { if (!selecting && !exportSelection.size) return; selecting = false; exportSelection.clear(); renderWorkbench(); }
+function syncSelectionDom() {
+  const agent = agentsData.find(a => a.id === currentTab);
+  if (!agent || !selecting) return;
+  const allSelected = agent.profiles.length > 0 && agent.profiles.every(p => exportSelection.has(profileKey(agent.id, p.name)));
+  const badge = document.querySelector('.matrix-title .pool-badge');
+  if (badge) badge.textContent = `已选 ${exportSelection.size}`;
+  const selectAllBtn = document.querySelector('[data-action="selectAllExport"]');
+  if (selectAllBtn) selectAllBtn.textContent = allSelected ? '取消全选' : `全选全部 ${agent.profiles.length} 个`;
+  for (const action of ['handleDeleteSelected', 'exportSelected']) {
+    const btn = document.querySelector(`[data-action="${action}"]`);
+    if (btn) btn.disabled = !exportSelection.size;
+  }
+  document.querySelectorAll('.active-session-card.selectable[data-profile]').forEach(card => {
+    const checked = exportSelection.has(profileKey(card.dataset.agent, card.dataset.profile));
+    card.classList.toggle('is-selected', checked);
+    card.setAttribute('aria-pressed', String(checked));
+    const checkEl = card.querySelector('.selection-check');
+    if (checkEl) { checkEl.classList.toggle('checked', checked); checkEl.textContent = checked ? '✓' : ''; }
+  });
+  document.querySelectorAll('#accountGrid .account-card.selectable[data-profile]').forEach(card => {
+    const checked = exportSelection.has(profileKey(card.dataset.agent, card.dataset.profile));
+    card.classList.toggle('is-selected', checked);
+    const input = card.querySelector('.account-select');
+    if (input) input.checked = checked;
+  });
+}
+function toggleExport(id, name, trigger) {
   const key = profileKey(id, name);
   if (exportSelection.has(key)) exportSelection.delete(key); else exportSelection.add(key);
-  renderWorkbench();
-  [...document.querySelectorAll('[data-action=toggleExport]')].find(el => el.dataset.agent === id && el.dataset.profile === name && el.tabIndex >= 0)?.focus();
+  syncSelectionDom();
+  if (trigger && trigger.tabIndex >= 0 && document.activeElement !== trigger) trigger.focus({ preventScroll: true });
 }
 function selectAllExport() {
   const agent = agentsData.find(a => a.id === currentTab);
   const allProfiles = agent.profiles;
   const allSelected = allProfiles.length > 0 && allProfiles.every(p => exportSelection.has(profileKey(agent.id, p.name)));
-  if (allSelected) {
-    allProfiles.forEach(p => exportSelection.delete(profileKey(agent.id, p.name)));
-  } else {
-    allProfiles.forEach(p => exportSelection.add(profileKey(agent.id, p.name)));
-  }
-  renderWorkbench();
+  if (allSelected) allProfiles.forEach(p => exportSelection.delete(profileKey(agent.id, p.name)));
+  else allProfiles.forEach(p => exportSelection.add(profileKey(agent.id, p.name)));
+  syncSelectionDom();
 }
 async function exportSelected() {
   const items = [...exportSelection].map(key => { const [agent, profile] = key.split('/'); return { agent, profile }; });
@@ -1051,7 +1191,7 @@ function refreshKey(id, profile) {
   return JSON.stringify([id, profile || agent?.profiles.find(p=>p.isActive)?.name || null]);
 }
 function probesRelay(source) {
-  return source === 'manual' || source === 'tray';
+  return source === 'manual' || source === 'detail' || source === 'tray';
 }
 function refreshTargets(agent, source = 'automatic', pool = sortedProfiles(agent)) {
   const active = agent.profiles.find(p => p.isActive);
@@ -1080,9 +1220,10 @@ function syncRefreshUi() {
   const manual = batch?.manual?.size;
   $('refreshIcon')?.classList.toggle('spin',!!batch?.showProgress);
   if($('btnRefresh')){
-    $('btnRefresh').disabled = !!manual;
+    const waitingInitial = !agentsData.length && !statusRetryAt;
+    $('btnRefresh').disabled = waitingInitial || !!manual;
     $('btnRefresh').setAttribute('aria-busy',String(!!batch?.showProgress));
-    $('refreshLabel').textContent = !supportsQuota ? '刷新' : manual ? `刷新中 ${batch.completed}/${batch.requests.size}` : '刷新全部';
+    $('refreshLabel').textContent = !supportsQuota && agentsData.length ? '刷新' : manual ? `刷新中 ${batch.completed}/${batch.requests.size}` : '刷新全部';
   }
   document.querySelectorAll('[data-refresh-account]').forEach(el=>{
     const job=refreshQueue.get(refreshKey(el.dataset.agent,el.dataset.profile));
@@ -1269,7 +1410,8 @@ async function handleSwitchProfile(id, name, source, decision) {
     if (tray && loading) await loading;
     await loadStatus();
   } finally { switchingAccount = false; syncTray(); }
-  const refresh = !statusRetryAt && hasQuota(agentsData.find(a => a.id === id)) && settings.liveRefreshInterval !== 'manual'
+  const switchedAgent = agentsData.find(a => a.id === id);
+  const refresh = !statusRetryAt && hasQuota(switchedAgent) && !switchedAgent?.status?.relay && settings.liveRefreshInterval !== 'manual'
     ? requestRefresh(id, name, false, 2, 'automatic').catch(() => {}) : undefined;
   if (tray) return { warning: [result.clientRestartError, ...(result.warnings || []), statusRetryAt && '账号已切换，暂时无法读取账号列表'].filter(Boolean).join('。') };
   await refresh;
@@ -1481,12 +1623,12 @@ function updateAddAction() {
   $('backupPassword').required = activeDialog.tab === 'session' && !!activeDialog.encryptedImportId;
   $('backupPasswordField').hidden = !activeDialog.encryptedImportId;
   $('addPlatformField').hidden = !!activeDialog.updateTarget || !!activeDialog.encryptedImportId || hasPreview;
-  $('addAccountTitle').textContent = activeDialog.updateTarget ? '更新凭据' : '添加账号';
+  $('addAccountTitle').textContent = activeDialog.updateTarget ? '更新凭据' : '添加';
   $('saveModalOverlay').classList.toggle('credential-update-dialog',!!activeDialog.updateTarget);
   const tabBar = document.querySelector('.add-account-tabs');
   tabBar.hidden = hasPreview && !activeDialog.updateTarget;
-  tabBar.setAttribute('aria-label',activeDialog.updateTarget?'更新凭据方式':'添加账号方式');
-  document.querySelector('.add-dialog-header [data-action="closeSaveModal"]').setAttribute('aria-label',activeDialog.updateTarget?'关闭更新凭据':'关闭添加账号');
+  tabBar.setAttribute('aria-label',activeDialog.updateTarget?'更新凭据方式':'添加方式');
+  document.querySelector('.add-dialog-header [data-action="closeSaveModal"]').setAttribute('aria-label',activeDialog.updateTarget?'关闭更新凭据':'关闭添加');
   $('addTab-relay').hidden = activeDialog.agent !== 'codex' || !!activeDialog.updateTarget;
   $('addTab-local').hidden = !!activeDialog.updateTarget && !hasIsolatedLogin(activeDialog.agent);
   $('addTab-local').textContent=activeDialog.updateTarget?'重新登录':'本地登录';
@@ -1508,9 +1650,9 @@ function updateAddAction() {
 
   const currentInputName = $('modalProfileInput')?.value.trim();
   const isDuplicateName = !activeDialog.updateTarget && !activeDialog.login.updatable && activeDialog.tab === 'local' && !savedLogin && activeDialog.login.existingProfile && currentInputName && currentInputName !== activeDialog.login.existingProfile;
-  const isUpdatingExisting = activeDialog.tab === 'local' && !savedLogin && activeDialog.login.existingProfile && currentInputName === activeDialog.login.existingProfile;
+  const isUpdatingExisting = activeDialog.tab === 'local' && activeDialog.login.updatable;
 
-  let confirmText = '保存账号';
+  let confirmText = '保存';
   if (activeDialog.updateTarget) {
     const canCommit = hasPreview || activeDialog.tab === 'local' || tokens > 0;
     confirmText = activeDialog.busy ? (canCommit?'处理中…':'校验中…') : (canCommit || !rawImport)?'更新凭据':'校验凭据';
@@ -1520,8 +1662,8 @@ function updateAddAction() {
     const selectedUpdates = $('addImportPreview').querySelectorAll('[data-state="update"] [name="account"]:checked').length;
     confirmText = !selectable ? '完成' : count && selectedUpdates === count ? `更新 ${count} 个账号` : `导入 ${count} 个账号`;
   }
-  else if (activeDialog.tab === 'relay') confirmText = '保存账号';
-  else if (activeDialog.tab === 'local') confirmText = isUpdatingExisting ? '更新账号凭据' : '保存账号';
+  else if (activeDialog.tab === 'relay') confirmText = '保存';
+  else if (activeDialog.tab === 'local') confirmText = isUpdatingExisting ? '更新账号凭据' : '保存';
   else if (activeDialog.encryptedImportId) confirmText = '解锁';
   else confirmText = tokens ? `导入 ${tokens} 个账号` : rawImport ? '解析凭据' : '导入';
   if (isolatedLocal && !activeDialog.updateTarget && $('keepAdding').checked) confirmText = isUpdatingExisting ? '更新并继续' : '保存并继续';
@@ -1574,7 +1716,7 @@ function seedLocalDraft(id) {
     $('modalAccountEmail').textContent = `当前客户端：${email}（已保存）`;
     return;
   }
-  if (!active && agent?.status?.available && canSaveLocal(agent)) {
+  if (!active && !agent?.pendingSyncProfile && agent?.status?.available && canSaveLocal(agent)) {
     const email = agent.status.account || '已检测到凭据';
     const suggestedName = email.includes('@') ? email.replace(/[@.]/g, '-') : '';
     activeDialog.login = { ready: false, unsavedHint: true, suggestedName };
@@ -1603,6 +1745,7 @@ async function selectAddTab(tab) {
 }
 function openSaveModal(id, updateTarget, initialTab) {
   if (!agentEnabled(id)) return;
+  closeRefreshPopover();
   clearInterval(activeDialog.pollTimer);
   activeDialog = newAccountDialog(activeDialog.generation + 1);
   const list = agentsData.length ? agentsData : DEFAULT_AGENTS;
@@ -1615,9 +1758,10 @@ function openSaveModal(id, updateTarget, initialTab) {
   if (activeDialog.updateTarget) resetLocalDraft('等待重新登录'); else seedLocalDraft(activeDialog.agent);
   clearAddImport(); showAddError('');
   const local = hasIsolatedLogin(activeDialog.agent) || (!updateTarget && canSaveLocal(list.find(a=>a.id===activeDialog.agent)));
-  activeDialog.tab = initialTab === 'session' ? 'session' : local ? 'local' : 'session';
+  const allowRelay = initialTab === 'relay' && activeDialog.agent === 'codex' && !updateTarget;
+  activeDialog.tab = allowRelay ? 'relay' : initialTab === 'session' ? 'session' : local ? 'local' : 'session';
   updateAddAction(); $('saveModalOverlay').showModal(); pollLocalAccount();
-  $(activeDialog.tab==='session'?'sessionCredentials':$('modalProfileInput').hidden?'btnModalLaunch':'modalProfileInput').focus();
+  $(activeDialog.tab==='relay'?'relayName':activeDialog.tab==='session'?'sessionCredentials':$('modalProfileInput').hidden?'btnModalLaunch':'modalProfileInput').focus();
 }
 async function openCredentialUpdate(id,name,target) {
   const {p,status}=detailAccount(id,name);
@@ -1726,6 +1870,14 @@ async function reloginAccount(id,name) {
   $('modalProfileInput').value=name;
   await handleLaunchLogin(id);
 }
+async function reloadAfterSave(id, name) {
+  // A dashboard read already in flight may predate the credential commit.
+  if (loading) await loading;
+  await loadStatus();
+  if (!name || statusRetryAt || agentsData.find(a => a.id === id)?.pendingSyncProfile !== name) return false;
+  await handleSwitchProfile(id, name);
+  return true;
+}
 async function confirmSaveProfile() {
   const id = activeDialog.agent, session = activeDialog.generation;
   const name = $('modalProfileInput').value.trim();
@@ -1742,8 +1894,9 @@ async function confirmSaveProfile() {
       $(activeDialog.loginMode === 'open' ? 'btnModalLaunch' : 'btnCopyLoginLink').focus();
     } else await closeSaveModal();
   }
-  if (result.warnings?.length) { await loadStatus(); showToast(result.warnings.join(' '),'warn'); return; }
-  showToast(`已${result.updated?'更新':'保存'} ${savedName}`); await loadStatus();
+  if (await reloadAfterSave(id, result.updated && !keepAdding ? savedName : undefined)) return;
+  if (result.warnings?.length) { showToast(result.warnings.join(' '),'warn'); return; }
+  showToast(`已${result.updated?'更新':'保存'} ${savedName}`);
   if (!hasQuota(agentsData.find(a=>a.id===id)) || accountRefreshInterval(id, savedName) === 'manual') return;
   if (keepAdding) void requestRefresh(id, savedName, true, 2).catch(() => {});
   else await refreshSelected(id, savedName, true, undefined, 'automatic');
@@ -1889,8 +2042,8 @@ async function submitAddAccount(event) {
         ? window.api.updateFromLogin(activeDialog.agent,activeDialog.updateTarget.profile,activeDialog.login.attempt)
         : window.api.commitCredentialUpdate(activeDialog.preview.id)));
       if (session === activeDialog.generation) await closeSaveModal();
-      if (result.warning) { await loadStatus(); showToast(result.warning,'warn'); return; }
-      await loadStatus();
+      if (await reloadAfterSave(result.agent, result.profile)) return;
+      if (result.warning) { showToast(result.warning,'warn'); return; }
       if (!hasQuota(agentsData.find(a=>a.id===result.agent))) {
         showToast('凭据已更新'); return;
       }
@@ -1914,7 +2067,10 @@ async function submitAddAccount(event) {
       const summary = `导入完成：新增 ${result.imported.length} 个${result.updated?.length?`，更新 ${result.updated.length} 个`:''}，跳过重复 ${result.skipped?.length||0} 个${result.failed?.length?`，无法导入 ${result.failed.length} 个`:''}`;
       const notes = [...(result.warnings || []), ...(result.failed || []).map(row => row.error)];
       const warningText = notes.length ? `。 ${[...new Set(notes)].join(' ')}` : '';
-      showToast(summary + warningText, result.failed?.length || result.warnings?.length ? 'warn' : 'ok'); await loadStatus();
+      const single = result.updated?.length === 1 && !result.imported.length && !result.failed?.length && !result.skipped?.length;
+      const key = single ? result.updated[0] : '';
+      if (await reloadAfterSave(key.split('/')[0], key.slice(key.indexOf('/')+1))) return;
+      showToast(summary + warningText, result.failed?.length || result.warnings?.length ? 'warn' : 'ok');
       const updatedSet = new Set(result.updated || []);
       const changed = [...new Set([...result.imported,...updatedSet])].filter(key=>{
         const [agentId, profileName] = [key.split('/')[0], key.slice(key.indexOf('/')+1)];
@@ -2041,6 +2197,13 @@ async function handleDeleteSelected() {
   } catch(error) { throw new Error(`已移除 ${removed} 份备份；${error.message}`); }
   finally { await loadStatus(); }
 }
+function flashCopiedButton(copyBtn) {
+  if (!copyBtn || copyBtn.classList.contains('btn-copied')) return;
+  const oldText = copyBtn.textContent;
+  copyBtn.textContent = '已复制';
+  copyBtn.classList.add('btn-copied');
+  setTimeout(() => { if (copyBtn.isConnected) { copyBtn.textContent = oldText; copyBtn.classList.remove('btn-copied'); } }, 1500);
+}
 const actions = {
   ...relayActions,
   selectTab, openSaveModal: (id, _profile, target) => openSaveModal(id, undefined, target?.dataset?.tab), openCredentialUpdate, closeSaveModal, handleModalDetect,
@@ -2050,7 +2213,8 @@ const actions = {
   chooseImportFile: () => chooseImportFile(), resetAddImport,
   toggleExtractGuide: () => { $('sessionExtractDetails').open = !$('sessionExtractDetails').open; syncExtractToggle(); },
   startSelection, endSelection, toggleExport, selectAllExport, exportSelected, toggleSidebar,
-  setAccountLayout: (_id, _profile, target) => setAccountLayout(target.dataset.layout), toggleAccountGroup, moveAccountGroup, openResetCards,
+  setAccountLayout: (_id, _profile, target) => setAccountLayout(target.dataset.layout), toggleAccountGroup, openResetCards,
+  toggleRefreshPopover, toggleRefreshSwitch: (_id, _profile, target) => toggleRefreshSwitch(target.dataset.refreshKind),
   copyCleanupPrompt: async () => { check(await window.api.copyCleanupPrompt());showToast('清理指令已复制，尚未执行清理'); },
   exportDiagnostics: async () => {
     const result = check(await window.api.exportDiagnostics());
@@ -2060,13 +2224,7 @@ const actions = {
   copyAntigravityCli: async (_id, _profile, target) => {
     const mode = target.dataset.copyMode === 'prompt' ? 'prompt' : 'command';
     check(await window.api.copyAntigravityCli(mode));
-    const copyBtn = target.tagName === 'BUTTON' ? target : target.parentElement?.querySelector('button[data-copy-mode="command"]');
-    if (copyBtn && !copyBtn.classList.contains('btn-copied')) {
-      const oldText = copyBtn.textContent;
-      copyBtn.textContent = '已复制';
-      copyBtn.classList.add('btn-copied');
-      setTimeout(() => { if (copyBtn.isConnected) { copyBtn.textContent = oldText; copyBtn.classList.remove('btn-copied'); } }, 1500);
-    }
+    flashCopiedButton(target.tagName === 'BUTTON' ? target : target.parentElement?.querySelector('button[data-copy-mode="command"]'));
     showToast(mode === 'prompt' ? 'Agent 安装指令已复制，可粘贴给 AI 助手执行' : '命令已复制到剪贴板');
   },
   recheckAntigravityCli: async (_id, _profile, target) => {
@@ -2101,28 +2259,386 @@ const actions = {
     if (!el) return;
     const text = el.textContent.trim();
     await navigator.clipboard.writeText(text);
-    const copyBtn = target.tagName === 'BUTTON' ? target : target.parentElement?.querySelector('.btn-copy-cmd');
-    if (copyBtn) {
-      const oldText = copyBtn.textContent;
-      copyBtn.textContent = '已复制';
-      copyBtn.classList.add('btn-copied');
-      setTimeout(() => {
-        if (copyBtn.isConnected) {
-          copyBtn.textContent = oldText;
-          copyBtn.classList.remove('btn-copied');
-        }
-      }, 1500);
-    }
+    flashCopiedButton(target.tagName === 'BUTTON' ? target : target.parentElement?.querySelector('.btn-copy-cmd'));
     showToast('指令已复制到剪贴板');
   },
 };
+function syncRefreshPopoverDom() {
+  const pop = $('refreshPopover'), btn = $('btnRefreshClock'), summary = $('refreshClockSummary');
+  if (!btn || !summary) return;
+  const d = refreshDraft || initRefreshDraft();
+  if (pop) {
+    pop.hidden = !refreshPopoverOpen;
+    if (!refreshPopoverOpen) pop.classList.remove('is-rehydrated');
+  }
+  btn.classList.toggle('is-open', refreshPopoverOpen);
+  btn.setAttribute('aria-expanded', String(refreshPopoverOpen));
+  summary.innerHTML = refreshSummaryHtml(d.liveOn, d.liveMin, d.spareOn, d.spareMin);
+  for (const kind of ['live', 'spare']) {
+    const on = d[`${kind}On`], mins = d[`${kind}Min`];
+    const phrase = document.querySelector(`[data-refresh-phrase="${kind}"]`);
+    if (phrase) phrase.classList.toggle('is-off', !on);
+    const inp = $(`refresh-${kind}-input`);
+    if (inp && document.activeElement !== inp) inp.value = String(mins);
+    const sw = $(`refresh-${kind}-switch`);
+    if (sw) sw.setAttribute('aria-checked', String(on));
+  }
+}
+let refreshSettingsQueue = Promise.resolve(), pendingRefreshIntervals = null;
+function commitRefreshInputsToDraft() {
+  if (!refreshDraft) refreshDraft = initRefreshDraft();
+  for (const kind of ['live', 'spare']) {
+    const inp = $(`refresh-${kind}-input`);
+    if (inp) refreshDraft[`${kind}Min`] = clampRefreshMinutes(inp.value, refreshDraft[`${kind}Min`]);
+  }
+  lastLiveMinutes = refreshDraft.liveMin; writeLayout('refreshMinutes.live', String(lastLiveMinutes));
+  lastSpareMinutes = refreshDraft.spareMin; writeLayout('refreshMinutes.spare', String(lastSpareMinutes));
+}
+function persistRefreshDraft() {
+  if (!refreshDraft) return refreshSettingsQueue;
+  commitRefreshInputsToDraft();
+  syncRefreshPopoverDom();
+  const nextLive = refreshDraft.liveOn ? `${refreshDraft.liveMin}m` : 'manual';
+  const nextSpare = refreshDraft.spareOn ? `${refreshDraft.spareMin}m` : 'manual';
+  const target = pendingRefreshIntervals || settings;
+  if (nextLive === target.liveRefreshInterval && nextSpare === target.spareRefreshInterval) return refreshSettingsQueue;
+  pendingRefreshIntervals = { liveRefreshInterval: nextLive, spareRefreshInterval: nextSpare };
+  refreshSettingsQueue = refreshSettingsQueue.then(async () => {
+    try {
+      settings = check(await window.api.saveSettings({ ...settings, liveRefreshInterval: nextLive, spareRefreshInterval: nextSpare }));
+      rememberRefreshMinutes();
+      if (loading) await loading;
+      await loadStatus(true);
+    } catch (error) {
+      pendingRefreshIntervals = null;
+      if (refreshPopoverOpen) refreshDraft = initRefreshDraft();
+      syncRefreshPopoverDom();
+      showToast(error.message, 'error');
+    } finally {
+      if (pendingRefreshIntervals?.liveRefreshInterval === nextLive && pendingRefreshIntervals?.spareRefreshInterval === nextSpare) {
+        pendingRefreshIntervals = null;
+      }
+    }
+  });
+  return refreshSettingsQueue;
+}
+function toggleRefreshPopover() {
+  if (refreshPopoverOpen) { closeRefreshPopover(); return; }
+  refreshDraft = initRefreshDraft();
+  refreshPopoverOpen = true;
+  refreshPopoverRehydrated = false;
+  syncRefreshPopoverDom();
+}
+function closeRefreshPopover() {
+  if (!refreshPopoverOpen) return;
+  void persistRefreshDraft();
+  refreshPopoverOpen = false;
+  refreshPopoverRehydrated = false;
+  refreshDraft = null;
+  syncRefreshPopoverDom();
+}
+function toggleRefreshSwitch(kind) {
+  if (!['live', 'spare'].includes(kind)) return;
+  if (!refreshDraft) refreshDraft = initRefreshDraft();
+  commitRefreshInputsToDraft();
+  refreshDraft[`${kind}On`] = !refreshDraft[`${kind}On`];
+  void persistRefreshDraft();
+}
+
+function startGroupHeaderPointer(event) {
+  if (event.button !== 0 || groupDragState || marqueeState || filter.trim()) return;
+  if (groupSettleFinish) groupSettleFinish();
+  const headEl = event.target.closest('#accountGrid .account-group-head');
+  if (!headEl) return;
+  const section = headEl.closest('.account-plan-group[data-family]');
+  const grid = $('accountGrid');
+  if (!section || !grid || headEl.querySelector('.account-group-toggle:disabled')) return;
+  if (groupCleanupTimer) {
+    clearTimeout(groupCleanupTimer);
+    groupCleanupTimer = null;
+    grid.style.minHeight = '';
+    grid.style.paddingTop = '';
+  }
+  const family = section.dataset.family;
+  const secEls = [...grid.querySelectorAll('.account-plan-group[data-family]')].filter(el => el.dataset.family !== invalidGroup.key);
+  const invalidEl = grid.querySelector(`.account-plan-group[data-family="${invalidGroup.key}"]`);
+  const fromIdx = family === invalidGroup.key || secEls.length <= 1 ? -1 : secEls.indexOf(section);
+  const headRect = headEl.getBoundingClientRect(), gridRect = grid.getBoundingClientRect();
+  groupDragState = {
+    pointerId: event.pointerId,
+    downOnButton: !!event.target.closest('button'),
+    family,
+    headEl,
+    grid,
+    secEls,
+    invalidEl,
+    fromIdx,
+    curIdx: fromIdx,
+    initialX: event.clientX,
+    initialY: event.clientY,
+    pointerInHead: event.clientY - headRect.top,
+    beforeTopInList: headRect.top - gridRect.top,
+    beforeListHeight: gridRect.height,
+    rowH: Math.max(18, Math.round(headRect.height)),
+    gap: 10,
+    padTop: 0,
+    slotEl: null,
+    anchorStartY: event.clientY,
+    slotOffset: 0,
+    pointerMoved: false,
+    moved: false,
+  };
+}
+function applyGroupDragShifts() {
+  const s = groupDragState;
+  if (!s) return;
+  const step = s.rowH + s.gap;
+  for (let i = 0; i < s.secEls.length; i++) {
+    if (i === s.fromIdx) continue;
+    const origBefore = i < s.fromIdx;
+    const shift = origBefore && i >= s.curIdx ? step : !origBefore && i <= s.curIdx ? -step : 0;
+    s.secEls[i].style.transform = shift ? `translateY(${shift}px)` : '';
+  }
+  if (s.slotEl) s.slotEl.style.top = `${s.padTop + s.curIdx * step}px`;
+  s.slotOffset = (s.curIdx - s.fromIdx) * step;
+}
+function moveGroupHeaderPointer(event) {
+  const s = groupDragState;
+  if (!s) return;
+  if (!s.pointerMoved && Math.hypot(event.clientX - s.initialX, event.clientY - s.initialY) >= 4) {
+    s.pointerMoved = true;
+    suppressGroupClick = true;
+  }
+  if (s.fromIdx < 0) return;
+  if (!s.moved && Math.abs(event.clientY - s.initialY) < 4) return;
+  if (!s.moved) {
+    s.moved = true;
+    suppressGroupClick = true;
+    try { s.headEl.setPointerCapture(s.pointerId); } catch { /* Synthetic events may omit active pointer capture. */ }
+    const step = s.rowH + s.gap;
+    const totalRows = s.secEls.length + (s.invalidEl ? 1 : 0);
+    const naturalFoldedTop = s.fromIdx * step;
+    const foldedClusterH = totalRows * s.rowH + Math.max(0, totalRows - 1) * s.gap;
+    s.padTop = Math.max(0, Math.min(
+      Math.max(0, Math.round(s.beforeListHeight - foldedClusterH)),
+      Math.round(s.beforeTopInList - naturalFoldedTop),
+    ));
+    s.grid.style.minHeight = `${Math.max(s.beforeListHeight, s.padTop + foldedClusterH)}px`;
+    s.grid.classList.add('is-drag-folding');
+    s.grid.style.paddingTop = `${s.padTop}px`;
+    s.secEls.forEach((el, i) => {
+      el.classList.add('is-temp-folded');
+      if (i === s.fromIdx) el.classList.add('is-lifted');
+      else el.classList.add('is-gliding');
+    });
+    if (s.invalidEl) s.invalidEl.classList.add('is-temp-folded', 'is-pinned-tail');
+    s.anchorStartY = s.grid.getBoundingClientRect().top + s.padTop + naturalFoldedTop + s.pointerInHead;
+    s.minDy = -s.fromIdx * step - 4;
+    s.maxDy = (s.secEls.length - 1 - s.fromIdx) * step + 4;
+    s.slotEl = document.createElement('div');
+    s.slotEl.className = 'sort-slot-guide';
+    s.slotEl.style.height = `${s.rowH}px`;
+    s.grid.prepend(s.slotEl);
+    applyGroupDragShifts();
+  }
+  const step = s.rowH + s.gap;
+  const dy = Math.max(s.minDy, Math.min(s.maxDy, event.clientY - s.anchorStartY));
+  s.secEls[s.fromIdx].style.transform = `translateY(${dy}px)`;
+  const nextCurIdx = Math.max(0, Math.min(s.secEls.length - 1, Math.round((s.fromIdx * step + dy) / step)));
+  if (nextCurIdx !== s.curIdx) {
+    s.curIdx = nextCurIdx;
+    applyGroupDragShifts();
+  }
+}
+function endGroupHeaderPointer() {
+  const s = groupDragState;
+  if (!s) return;
+  groupDragState = null;
+  if (s.pointerMoved || s.moved) setTimeout(() => { suppressGroupClick = false; }, 0);
+  if (!s.moved) {
+    if (!s.pointerMoved && !s.downOnButton) s.headEl.querySelector('.account-group-toggle')?.click();
+    if (deferredWorkbenchRender) renderWorkbench();
+    return;
+  }
+  const orderedEls = [...s.secEls];
+  if (s.curIdx !== s.fromIdx) {
+    const [movedEl] = orderedEls.splice(s.fromIdx, 1);
+    orderedEls.splice(s.curIdx, 0, movedEl);
+    persistAccountGroupOrder(currentTab, orderedEls.map(el => el.dataset.family));
+  }
+  if (deferredWorkbenchRender) {
+    s.slotEl?.remove();
+    renderWorkbench();
+    return;
+  }
+  const draggedEl = s.secEls[s.fromIdx];
+  draggedEl.classList.add('is-gliding');
+  draggedEl.style.transform = `translateY(${s.slotOffset}px)`;
+  const settleMs = matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 120;
+  let timer = null;
+  const finish = (skipDom = false) => {
+    if (timer !== null) { clearTimeout(timer); timer = null; }
+    if (groupSettleFinish === finish) groupSettleFinish = null;
+    s.slotEl?.remove();
+    if (skipDom || !s.grid.isConnected) return;
+    orderedEls.forEach(el => {
+      el.classList.remove('is-gliding', 'is-lifted');
+      el.style.transform = '';
+      s.grid.appendChild(el);
+    });
+    if (s.invalidEl) {
+      s.invalidEl.classList.remove('is-pinned-tail');
+      s.grid.appendChild(s.invalidEl);
+    }
+    s.grid.classList.remove('is-drag-folding');
+    s.grid.style.paddingTop = '0px';
+    orderedEls.forEach(el => el.classList.remove('is-temp-folded'));
+    s.invalidEl?.classList.remove('is-temp-folded');
+    groupCleanupTimer = setTimeout(() => {
+      s.grid.style.minHeight = '';
+      s.grid.style.paddingTop = '';
+      groupCleanupTimer = null;
+    }, settleMs ? 200 : 0);
+  };
+  groupSettleFinish = finish;
+  timer = setTimeout(() => finish(false), settleMs);
+}
+
+function startMarqueePointer(event) {
+  if (event.button !== 0 || marqueeState || groupDragState || currentTab === 'settings' || switchingAccount || document.querySelector('dialog[open]')) return;
+  const wc = $('workspaceContent');
+  if (!wc || !wc.contains(event.target)) return;
+  if (!agentsData.find(a => a.id === currentTab)?.profiles.length) return;
+  if (event.target.closest('button, input, textarea, select, a, label, summary, .account-group-head, .refresh-split-wrap, .provider-notice')) return;
+  const rect = wc.getBoundingClientRect();
+  if (event.clientX >= rect.left + wc.clientWidth || event.clientY >= rect.top + wc.clientHeight) return;
+  const additive = event.shiftKey || event.metaKey || event.ctrlKey;
+  marqueeState = {
+    pointerId: event.pointerId,
+    startClientX: event.clientX,
+    startClientY: event.clientY,
+    startLocalX: event.clientX - rect.left + wc.scrollLeft,
+    startLocalY: event.clientY - rect.top + wc.scrollTop,
+    lastClientX: event.clientX,
+    lastClientY: event.clientY,
+    baseSelection: new Set(additive && selecting ? exportSelection : []),
+    active: false,
+    autoEntered: false,
+    boxEl: null,
+    scrollRaf: 0,
+  };
+}
+function updateMarqueeSelection() {
+  const s = marqueeState, wc = $('workspaceContent');
+  if (!s?.active || !wc) return;
+  const rect = wc.getBoundingClientRect();
+  const curLocalX = Math.max(0, Math.min(wc.scrollWidth, s.lastClientX - rect.left + wc.scrollLeft));
+  const curLocalY = Math.max(0, Math.min(wc.scrollHeight, s.lastClientY - rect.top + wc.scrollTop));
+  const x1 = Math.min(s.startLocalX, curLocalX), y1 = Math.min(s.startLocalY, curLocalY);
+  const w = Math.abs(curLocalX - s.startLocalX), h = Math.abs(curLocalY - s.startLocalY);
+  Object.assign(s.boxEl.style, { left: `${x1}px`, top: `${y1}px`, width: `${w}px`, height: `${h}px` });
+
+  const vx1 = x1 - wc.scrollLeft + rect.left, vy1 = y1 - wc.scrollTop + rect.top;
+  const vx2 = vx1 + w, vy2 = vy1 + h;
+  const next = new Set(s.baseSelection);
+  wc.querySelectorAll('.active-session-card[data-profile], #accountGrid .account-card[data-profile]').forEach(card => {
+    const profile = card.dataset.profile;
+    if (!profile || card.offsetParent === null || card.closest('[hidden], .is-collapsed')) return;
+    const cr = card.getBoundingClientRect();
+    if (cr.right > vx1 && cr.left < vx2 && cr.bottom > vy1 && cr.top < vy2) {
+      next.add(profileKey(card.dataset.agent, profile));
+    }
+  });
+
+  if (!selecting && next.size > 0) {
+    selecting = true;
+    s.autoEntered = true;
+    exportSelection.clear();
+    next.forEach(k => exportSelection.add(k));
+    renderWorkbench(true);
+    wc.appendChild(s.boxEl);
+    return;
+  }
+  if (selecting) {
+    exportSelection.clear();
+    next.forEach(k => exportSelection.add(k));
+    syncSelectionDom();
+  }
+}
+function tickMarqueeAutoScroll() {
+  const s = marqueeState, wc = $('workspaceContent');
+  if (!s?.active || !wc) return;
+  const rect = wc.getBoundingClientRect(), edge = 34;
+  let delta = 0;
+  if (s.lastClientY < rect.top + edge) delta = -Math.ceil(((rect.top + edge - s.lastClientY) / edge) * 12);
+  else if (s.lastClientY > rect.bottom - edge) delta = Math.ceil(((s.lastClientY - (rect.bottom - edge)) / edge) * 12);
+  if (!delta) { s.scrollRaf = 0; return; }
+  const before = wc.scrollTop;
+  wc.scrollTop += delta;
+  if (wc.scrollTop !== before) updateMarqueeSelection();
+  s.scrollRaf = requestAnimationFrame(tickMarqueeAutoScroll);
+}
+function moveMarqueePointer(event) {
+  const s = marqueeState, wc = $('workspaceContent');
+  if (!s || !wc) return;
+  s.lastClientX = event.clientX;
+  s.lastClientY = event.clientY;
+  if (!s.active) {
+    if (Math.hypot(event.clientX - s.startClientX, event.clientY - s.startClientY) < 6) return;
+    s.active = true;
+    suppressMarqueeClick = true;
+    try { wc.setPointerCapture(s.pointerId); } catch { /* Synthetic events may omit active pointer capture. */ }
+    s.boxEl = document.createElement('div');
+    s.boxEl.className = 'marquee-box';
+    wc.appendChild(s.boxEl);
+  }
+  updateMarqueeSelection();
+  if (!s.scrollRaf) s.scrollRaf = requestAnimationFrame(tickMarqueeAutoScroll);
+}
+function endMarqueePointer() {
+  const s = marqueeState;
+  if (!s) return;
+  marqueeState = null;
+  if (s.active) setTimeout(() => { suppressMarqueeClick = false; }, 0);
+  if (s.scrollRaf) cancelAnimationFrame(s.scrollRaf);
+  s.boxEl?.remove();
+  pruneExportSelection();
+  if (s.active && s.autoEntered && exportSelection.size === 0) {
+    endSelection();
+    return;
+  }
+  if (deferredWorkbenchRender) renderWorkbench();
+}
+
+function hasDraggedFiles(event) {
+  return Boolean(event.dataTransfer?.types && Array.from(event.dataTransfer.types).includes('Files'));
+}
+function canAcceptPageFileDrop(event) {
+  return hasDraggedFiles(event) && !switchingAccount && !activeDialog.busy && !document.querySelector('dialog[open]');
+}
+
+document.addEventListener('click', event => {
+  if (!suppressGroupClick && !suppressMarqueeClick) return;
+  suppressGroupClick = false;
+  suppressMarqueeClick = false;
+  event.preventDefault();
+  event.stopPropagation();
+}, true);
 document.addEventListener('click', async event => {
   const target = event.target.closest('[data-action]');
-  if (!target || target.disabled || target.getAttribute('aria-disabled') === 'true') return;
+  if (!target) {
+    if (selecting && currentTab !== 'settings' && !document.querySelector('dialog[open]') &&
+        event.target.closest('#workspaceContent') &&
+        !event.target.closest('[data-account-context], button, input, textarea, select, a, label, summary, .pool-tools, .current-section-head, .account-group-head, .provider-notice, .refresh-popover')) {
+      endSelection();
+    }
+    return;
+  }
+  if (target.disabled || target.getAttribute('aria-disabled') === 'true') return;
   if (target.dataset.action === 'appUpdate') { await handleAppUpdateAction(target.dataset.updateAction); return; }
   const action = actions[target.dataset.action];
   if (!action) return;
-  const disable = target.tagName === 'BUTTON' && !target.matches('[data-refresh-account],[data-action=fetchRelayModels],[data-action=refreshRelay]');
+  const disable = target.tagName === 'BUTTON' && !target.matches('[data-refresh-account],[data-action=fetchRelayModels],[data-action=refreshRelay],[data-action=toggleRefreshPopover],[data-action=toggleRefreshSwitch]');
   if (disable) target.disabled = true;
   try { await action(target.dataset.agent || currentTab, target.dataset.profile, target); }
   catch (error) { if (target.closest('#saveModalOverlay')) showAddError(error); else showToast(error.message, 'error'); }
@@ -2140,12 +2656,78 @@ function openAccountContext(event) {
 document.addEventListener('pointerdown',event=>{
   inputModality='pointer';
   document.querySelectorAll('[data-keyboard-focus]').forEach(element=>element.removeAttribute('data-keyboard-focus'));
+  if (refreshPopoverOpen && !event.target.closest('#refreshPopover, #btnRefreshClock')) closeRefreshPopover();
+  const phrase = event.target.closest('[data-refresh-phrase]');
+  if (phrase) {
+    const kind = phrase.dataset.refreshPhrase;
+    if (!refreshDraft) refreshDraft = initRefreshDraft();
+    if (!refreshDraft[`${kind}On`]) {
+      refreshDraft[`${kind}On`] = true;
+      syncRefreshPopoverDom();
+      requestAnimationFrame(() => $(`refresh-${kind}-input`)?.select());
+    }
+  }
+  startGroupHeaderPointer(event);
+  startMarqueePointer(event);
 },true);
+window.addEventListener('pointermove', event => {
+  moveGroupHeaderPointer(event);
+  moveMarqueePointer(event);
+});
+window.addEventListener('pointerup', () => {
+  endGroupHeaderPointer();
+  endMarqueePointer();
+});
+window.addEventListener('pointercancel', () => {
+  endGroupHeaderPointer();
+  endMarqueePointer();
+});
+window.addEventListener('dragenter', event => {
+  if (canAcceptPageFileDrop(event)) { event.preventDefault(); $('pageDropOverlay').hidden = false; }
+});
+window.addEventListener('dragover', event => {
+  if (canAcceptPageFileDrop(event)) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; $('pageDropOverlay').hidden = false; }
+});
+window.addEventListener('dragleave', event => {
+  if (!event.relatedTarget || !document.documentElement.contains(event.relatedTarget)) $('pageDropOverlay').hidden = true;
+});
+window.addEventListener('drop', event => {
+  $('pageDropOverlay').hidden = true;
+  if (event.defaultPrevented || !canAcceptPageFileDrop(event)) return;
+  event.preventDefault();
+  const files = event.dataTransfer?.files;
+  if (!files?.length) return;
+  if (files.length !== 1) { showToast('请拖入一个账号文件', 'error'); return; }
+  const targetAgent = agentEnabled(currentTab) ? currentTab : lastAgentTab;
+  if (currentTab === 'settings') selectTab(targetAgent);
+  openSaveModal(targetAgent, undefined, 'session');
+  chooseImportFile(files[0]).catch(showAddError);
+});
 document.addEventListener('keydown',()=>{inputModality='keyboard';},true);
-document.addEventListener('focusout',event=>{event.target.removeAttribute('data-keyboard-focus');});
+document.addEventListener('focusin', event => {
+  const kind = event.target.dataset?.refreshInput;
+  if (!kind) return;
+  if (!refreshDraft) refreshDraft = initRefreshDraft();
+  if (!refreshDraft[`${kind}On`]) {
+    refreshDraft[`${kind}On`] = true;
+    syncRefreshPopoverDom();
+  }
+});
+document.addEventListener('focusout',event=>{
+  event.target.removeAttribute('data-keyboard-focus');
+  if (event.target.dataset?.refreshInput && refreshPopoverOpen) void persistRefreshDraft();
+});
 document.addEventListener('contextmenu',openAccountContext);
 document.addEventListener('input', event => {
-  if (event.target.id === 'accountSearch') { filter = event.target.value; renderCards(); }
+  if (event.target.id === 'accountSearch') { filter = event.target.value; renderCards(); return; }
+  const kind = event.target.dataset?.refreshInput;
+  if (kind) {
+    if (!refreshDraft) refreshDraft = initRefreshDraft();
+    refreshDraft[`${kind}On`] = true;
+    const n = Number.parseInt(event.target.value.trim(), 10);
+    if (Number.isFinite(n) && n >= 1) refreshDraft[`${kind}Min`] = Math.min(1440, n);
+    syncRefreshPopoverDom();
+  }
 });
 document.addEventListener('change', async event => {
   if (event.target.id === 'autoCheckUpdates') { await handleAppUpdateAction('auto', event.target.checked); return; }
@@ -2158,14 +2740,9 @@ document.addEventListener('change', async event => {
   if (!event.target.matches('.setting-options input')) return;
   document.querySelectorAll('.setting-options input').forEach(input => { input.disabled = true; });
   const { name, value } = event.target;
-  const isRefreshInterval = name === 'liveRefreshInterval' || name === 'spareRefreshInterval';
   try {
-    settings = check(await window.api.saveSettings({ ...settings, [name]: isRefreshInterval ? value : value === 'true' }));
+    settings = check(await window.api.saveSettings({ ...settings, [name]: value === 'true' }));
     if (name === 'showResetTimes') syncTray();
-    if (isRefreshInterval) {
-      if (loading) await loading;
-      await loadStatus();
-    }
   }
   catch (error) { showToast(error.message, 'error'); }
   finally {
@@ -2175,6 +2752,28 @@ document.addEventListener('change', async event => {
   }
 });
 document.addEventListener('keydown', event => {
+  if (event.key === 'Enter' && event.target.dataset?.refreshInput) {
+    event.preventDefault();
+    event.target.blur();
+    return;
+  }
+  if (event.key === 'Escape') {
+    if (refreshPopoverOpen) {
+      event.preventDefault();
+      closeRefreshPopover();
+      return;
+    }
+    if (selecting && !document.querySelector('dialog[open]') && document.activeElement?.id !== 'accountSearch') {
+      event.preventDefault();
+      endSelection();
+      return;
+    }
+  }
+  if (event.altKey && ['ArrowUp', 'ArrowDown'].includes(event.key) && event.target.matches('.account-group-toggle')) {
+    event.preventDefault();
+    stepAccountGroupOrder(currentTab, event.target.dataset.family, event.key === 'ArrowUp' ? -1 : 1);
+    return;
+  }
   if(event.key==='ContextMenu'||(event.shiftKey&&event.key==='F10')){openAccountContext(event);return;}
   if (event.target.matches('.active-session-card.selectable') && ['Enter', ' '].includes(event.key)) { event.preventDefault(); event.target.click(); }
   else if(event.key==='Enter'&&event.target.matches('[data-account-context]'))openAccountContext(event);
@@ -2211,7 +2810,7 @@ function updateDisplayedTime() {
     return false;
   });
   syncTray(dayChanged, freshTrayRows.length !== freshCount);
-  if (currentTab !== 'settings' && (dayChanged || mainWindowVisible && !selecting &&
+  if (currentTab !== 'settings' && (dayChanged || mainWindowVisible && !selecting && !refreshPopoverOpen && !groupDragState && !marqueeState &&
       !document.querySelector('dialog[open], details[open]') && !$('accountSearch')?.matches(':focus'))) renderWorkbench();
 }
 setInterval(updateDisplayedTime, 30000);
@@ -2303,6 +2902,7 @@ window.api.onTrayCommand?.(async command => {
 void readAppUpdateState(true);
 Promise.all([window.api.getSettings(), window.api.getQuotaPaused?.() ?? false]).then(([prefs, paused]) => {
   settings = check(prefs);
+  rememberRefreshMinutes();
   quotaPaused ??= paused;
 }).catch(error => showToast(error.message, 'error')).then(() => loadStatus()).then(() => {
   quotaInitialized = true;

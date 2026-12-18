@@ -12,7 +12,6 @@ export interface PoolEntry {
   grant: string;
   bytes: Buffer;
 }
-export type ImportOrder = 'same' | 'newer' | 'older' | 'unknown';
 export type ImportDecision =
   | { action: 'update'; target: CredentialUpdateTarget }
   | { action: 'skip'; reason: 'same' | 'older' | 'unknown' };
@@ -54,10 +53,6 @@ export function importGrant(agent: BaseAgent, identity: Identity, bytes: Buffer)
   const scope = agent.id === 'agy' ? '' : identity.id + '/';
   if (typeof apiKey === 'string' && apiKey.trim()) return scope + identity.id;
   return scope + fingerprint(token ?? bytes.toString('base64'));
-}
-
-export function promotesBackup(entry: PoolEntry | undefined, name: string): boolean {
-  return entry?.source === 'pool' && isAutoBackup(entry.profile) && !isAutoBackup(name);
 }
 
 /** Preserve an existing Antigravity card's registered email when an email-less CLI copy proves the same grant. */

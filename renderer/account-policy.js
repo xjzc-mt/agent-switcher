@@ -26,7 +26,7 @@
   }
   const plan = status => String(status?.plan || status?.quota?.plan || '未识别套餐').trim().toLowerCase();
   function planInfo(status, agent = 'codex') {
-    if (agent === 'codex' && (status?.relay || status?.authMode === 'ags_relay')) return { key:'__relay__', label:'中转站', tier:'' };
+    if (agent === 'codex' && (status?.relay || status?.authMode === 'ags_relay')) return { key:'__relay__', label:'API', tier:'' };
     const raw = plan(status);
     // Double-underscore keys are reserved for groups that do not represent a plan.
     const key = raw.startsWith('__') ? '_' + raw : raw;
@@ -83,7 +83,9 @@
     return { remaining: value, text, invalidated, tone };
   }
   function stale(status, now = Date.now(), agent = 'codex', interval = '5m') {
-    const minutes = { '15m': 16, '30m': 31, manual: 30 }[interval] ?? 5;
+    const match = typeof interval === 'string' && /^(\d{1,5})m$/.exec(interval);
+    const parsed = match ? Math.min(1440, Number(match[1])) : 0;
+    const minutes = interval === 'manual' ? 30 : parsed >= 1 ? (parsed <= 5 ? 5 : parsed + 1) : 5;
     return invalidated(status, now, agent) || now - Date.parse(status?.fetchedAt) > minutes * 60000;
   }
   function resetExpiryDays(summary, now = Date.now()) {

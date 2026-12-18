@@ -145,7 +145,7 @@ test('Windows window chrome and initial height adapt to display work area', () =
   });
   assert.deepEqual(windowChromeOptions('darwin'), {
     titleBarStyle: 'hiddenInset',
-    trafficLightPosition: { x: 18, y: 18 },
+    trafficLightPosition: { x: 16, y: 14 },
   });
   assert.equal(initialWindowHeight('win32', 1032), 640);
   assert.equal(initialWindowHeight('win32', 752), 620);

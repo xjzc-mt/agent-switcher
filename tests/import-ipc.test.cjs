@@ -45,6 +45,56 @@ const { codexAgent } = require('../dist/agents/codex');
 Object.defineProperty(codexAgent,'homeDir',{value:path.join(root,'live')});
 const { atomicWrite } = require('../dist/utils');
 
+test('Codex recovery asks once before shutdown in the window and binds tray consent to the actual config', async t => {
+  const clients=require('../dist/clients'), actions=[];
+  let running=true;
+  t.mock.method(clients,'runningClients',async()=>running?['Codex']:[]);
+  t.mock.method(clients,'quitClients',async()=>{running=false;actions.push('quit')});
+  t.mock.method(clients,'openClients',async()=>{running=true;actions.push('open')});
+  t.mock.method(codexAgent,'assertSwitchSessions',async()=>{});
+  const dir=codexAgent.homeDir, cfg=path.join(dir,'config.toml'), file=path.join(dir,'auth.json');
+  t.after(()=>{
+    confirmationResponse=0;
+    for(const d of [dir,store.STORE_DIR])fs.rmSync(d,{recursive:true,force:true});
+  });
+  const target=JSON.stringify({tokens:{email:'user@test.example',access_token:'access',refresh_token:'new'}});
+  atomicWrite(path.join(store.profileDir('codex','Recovery'),'auth.json'),target);
+  atomicWrite(cfg,'model_provider="missing"');
+  const switchTo=(...args)=>invoke('use-profile','codex','Recovery',...args);
+  atomicWrite(file,'{"tokens":');
+  assert.deepEqual(await switchTo(),{canceled:true});
+  assert.match(confirmations.at(-1).detail,/auth\.json\.bak.*退出/s);
+  assert.deepEqual(confirmations.at(-1).buttons,['取消','恢复并切换']);
+  assert.equal(fs.existsSync(file+'.bak'),false);
+  assert.equal(fs.readFileSync(file,'utf8'),'{"tokens":');
+  atomicWrite(file,JSON.stringify({OPENAI_API_KEY:'original'}));
+  const before=confirmations.length;
+  assert.deepEqual(await switchTo(),{canceled:true});
+  assert.deepEqual(actions,[]);
+  assert.match(fs.readFileSync(cfg,'utf8'),/missing/);
+  assert.match(fs.readFileSync(file,'utf8'),/original/);
+  assert.deepEqual(confirmations.at(-1).buttons,['取消','不保存，恢复并切换','保存、恢复并切换']);
+  assert.match(confirmations.at(-1).detail,/尚未保存.*退出/s);
+  confirmationResponse=2;
+  const result=await switchTo();
+  assert.equal(result.ok,true,result.error);
+  assert.equal(confirmations.length,before+2);
+  assert.deepEqual(actions,['quit','open']);
+  assert.ok(store.listProfiles('codex').some(n=>n.startsWith('backup-')));
+  atomicWrite(cfg,'cli_auth_credentials_store="auto"');
+  const first=(await switchTo('tray')).confirmation;
+  assert.match(first.recovery,/钥匙串/);
+  atomicWrite(cfg,'model_provider="ollama"');
+  const second=(await switchTo('tray',{token:first.token})).confirmation;
+  assert.match(second.recovery,/内置/);
+  assert.deepEqual(actions,['quit','open']);
+  const done=await switchTo('tray',{token:second.token});
+  assert.equal(done.ok,true,done.error);
+  assert.deepEqual(actions,['quit','open','quit','open']);
+  assert.equal(confirmations.length,before+2);
+  assert.equal(fs.readFileSync(file,'utf8'),target);
+});
+
 test('dropped files preview offline and pasted renewal uses only the official adapter on commit', async t => {
   const synth = (user, day, token) => ({ auth_mode:'chatgpt', last_refresh:`2026-12-${day}T00:00:00Z`,
     tokens:{ account_id:user, access_token:accessToken(user, user, `${user}@example.test`, day),
@@ -57,7 +107,7 @@ test('dropped files preview offline and pasted renewal uses only the official ad
     assert.equal(seed.tokens.account_id, '');
     const token = seed.tokens.refresh_token;
     if (token === 'rt_rejected') throw new Error('官方 CLI 未接受此 Token');
-    const name = token === 'rt_other' ? 'other-rt' : 'primary-rt';
+    const name = token === 'rt_fresh' ? 'fresh' : token === 'rt_other' ? 'other-rt' : 'primary-rt';
     atomicWrite(file, JSON.stringify(synth(name, '06', token+'-renewed')));
     return { account:{ type:'chatgpt', email:`${name}@example.test`, planType:'plus' } };
   });
@@ -79,7 +129,20 @@ test('dropped files preview offline and pasted renewal uses only the official ad
     state:'expired', available:false, authExpired:true,
   } });
   const previous = readCredentialFile(original);
+  const oldToken=process.env.CODEX_ACCESS_TOKEN;
+  process.env.CODEX_ACCESS_TOKEN='fixture';
+  t.after(()=>{ if(oldToken===undefined) delete process.env.CODEX_ACCESS_TOKEN; else process.env.CODEX_ACCESS_TOKEN=oldToken; });
+  assert.ok(codexAgent.switchSupport());
+  const localFile=path.join(codexAgent.homeDir,'auth.json');
+  atomicWrite(localFile,JSON.stringify(synth('local','01','rt_local')));
+  const running=t.mock.method(require('../dist/clients'),'runningClients',async()=>['Codex']);
+  const shared=await invoke('import-refresh-tokens','rt_local','codex');
+  assert.match(shared.failed[0].error,/正由客户端使用/);
+  assert.equal(calls,0);
   const mismatch = await invoke('import-refresh-tokens','rt_other','codex','RT original');
+  running.mock.restore();
+  fs.unlinkSync(localFile);
+  delete process.env.CODEX_ACCESS_TOKEN;
   assert.equal(calls,1);
   assert.equal(mismatch.imported.length,1,JSON.stringify(mismatch));
   const saved = mismatch.imported[0].slice('codex/'.length);
@@ -121,6 +184,19 @@ test('dropped files preview offline and pasted renewal uses only the official ad
   assert.match(shortLived.error, /短期 Access Token.*1\/\/ 开头的 refresh_token/);
   const dotImported = await invoke('import-refresh-tokens', JSON.stringify([{ name: 'DotRT', refresh_token: dotRt }]), 'codex');
   assert.equal(dotImported.updated.includes('codex/RT original') || dotImported.imported.includes('codex/DotRT'), true);
+
+  // Unreadable login: only allow isolated renewal once no local client can be using it.
+  fs.mkdirSync(localFile);
+  try {
+    const busy=t.mock.method(require('../dist/clients'),'runningClients',async()=>['Codex']);
+    assert.match((await invoke('import-refresh-tokens','rt_fresh','codex')).failed[0].error,/无法核对本机登录/);
+    busy.mock.mockImplementation(async()=>[]);
+    t.mock.method(codexAgent,'sharedSessionIssue',async()=>undefined);
+    const fresh=await invoke('import-refresh-tokens','rt_fresh','codex');
+    assert.equal(fresh.imported.length,1,JSON.stringify(fresh));
+    assert.ok(fs.statSync(localFile).isDirectory());
+    busy.mock.restore();
+  } finally { fs.rmdirSync(localFile); }
 
   // Wrapped flat Antigravity OAuth task export previews with real email and commits cleanly under 2.x native mode
   const agyInitial = new Set(store.listProfiles('agy'));

@@ -6,9 +6,9 @@ import fs from 'fs';
 import { startCodexProcess } from '../codex-process';
 import { findWindowsCodexBinary, missingWindowsCodexRuntime } from '../windows-codex';
 import { CodexJournal, liveRelay } from '../codex-relay-config';
-import { relayAuth, relayIdentity, type RelayAuth } from '../codex-relay';
-import type { LiveMutationJournal } from './base';
-import { codexFileIssue } from '../codex-file-auth';
+import { readRelay, relayAuth, relayIdentity, type RelayAuth } from '../codex-relay';
+import type { AuxiliaryCredential, LiveMutationJournal } from './base';
+import { codexFileIssue, inspectCodexConfig } from '../codex-file-auth';
 import { codexRpcSteps, stepDiagnostic } from '../diagnostics';
 import { BaseAgent, StatusResult, QuotaDetail, QuotaWindow, Identity, CredentialFiles, CredentialQuery, QueryOptions } from './base';
 import { atomicWrite, readBuffer, readJsonFile, parseJsonBytes, jwtInfo, fingerprint, differentEmail, validCalendarDate } from '../utils';
@@ -26,6 +26,7 @@ interface RateLimit {
   credits?: { balance?: string; unlimited?: boolean; hasCredits?: boolean };
 }
 interface Account { email?: string; planType?: string; type?: string }
+export const liveAuthRejected = '当前登录已被官方拒绝（客户端可能已退回登录页），请点击「更新凭据」重新登录';
 type AuthFailure = NonNullable<StatusResult['authFailure']>;
 export class CodexQueryError extends Error {
   constructor(message: string, readonly authFailure?: AuthFailure, readonly unknown = false) { super(message); }
@@ -236,17 +237,17 @@ export class CodexAgent extends BaseAgent {
       if (!this.identity()) return '未确认当前 Codex 账号';
     } catch { return '无法确认 Codex 文件认证，请在官方客户端退出'; }
   }
-  switchSupport(): string | undefined {
-    return codexFileIssue(this.homeDir);
-  }
+  switchSupport() { return inspectCodexConfig(this.homeDir).blocked; }
+  configRecovery() { return inspectCodexConfig(this.homeDir).recovery; }
   get usesCredentialRevisions() { return true; }
   management() {
-    const defaults = { quota: true, storage: 'file' as const, canSaveCurrent: true, isolatedLogin: true }, notice = this.switchSupport();
-    return notice ? { ...defaults, storage: 'unknown' as const, canSaveCurrent: false,
-      isolatedLogin: !codexFileIssue(this.homeDir, true), notice } : defaults;
+    const state = inspectCodexConfig(this.homeDir);
+    const notice = state.blocked || state.recovery;
+    return { quota: true, storage: state.blocked || state.unknownStorage ? 'unknown' as const : 'file' as const,
+      canSaveCurrent: !notice, isolatedLogin: !notice || !codexFileIssue(this.homeDir, true), notice };
   }
   readCredentials(dir = this.homeDir) {
-    if (dir === this.homeDir && this.switchSupport()) return { 'auth.json': null };
+    if (dir === this.homeDir && codexFileIssue(dir)) return { 'auth.json': null };
     const files = super.readCredentials(dir);
     if (dir === this.homeDir) {
       const relay = liveRelay(dir, files['auth.json']);
@@ -255,18 +256,31 @@ export class CodexAgent extends BaseAgent {
     return files;
   }
   currentRelay() {
-    return liveRelay(this.homeDir, super.readCredentials()['auth.json']);
+    if (!codexFileIssue(this.homeDir)) return liveRelay(this.homeDir, super.readCredentials()['auth.json']);
+  }
+  readClientCopies() {
+    // Token sharing depends on the raw login, even when provider settings hide it.
+    if (fs.existsSync(this.homeDir) && !fs.lstatSync(this.homeDir).isDirectory()) throw new Error('无法安全检查 Codex 登录目录');
+    return [super.readCredentials()['auth.json']];
   }
   auxiliaryCredentials() {
-    // A custom provider may have its own bearer while a separate OAuth login remains on disk.
+    const state = inspectCodexConfig(this.homeDir);
+    if (state.blocked) return [];
     const files = super.readCredentials();
-    const identity = this.identityFromBytes(files['auth.json']);
-    if (!identity) return [];
-    const relay = liveRelay(this.homeDir, files['auth.json']);
-    return relay && !relay.usesAuthFile ? [{ source: '原有 Codex 登录', identity, files }] : [];
+    const identity = !state.backupAuth && !state.relayUsesFileKey && this.identityFromBytes(files['auth.json']);
+    const relay = !state.recovery && liveRelay(this.homeDir, files['auth.json']);
+    const copies: AuxiliaryCredential[] = state.secrets.filter(auth => !relay || relayIdentity(auth) !== relayIdentity(relay.auth))
+      .map(auth => ({ source: '原有 Codex API', identity: { id: relayIdentity(auth) },
+        files: { 'auth.json': Buffer.from(JSON.stringify(auth)) } }));
+    if (identity && (state.recovery || (relay && !relay.usesAuthFile))) copies.push({ source: '原有 Codex 登录', identity, files });
+    return copies;
   }
   switchFingerprint() {
-    return fingerprint(JSON.stringify(['auth.json', 'config.toml', 'ags-relay-models.json'].map(file => {
+    const state = inspectCodexConfig(this.homeDir);
+    if (state.blocked) throw new Error(state.blocked);
+    const names = ['auth.json', 'config.toml', 'ags-relay-models.json'];
+    if (state.profileFile) names.push(state.profileFile);
+    return fingerprint(JSON.stringify(names.map(file => {
       const data = readBuffer(path.join(this.homeDir, file));
       return data && fingerprint(data.toString('base64'));
     })));
@@ -276,11 +290,17 @@ export class CodexAgent extends BaseAgent {
     if (issue) throw new Error(issue);
     return { files: this.readCredentials() };
   }
-  createMutationJournal() { return new CodexJournal(); }
+  createMutationJournal(restoreConfig = false) { return new CodexJournal(restoreConfig); }
   writeCredentials(dir: string, files: CredentialFiles, profile?: string, journal?: LiveMutationJournal): void {
     if (dir !== this.homeDir) return super.writeCredentials(dir, files);
     const issue = this.switchSupport();
     if (issue) throw new Error(issue);
+    // A renewal updates only the login. Configuration changes require an explicit switch, API edit or logout.
+    if (!journal && files['auth.json'] && !readRelay(files['auth.json'])) {
+      const recovery = this.configRecovery();
+      if (recovery || this.currentRelay()) throw new Error(recovery || '当前模型服务已变化，请重新核对');
+      return super.writeCredentials(dir, files);
+    }
     const transaction = journal instanceof CodexJournal ? journal : new CodexJournal();
     transaction.apply(dir, files['auth.json'], () => this.findCodexBinary(), profile);
   }
@@ -482,13 +502,14 @@ export class CodexAgent extends BaseAgent {
   async queryCredential(original: Buffer | null, options: QueryOptions = {}): Promise<CredentialQuery> {
     const auth = parseJsonBytes<CodexAuth>(original);
     const identity = this.identityFromAuth(auth);
-    const backendIssue = this.switchSupport();
+    const config = inspectCodexConfig(this.homeDir);
+    const backendIssue = config.blocked || (config.unknownStorage ? config.recovery : undefined);
     if (backendIssue) stepDiagnostic('storage-unavailable');
     if (!identity || !original) return { status: { available: false, state: backendIssue ? 'unsupported' : 'signed-out',
       extra: backendIssue || '未找到文件凭据；Keychain 登录暂不支持' } };
     const account = options.expectedEmail?.trim() || identity.email || 'API / OAuth 账号';
     const checkedAt = new Date().toISOString();
-    if (auth?.auth_mode === 'ags_relay') return { status: { available: true, account: '中转站', state: 'unsupported', checkedAt } };
+    if (auth?.auth_mode === 'ags_relay') return { status: { available: true, account: 'API', state: 'unsupported', checkedAt } };
     if (auth?.OPENAI_API_KEY) return { status: { available: true, account: 'API Key', state: 'unsupported', extra: 'API Key 不提供订阅额度', checkedAt } };
     // Without a known live backend we cannot prove a saved token belongs to a separate login.
     const allowRefresh = !backendIssue && options.allowRefresh !== false;
@@ -547,12 +568,13 @@ export class CodexAgent extends BaseAgent {
         const message = (error as Error).message;
         const authFailure = error instanceof CodexQueryError ? error.authFailure : codexAuthFailure(message);
         if (!canRotate) {
-          if (allowRefresh && options.reportRejectedBearer && (authFailure === 'authentication-rejected' || authFailure === 'account-unavailable')) {
+          const rejected = authFailure === 'authentication-rejected' || authFailure === 'account-unavailable';
+          if (allowRefresh && options.reportRejectedBearer && rejected) {
             throw new QuotaBearerRejected('访问令牌暂不可用，等待客户端续期后刷新');
           }
           status = {
             available: true, account, state: 'error', authExpired: false, checkedAt,
-            extra: authFailure && !allowRefresh ? backendIssue || '客户端正在运行且访问令牌待续期，将在客户端自动续期或关闭后刷新' : message,
+            ...(!backendIssue && !allowRefresh && rejected ? { authFailure, extra: liveAuthRejected } : { extra: backendIssue || message }),
           };
         } else {
           const expired = !!authFailure?.startsWith('refresh-');

@@ -134,6 +134,7 @@ export abstract class BaseAgent {
     const file = this.authFiles[0];
     return [this.readCredentials()[file], ...this.auxiliaryCredentials(true).map(copy => copy.files[file])];
   }
+  configRecovery?(): string | undefined;
   switchSupport(): string | undefined { return undefined; }
   abstract management(): AccountManagement;
   credentialStatus(dir = this.homeDir): StatusResult {
@@ -150,7 +151,7 @@ export abstract class BaseAgent {
   hasPendingSwitchCleanup(): boolean { return false; }
   recoverInterruptedSwitch?(): Promise<void> | void;
   switchFingerprint(): string | undefined { return undefined; }
-  createMutationJournal(): LiveMutationJournal {
+  createMutationJournal(_restoreConfig = false): LiveMutationJournal {
     let mutated = false, completed = false, wasCorrupted = false;
     let previous: Record<string, Buffer | null> = {};
     let preRevision: string | undefined, appliedRevision: string | undefined;

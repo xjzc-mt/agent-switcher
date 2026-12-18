@@ -152,7 +152,8 @@ test('missing template never emits a partial catalog and a manual provider can b
   assert.equal(config().model_provider,undefined);
   assert.equal(allFiles()[1],null);
   fs.writeFileSync(live('config.toml'),'model_provider = "missing"');
-  assert.match(agent.switchSupport(),/模型服务/);
+  assert.equal(agent.switchSupport(),undefined);
+  await assert.rejects(use('Official'),/--restore-config/);
 });
 
 test('an external env_key never borrows another login, even with key overrides', async t => {
@@ -249,10 +250,10 @@ test('inline edits apply immediately, distinguish busy and idle clients and roll
   await add({ name:'Other',api_key:'other' });
   await use('Alpha');
   const edit = patch => accounts.editRelayAccount('Alpha',{revision:snapshot('Alpha').relay.revision,...patch});
-  await assert.rejects(edit({api_key:'other'}),/其他中转/);
+  await assert.rejects(edit({api_key:'other'}),/其他 API/);
   assert.equal((await edit({starred_models:['team']})).notice,undefined);
   assert.equal(catalog()[0].slug,'team');
-  assert.equal((await edit({api_key:'new-secret'})).notice,'中转配置已更新');
+  assert.equal((await edit({api_key:'new-secret'})).notice,'API 配置已更新');
   const prev = allFiles();
   const desktop = t.mock.method(require('../dist/clients'),'runningClients',async()=>['Codex']);
   const spare = await accounts.editRelayAccount('Other',{revision:snapshot('Other').relay.revision,starred_models:['other']});
@@ -270,7 +271,7 @@ test('inline edits apply immediately, distinguish busy and idle clients and roll
   desktop.mock.restore();
   t.mock.method(agent,'sharedSessionIssue',async()=>'CLI');
   const base_url = 'http://127.0.0.1:45454/v1';
-  assert.equal((await edit({api_key:'cli-key',base_url})).notice,'中转配置已更新，重启客户端后生效');
+  assert.equal((await edit({api_key:'cli-key',base_url})).notice,'API 配置已更新，重启客户端后生效');
   assert.equal(config().model_providers[config().model_provider].base_url,base_url);
   assert.equal(JSON.parse(allFiles()[1]).OPENAI_API_KEY,'cli-key');
 
@@ -418,7 +419,7 @@ test('per-response throughput excludes parallel tool time and never consumes the
     assert.equal(r.tps,modern?100:103);
     assert.equal(r.throughput,r.tps+' tok/s');
     assert.equal(r.throughputCompact,r.tps+' t/s');
-    assert.equal(r.tpsTone,'ample');
+    assert.equal(r.tpsTone,'');
     fs.rmSync(file);
   }
   sessionFile('legacy',settings(id,'custom')+start(0)+counted(1000,25)+start(2000)+counted(3000,60));
@@ -452,10 +453,11 @@ test('latest 20 generations by timestamp across rollouts prefer long samples and
   assert.equal(stats('slow').tps,0.1);
   assert.equal(stats('fast').tps,133);
   sessionFile('thresholds',start(0)+settings('first')+record(1000,60)+settings('second')+sample(2000,25));
-  assert.equal(stats('first').tpsTone,'ample');
+  assert.equal(stats('first').tpsTone,'');
   assert.equal(stats('second').tpsTone,'');
-  sessionFile('short-limit',meta('tiny')+sample(1000,1,80));
+  sessionFile('short-limit',meta('tiny')+sample(1000,1,80)+settings('kilo')+sample(2000,1000,1000));
   assert.equal(stats('tiny').tps,13);
+  assert.deepEqual([stats('kilo').throughputCompact,stats('kilo').throughputTight],['1000 t/s','1.0K t/s']);
 });
 
 test('replacing a live key outside AGS never assigns the previous provider history to the new key', async () => {
@@ -542,7 +544,7 @@ test('offline price sync writes sorted TypeScript to the requested path', () => 
 
 test('cache warning thresholds and dollar formatting', () => {
   const id='ags_00000001';
-  for (const [n,c,tone] of [[19999,0,''],[20000,2999,''],[20000,0,'low'],[20000,10000,'ample']]) {
+  for (const [n,c,tone] of [[19999,0,''],[20000,3000,''],[20000,0,'low'],[20000,10000,'']]) {
     sessionFile('rate',meta(id,'gpt-5')+tokens(usage(n,c,0)));
     assert.equal(scanRelayUsage(agent.homeDir)(id).cacheTone,tone);
   }
@@ -560,6 +562,7 @@ test('automatic, open, dashboard, CLI status and switch never probe. Explicit re
   await add({ base_url:url+'/v1', name:'PrivateName', starred_models:[] });
   await use('PrivateName');
   for (const name of ['Spare1','Spare2']) await add({name,base_url:url+'/v1',api_key:'key-'+name});
+  await require('../dist/settings').saveSettings({ showResetTimes:true, openPrivateLogin:true, liveRefreshInterval:'1m', spareRefreshInterval:'5m' });
   const dir = path.join(root,'diagnostics');
   initializeDiagnostics(dir,'0.1.7');
   const scan = source => accounts.refreshAccount(agent,'PrivateName',true,source);
@@ -583,14 +586,21 @@ test('automatic, open, dashboard, CLI status and switch never probe. Explicit re
     assert.deepEqual(saved('PrivateName').catalog_models,['private-model']);
     assert.equal(snapshot('PrivateName').relay.probedAt,r.relay.probedAt);
   }
-  assert.deepEqual(requests,Array(2).fill(['/v1/models','Bearer '+draft.api_key]));
+  assert.deepEqual(requests,[
+    ['/v1/models','Bearer '+draft.api_key],
+    ['/v1/usage','Bearer '+draft.api_key],
+    ['/v1/dashboard/billing/subscription','Bearer '+draft.api_key],
+    ['/api/usage/token','Bearer '+draft.api_key],
+    ['/key/info','Bearer '+draft.api_key],
+    ['/v1/models','Bearer '+draft.api_key],
+  ]);
   code=401;
   const result = await scan('manual');
   assert.equal(result.relay.probeError,'密钥无效');
   assert.equal(policy.planInfo(result).key,'__relay__');
   assert.deepEqual(saved('PrivateName').catalog_models,['private-model']);
   assert.equal((await scan('automatic')).relay.probeError,'密钥无效');
-  assert.equal(requests.length,3);
+  assert.equal(requests.length,7);
   assert.deepEqual(exportDiagnostics().operations.map(r=>[r.trigger,r.result]),
     [['manual','ok'],['tray','ok'],['manual','failed']]);
   const report = JSON.stringify(exportDiagnostics());
@@ -617,7 +627,7 @@ test('models requires a JSON object or array and HTML cannot pass the responses 
     const result = await relay.probeCodexRelay(url+'/'+route,draft.api_key);
     if (route==='array' || route==='object') {
       assert.equal(result.ok,true);
-      assert.equal(result.detail,'站点连通（未提供模型列表，可直接输入模型名回车添加）');
+      assert.equal(result.detail,'接口连通（未返回模型列表，将保持客户端默认）');
     } else {
       assert.equal(result.ok,false,route);
       assert.equal(result.probeError,'地址异常');
@@ -669,7 +679,10 @@ test('bounded probe rejects redirects, oversized replies, timeouts and distingui
 
 test('an in-flight result cannot overwrite a changed connection or recreate a deleted account', async t => {
   let send;
-  const url = await mockServer(t,(_req,res)=>{send=()=>res.end('["obsolete"]');});
+  const url = await mockServer(t,(req,res)=>{
+    if (req.url.endsWith('/models')) send=()=>res.end('["obsolete"]');
+    else res.writeHead(404).end();
+  });
   await add({base_url:url});
   for (const remove of [false,true]) {
     send=null;
@@ -701,7 +714,7 @@ test('CLI stdin, list, use and removal reuse the encrypted pool and never print 
   withModels();
   cli('use','codex','CLI');
   sessionFile('cli',meta(config().model_provider,'first')+start(0)+record(500,10)+tokens(usage(200,50,10)));
-  assert.match(cli('list','codex'),/CLI \[中转\] 127\.0\.0\.1:41944\/Chat · 吞吐 20 t\/s · 缓存 25% · 已用 210/);
+  assert.match(cli('list','codex'),/CLI \[API\] 127\.0\.0\.1:41944\/Chat · 吞吐 20 t\/s · 缓存 25% · 已用 210/);
   assert.match(cli('status'),/吞吐 20 t\/s · 缓存 25% · 已用 210/);
   cli('rm','codex','CLI','--yes','--logout');
   assert.equal(config().model_provider,undefined);
@@ -750,4 +763,301 @@ test('real Codex strict-config, streamed Responses and on-disk rollout close the
   assert.ok(r.tps > 0 && r.tps <= 250, '50 output tokens over at least 200 ms');
   assert.equal(r.throughput,r.tps+' tok/s');
   assert.deepEqual([r.totalTokens,r.inputTokens,r.cachedInputTokens,r.outputTokens,r.cacheHitRate,r.costUsd],[1250,1200,900,50,75,.001725]);
+});
+
+test('multi-protocol balance discovery remembers the matched dialect, skips none on batch refresh, and retains cached balance on transient errors', async t => {
+  const hits = [];
+  let mode = 'sub2api';
+  const url = await mockServer(t, (req, res) => {
+    hits.push([req.url, req.headers.authorization || '']);
+    if (req.url.endsWith('/models')) return res.end(JSON.stringify({ data: ['gpt-5.4'] }));
+    if (mode === 'transient' && req.url === '/v1/usage') return res.writeHead(503).end();
+    if (mode === 'sub2api' && req.url === '/v1/usage') {
+      return res.end(JSON.stringify({ isValid: true, unit: 'CNY', remaining: 1280.5 }));
+    }
+    if (mode === 'sub2api-unlimited' && req.url === '/v1/usage') {
+      return res.end(JSON.stringify({ isValid: true, mode: 'unrestricted', planName: 'Pro', unit: 'USD' }));
+    }
+    if (mode === 'billing' && req.url === '/v1/dashboard/billing/subscription') {
+      return res.end(JSON.stringify({ object: 'billing_subscription', hard_limit_usd: 50, has_payment_method: true }));
+    }
+    if (mode === 'billing' && req.url.startsWith('/v1/dashboard/billing/usage?')) {
+      return res.end(JSON.stringify({ total_usage: 4680 }));
+    }
+    if (mode === 'billing-unlimited' && req.url === '/v1/dashboard/billing/subscription') {
+      return res.end(JSON.stringify({ object: 'billing_subscription', hard_limit_usd: 100000000 }));
+    }
+    if (mode === 'newapi' && req.url === '/api/usage/token') {
+      return res.end(JSON.stringify({ code: true, data: { object: 'token_usage', unlimited_quota: false, total_available: 250000 } }));
+    }
+    if (mode === 'newapi' && req.url === '/api/status') {
+      return res.end(JSON.stringify({ success: true, data: { quota_per_unit: 1000000 } }));
+    }
+    if (mode === 'litellm' && req.url === '/key/info') {
+      return res.end(JSON.stringify({ info: { max_budget: 20, spend: 20.5 } }));
+    }
+    res.writeHead(404).end('{}');
+  });
+
+  // 1. Sub2API discovery + remembered single-request reuse + transient fallback
+  const first = await relay.probeCodexRelay(url + '/v1', draft.api_key);
+  assert.equal(first.balanceDialect, 'sub2api');
+  assert.deepEqual(first.balance, { amount: 1280.5, currency: 'CNY' });
+  assert.deepEqual(relay.formatRelayBalance(first), {
+    hasBalance: true, balanceText: '¥1,280.50', balanceCompact: '¥1.28K', balanceTight: '¥1.3K', balanceTone: 'ample',
+  });
+  assert.deepEqual(relay.formatRelayBalance({ probedAt: first.probedAt, balance: { amount: 1000, currency: 'USD' } }), {
+    hasBalance: true, balanceText: '$1,000.00', balanceCompact: '$1.0K', balanceTight: '$1.0K', balanceTone: 'ample',
+  });
+  assert.deepEqual(relay.formatRelayBalance({ probedAt: first.probedAt, balance: { amount: 185.5, currency: 'USD' } }), {
+    hasBalance: true, balanceText: '$185.50', balanceCompact: '$185.50', balanceTight: '$185.5', balanceTone: 'ample',
+  });
+  hits.length = 0;
+  const second = await relay.probeCodexRelay(url + '/v1', draft.api_key, { previous: first });
+  assert.deepEqual(hits.map(([u]) => u), ['/v1/models', '/v1/usage']);
+  assert.equal(second.balanceCached, undefined);
+
+  mode = 'transient';
+  hits.length = 0;
+  const cached = await relay.probeCodexRelay(url + '/v1', draft.api_key, { previous: second });
+  assert.deepEqual(hits.map(([u]) => u), ['/v1/models', '/v1/usage']);
+  assert.equal(cached.balanceCached, true);
+  assert.equal(relay.formatRelayBalance(cached).balanceTone, 'cached');
+
+  // 2. Sub2API unlimited, OpenAI-compatible billing (low USD & 100M unlimited), New-API (no auth leaked to /api/status), LiteLLM (negative error tone)
+  mode = 'sub2api-unlimited';
+  assert.deepEqual(relay.formatRelayBalance(await relay.probeCodexRelay(url + '/v1', draft.api_key)), {
+    hasBalance: true, balanceText: '不限额', balanceCompact: '不限额', balanceTight: '不限额', balanceTone: 'ample',
+  });
+
+  mode = 'billing';
+  const billing = await relay.probeCodexRelay(url + '/v1', draft.api_key);
+  assert.equal(billing.balanceDialect, 'openai-billing');
+  assert.deepEqual(relay.formatRelayBalance(billing), {
+    hasBalance: true, balanceText: '$3.20', balanceCompact: '$3.20', balanceTight: '$3.20', balanceTone: 'low',
+  });
+
+  mode = 'billing-unlimited';
+  hits.length = 0;
+  const billingInf = await relay.probeCodexRelay(url + '/v1', draft.api_key, { previous: billing });
+  assert.deepEqual(hits.map(([u]) => u), ['/v1/models', '/v1/dashboard/billing/subscription']);
+  assert.equal(billingInf.balance.unlimited, true);
+
+  mode = 'newapi';
+  hits.length = 0;
+  const newapi = await relay.probeCodexRelay(url + '/v1', draft.api_key);
+  assert.equal(newapi.balanceDialect, 'newapi-token');
+  assert.equal(hits.find(([u]) => u === '/api/status')[1], '');
+  assert.equal(relay.formatRelayBalance(newapi).balanceText, '$0.25');
+
+  mode = 'litellm';
+  const litellm = await relay.probeCodexRelay(url + '/v1', draft.api_key);
+  assert.equal(litellm.balanceDialect, 'litellm');
+  assert.deepEqual(relay.formatRelayBalance(litellm), {
+    hasBalance: true, balanceText: '-$0.50', balanceCompact: '-$0.50', balanceTight: '-$0.50', balanceTone: 'error',
+  });
+
+  // 3. Unsupported site remembers 'none': batch refresh skips balance probes (0 extra requests), detail refresh re-probes
+  mode = 'none';
+  const unsupported = await relay.probeCodexRelay(url + '/v1', draft.api_key);
+  assert.equal(unsupported.balanceDialect, 'none');
+  hits.length = 0;
+  await relay.probeCodexRelay(url + '/v1', draft.api_key, { previous: unsupported, skipKnownUnsupportedBalance: true });
+  assert.deepEqual(hits.map(([u]) => u), ['/v1/models']);
+  hits.length = 0;
+  mode = 'sub2api';
+  const reprobed = await relay.probeCodexRelay(url + '/v1', draft.api_key, { previous: unsupported, skipKnownUnsupportedBalance: false });
+  assert.equal(reprobed.balanceDialect, 'sub2api');
+
+  // 4. Official dedicated host balance endpoints (OpenRouter, DeepSeek, Moonshot/Kimi, SiliconFlow) + legacy 'none' auto-upgrade
+  t.mock.method(global, 'fetch', async target => {
+    const u = new URL(target);
+    if (u.pathname.endsWith('/models')) return new Response(JSON.stringify({ data: ['deepseek-chat'] }));
+    if (u.hostname === 'openrouter.ai' && u.pathname === '/api/v1/key') {
+      return new Response(JSON.stringify({ data: { limit: 100, limit_remaining: 42.15, usage: 57.85 } }));
+    }
+    if (u.hostname === 'api.deepseek.com' && u.pathname === '/user/balance') {
+      return new Response(JSON.stringify({
+        is_available: true,
+        balance_infos: [{ currency: 'USD', total_balance: '0.00' }, { currency: 'CNY', total_balance: '68.40' }],
+      }));
+    }
+    if (u.hostname === 'api.moonshot.cn' && u.pathname === '/v1/users/me/balance') {
+      return new Response(JSON.stringify({ code: 0, status: true, data: { available_balance: 49.58, cash_balance: 49.58 } }));
+    }
+    if (u.hostname === 'api.siliconflow.cn' && u.pathname === '/v1/user/info') {
+      return new Response(JSON.stringify({ code: 20000, status: true, data: { balance: '0.88', chargeBalance: '88.00', totalBalance: '88.88' } }));
+    }
+    return new Response(null, { status: 404 });
+  });
+  const openrouter = await relay.probeCodexRelay('https://openrouter.ai/api/v1', draft.api_key);
+  assert.equal(openrouter.balanceDialect, 'openrouter');
+  assert.equal(relay.formatRelayBalance(openrouter).balanceText, '$42.15');
+
+  const deepseek = await relay.probeCodexRelay('https://api.deepseek.com', draft.api_key, {
+    previous: { probedAt: first.probedAt, balanceDialect: 'none' }, skipKnownUnsupportedBalance: true,
+  });
+  assert.equal(deepseek.balanceDialect, 'deepseek');
+  assert.equal(relay.formatRelayBalance(deepseek).balanceText, '¥68.40');
+
+  const moonshot = await relay.probeCodexRelay('https://api.moonshot.cn/v1', draft.api_key);
+  assert.equal(moonshot.balanceDialect, 'moonshot');
+  assert.equal(relay.formatRelayBalance(moonshot).balanceText, '¥49.58');
+
+  const silicon = await relay.probeCodexRelay('https://api.siliconflow.cn/v1', draft.api_key);
+  assert.equal(silicon.balanceDialect, 'siliconflow');
+  assert.equal(relay.formatRelayBalance(silicon).balanceText, '¥88.88');
+});
+
+test('manual recovery restores official and API targets without changing unrelated user settings', async () => {
+  await add({});
+  const extra = '# retained\n[projects.demo]\ntrust_level="trusted"\n[mcp_servers.demo]\ncommand="demo"\n';
+  for (const [root, table=''] of [
+    ['model_provider="missing"'], ['model_provider=123'],
+    ['model_provider="other"', '[model_providers.other]\nbase_url="wrong"\n'],
+    ['model_provider="other"', '[model_providers.other]\nbase_url="https://example.test"\nexperimental_bearer_token="bad\\nkey"\n'],
+    ['profile="../x"'], ['profile="work"', '[profiles.work]\nmodel_provider="custom"\n'],
+    ['forced_login_method="api"\nforced_chatgpt_workspace_id="w"'],
+    ['chatgpt_base_url="https://other.invalid"\nopenai_base_url="http://localhost"'],
+    ['model_provider="openai"', '[model_providers.openai]\nbase_url="https://other.invalid"\n'],
+    ['model_providers.openai.base_url="https://other.invalid"'],
+    ['cli_auth_credentials_store="auto"'],['cli_auth_credentials_store="keychain"'],
+    ...['ollama','lmstudio','amazon-bedrock','amazon-bedrock-runtime','gcp'].map(id=>['model_provider="'+id+'"']),
+  ]) for (const name of ['Official','Alpha']) {
+    const original = root+'\n'+table+extra;
+    fs.writeFileSync(live('config.toml'),original);
+    fs.writeFileSync(live('auth.json'),JSON.stringify(official));
+    const dash=accounts.dashboard()[0];
+    assert.equal(dash.switchUnsupported,undefined);
+    assert.equal(dash.active,undefined);
+    const {state}=await accounts.previewTraySwitch(agent,name);
+    assert.ok(state.recovery,root);
+    assert.equal(state.unsaved,undefined);
+    assert.equal(fs.readFileSync(live('config.toml'),'utf8'),original);
+    await accounts.useAccount(agent,name,{restoreConfig:true,expectedCurrentRevision:state.currentRevision});
+    const after=fs.readFileSync(live('config.toml'),'utf8');
+    assert.ok(after.includes('# retained') && after.includes(extra.slice(extra.indexOf('['))) && after.includes(table.includes('[model_providers.openai]')?'':table));
+    assert.equal(config().model_provider ?? 'openai',name==='Official'?'openai':relay.relayProviderId(saved(name)));
+    assert.equal(config().model_providers?.openai,undefined);
+    assert.equal(agent.configRecovery(),undefined);
+    assert.equal(accounts.dashboard()[0].active,name);
+  }
+});
+
+test('broken TOML stays private, non-clobbering and reversible through an auth write failure',async t=>{
+  const file=live('config.toml'), bak=file+'.bak';
+  fs.writeFileSync(file,'model = "unfinished');
+  fs.writeFileSync(bak,'older');
+  const fault=t.mock.method(utils,'replaceFiles',()=>{throw new Error('write failure');});
+  await assert.rejects(accounts.useAccount(agent,'Official',{restoreConfig:true}),/write failure/);
+  assert.equal(fs.readFileSync(file,'utf8'),'model = "unfinished');
+  assert.deepEqual(fs.readdirSync(agent.homeDir).sort(),['config.toml','config.toml.bak']);
+  fault.mock.restore();
+  await accounts.useAccount(agent,'Official',{restoreConfig:true});
+  assert.equal(fs.readFileSync(bak,'utf8'),'older');
+  const copy=live(fs.readdirSync(agent.homeDir).find(n=>n.startsWith('config.toml.bak.')));
+  assert.equal(fs.readFileSync(copy,'utf8'),'model = "unfinished');
+  if(process.platform!=='win32')assert.equal(fs.statSync(copy).mode&0o777,0o600);
+  assert.deepEqual({...config()},{});
+});
+
+test('profile changes invalidate consent and malformed active profile alone gets backed up',async()=>{
+  const file=live('work.config.toml');
+  fs.writeFileSync(live('config.toml'),'profile="work"\nmodel="retain"\n');
+  fs.writeFileSync(file,'openai_base_url="https://other.invalid"');
+  const preview=await accounts.previewTraySwitch(agent,'Official');
+  assert.ok(preview.state.recovery);
+  fs.writeFileSync(file,'broken = [');
+  assert.throws(preview.recheck,/更新/);
+  await assert.rejects(accounts.useAccount(agent,'Official',{restoreConfig:true,expectedCurrentRevision:preview.state.currentRevision}),/变化/);
+  await accounts.useAccount(agent,'Official',{restoreConfig:true});
+  assert.equal(fs.readFileSync(file+'.bak','utf8'),'broken = [');
+  assert.deepEqual({...config()},{model:'retain'});
+});
+
+test('recovery protects both unmanaged auth file and an embedded managed provider key',async()=>{
+  fs.writeFileSync(live('auth.json'),JSON.stringify({OPENAI_API_KEY:'external-key'}));
+  fs.writeFileSync(live('config.toml'),'model_provider="missing"\n[model_providers.ags_old]\nbase_url="https://fixture.test"\nexperimental_bearer_token="embedded"');
+  await assert.rejects(accounts.useAccount(agent,'Official',{restoreConfig:true}),/保存后切换/);
+  await accounts.useAccount(agent,'Official',{restoreConfig:true,saveUnmanaged:true});
+  const backups=store.listProfiles('codex').filter(n=>n.startsWith('backup-')).map(saved);
+  assert.deepEqual(backups.map(a=>a.api_key||a.OPENAI_API_KEY).sort(),['embedded','external-key']);
+});
+
+test('policy and file safety override recovery, even if the restriction arrived during confirmation',async()=>{
+  const file=live('config.toml'), managed=live('managed_config.toml');
+  fs.writeFileSync(file,'model_provider="broken"');
+  const preview=await accounts.previewTraySwitch(agent,'Official');
+  for(const layer of ['openai_base_url="https://blocked.invalid"','[model_providers.openai]','forced_login_method="apikey"','broken=[']){
+    fs.writeFileSync(managed,layer);
+    assert.ok(agent.switchSupport());
+    assert.throws(preview.recheck);
+    await assert.rejects(accounts.useAccount(agent,'Official',{restoreConfig:true}));
+    assert.equal(fs.existsSync(live('auth.json')),false);
+  }
+  fs.unlinkSync(managed);
+  if(process.platform!=='win32'){
+    fs.renameSync(file,managed+'.external');
+    fs.symlinkSync(managed+'.external',file);
+    assert.match(agent.switchSupport(),/符号链接/);
+  }
+});
+
+test('a concurrent external edit survives rollback along with the sole backup of broken settings',async t=>{
+  const file=live('config.toml');
+  fs.writeFileSync(file,'broken=[');
+  t.mock.method(utils,'replaceFiles',()=>{fs.writeFileSync(file,'model="external"');throw new Error('external edit');});
+  await assert.rejects(accounts.useAccount(agent,'Official',{restoreConfig:true}),/external edit/);
+  assert.equal(config().model,'external');
+  assert.equal(fs.readFileSync(file+'.bak','utf8'),'broken=[');
+});
+
+test('signed-out shells allow recovery without an unnecessary backup',async()=>{
+  for(const raw of ['{}\n','{"OPENAI_API_KEY":null,"tokens":null}','{"auth_mode":"apikey","OPENAI_API_KEY":""}']){
+    fs.writeFileSync(live('config.toml'),'model_provider="missing"');
+    fs.writeFileSync(live('auth.json'),raw);
+    const {state}=await accounts.previewTraySwitch(agent,'Official');
+    assert.ok(state.recovery);
+    assert.equal(state.unsaved,undefined);
+    await accounts.useAccount(agent,'Official',{restoreConfig:true});
+    assert.equal(fs.existsSync(live('auth.json.bak')),false);
+  }
+});
+
+test('unrecognized local auth is preserved privately only on commit and rolls back with configuration',async t=>{
+  const file=live('auth.json'),cfg=live('config.toml');
+  fs.writeFileSync(file+'.bak','previous');
+  for(const raw of ['{"tokens":','{"other_secret":"fixture"}','{"tokens":{"refresh_token":"orphan"}}']){
+    fs.writeFileSync(cfg,'model_provider="missing"');
+    fs.writeFileSync(file,raw);
+    const {state}=await accounts.previewTraySwitch(agent,'Official');
+    assert.match(state.recovery,/auth\.json\.bak/);
+    assert.equal(state.unsaved,undefined);
+    assert.doesNotThrow(()=>agent.readClientCopies());
+    const failure=t.mock.method(utils,'replaceFiles',()=>{throw new Error('write failure')});
+    await assert.rejects(accounts.useAccount(agent,'Official',{restoreConfig:true}),/write failure/);
+    failure.mock.restore();
+    const copies=()=>fs.readdirSync(agent.homeDir).filter(f=>f.startsWith('auth.json.bak.'));
+    assert.deepEqual(copies(),[]);
+    assert.equal(fs.readFileSync(file,'utf8'),raw);
+    await accounts.useAccount(agent,'Official',{restoreConfig:true});
+    assert.equal(fs.readFileSync(file+'.bak','utf8'),'previous');
+    const copy=live(copies()[0]);
+    assert.equal(fs.readFileSync(copy,'utf8'),raw);
+    if(process.platform!=='win32')assert.equal(fs.statSync(copy).mode&0o777,0o600);
+    fs.unlinkSync(copy);
+  }
+});
+
+for(const source of ['file','embedded','profile'])test('recovery saves the selected relay exactly once: '+source,async()=>{
+  const endpoint='https://relay.example/v1',key='sk-fixture';
+  const settings=source==='profile'?'profile="dev"\n[profiles.dev]\nmodel_provider="work"':'model_provider="work"';
+  fs.writeFileSync(live('config.toml'),'forced_login_method="chatgpt"\n'+settings+
+    '\n[model_providers.work]\nbase_url="'+endpoint+'"'+(source==='embedded'?'\nexperimental_bearer_token="'+key+'"':''));
+  if(source!=='embedded')fs.writeFileSync(live('auth.json'),JSON.stringify({OPENAI_API_KEY:key}));
+  const {state}=await accounts.previewTraySwitch(agent,'Official');
+  assert.match(state.unsaved?.detail||'',/当前 API/);
+  await accounts.useAccount(agent,'Official',{restoreConfig:true,saveUnmanaged:true});
+  const backups=store.listProfiles('codex').filter(n=>n.startsWith('backup-')).map(saved);
+  assert.deepEqual(backups,[relay.relayAuth({base_url:endpoint,api_key:key})]);
 });

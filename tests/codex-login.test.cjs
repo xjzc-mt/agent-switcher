@@ -9,11 +9,12 @@ const root = createTestHome('ags-browser-test-');
 const opened = [], copied = [], handlers = new Map();
 const privateOpened = [];
 let failOpen = false, privateSupported = true;
+const dialog = {};
 const load = Module._load;
 Module._load = function (name, ...args) {
   if (name === 'electron') return {
     app: { requestSingleInstanceLock: () => true, whenReady: () => new Promise(() => {}), on() {}, getApplicationInfoForProtocol:async()=>({path:'/Applications/Fixture Browser.app'}) },
-    ipcMain: { handle: (id, fn) => handlers.set(id, fn) },
+    dialog, ipcMain: { handle: (id, fn) => handlers.set(id, fn) },
     shell: { openExternal: async url => { if (failOpen) throw new Error(url); opened.push(url); } },
     clipboard: { writeText: url => copied.push(url) },
   };
@@ -388,6 +389,40 @@ test('Add Account login repairs an expired existing account instead of rejecting
   assert.deepEqual(store.listProfiles('codex'), before);
   assert.equal(store.readProfileMeta('codex', 'existing-in-add').label, '原昵称');
   assert.equal(JSON.parse(readCredentialFile(path.join(dir, 'auth.json'))).tokens.refresh_token, 'fixture-replacement');
+});
+
+test('Add reauthorizes a healthy live card, then cancel and apply use the same switch flow', async t => {
+  const name = 'live-A', email = 'live-A@example.test', file = path.join(live,'auth.json');
+  const dir = expiredProfile(name,email), subscription = {mode:'date',expiresAt:'2027-05-01'};
+  store.writeProfileMeta('codex',name,{...store.readProfileMeta('codex',name),subscription,snapshot:{available:true,state:'ok'}});
+  const clients = require('../dist/clients'), dashboard = () => require('../dist/accounts').dashboard()[0];
+  let running = true, confirm = false;
+  t.mock.method(clients,'runningClients',async()=>running?['Codex']:[]);
+  t.mock.method(clients,'quitClients',async()=>{running=false;});
+  t.mock.method(clients,'openClients',async()=>{running=true;});
+  t.mock.method(require('../dist/client-logout'),'runningCodexSessions',async()=>[]);
+  dialog.showMessageBox = async options => {
+    assert.equal(options.message,'需要退出 Codex 以应用新凭据');
+    assert.equal(options.buttons[1],'退出并应用');
+    return {response:Number(confirm)};
+  };
+  try {
+    fs.writeFileSync(file,credentials(email));
+    assert.equal((await invoke('launch-login','codex','copy')).ok,true);
+    const status = await completeLogin(email);
+    assert.equal(status.existingProfileUpdatable,true);
+    const result = await invoke('save-profile','codex','alias',status.attempt);
+    assert.equal(result.updated,true); assert.equal(result.profile,name);
+    const meta = store.readProfileMeta('codex',name);
+    assert.deepEqual(meta.subscription,subscription); assert.equal(meta.quotaNote,'保留备注');
+    assert.deepEqual(await invoke('use-profile','codex',name),{canceled:true});
+    assert.equal(dashboard().pendingSyncProfile,name); assert.equal(readCredentialFile(file,'utf8'),credentials(email));
+    confirm = true;
+    assert.equal((await invoke('use-profile','codex',name)).ok,true);
+    assert.equal(dashboard().active,name); assert.equal(dashboard().pendingSyncProfile,undefined);
+    assert.deepEqual(readCredentialFile(file),readCredentialFile(path.join(dir,'auth.json')));
+    assert.equal(running,true);
+  } finally { fs.writeFileSync(file,original); delete dialog.showMessageBox; }
 });
 
 test('canceling while a save or update waits for the lock preserves the expired account', async () => {

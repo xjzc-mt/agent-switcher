@@ -140,6 +140,14 @@ function recent(samples: Sample[]) {
   return (long.length ? long : samples).sort((a,b) => b.at - a.at).slice(0,20);
 }
 
+function compactRate(tps: number, wide: boolean): string {
+  if (tps < (wide ? 10_000 : 1_000)) return `${tps} t/s`;
+  const k = tps / 1_000;
+  if (k >= 100) return `${Math.round(k)}K t/s`;
+  if (k >= 10 || Number(k.toFixed(1)) >= 10) return `${wide ? k.toFixed(1).replace(/\.0$/, '') : Math.round(k)}K t/s`;
+  return `${k.toFixed(1)}K t/s`;
+}
+
 function throughputStats(samples: Sample[]) {
   let output = 0, duration = 0;
   for (const sample of recent(samples)) {
@@ -148,8 +156,12 @@ function throughputStats(samples: Sample[]) {
   }
   const raw = duration ? output / (duration / 1000) : 0;
   const tps = !duration ? undefined : raw >= 10 ? Math.round(raw) : Math.max(.1, Math.round(raw * 10) / 10);
-  return { tps, throughput: tps ? tps + ' tok/s' : '—', throughputCompact: tps ? tps + ' t/s' : '—',
-    tpsTone: !tps ? '' : tps >= 60 ? 'ample' : tps < 25 ? 'low' : '' };
+  return {
+    tps, throughput: tps ? tps + ' tok/s' : '—',
+    throughputCompact: tps ? compactRate(tps, true) : '—',
+    throughputTight: tps ? compactRate(tps, false) : '—',
+    tpsTone: !tps ? '' : tps < 25 ? 'low' : '',
+  };
 }
 
 function parseSession(file: string): Session {
@@ -298,7 +310,7 @@ export function scanRelayUsage(home: string) {
     const totalTokens = inputTokens + outputTokens, pricedTokens = totalTokens - unpricedTokens;
     const costUsd = cost / 1e6;
     const cacheHitRate = inputTokens ? Math.min(100, Math.round(100 * cachedInputTokens / inputTokens)) : undefined;
-    const cacheTone = inputTokens < 20000 ? '' : cacheHitRate! >= 50 ? 'ample' : cacheHitRate! < 15 ? 'low' : '';
+    const cacheTone = inputTokens >= 20000 && cacheHitRate! < 15 ? 'low' : '';
     return { ...throughputStats(samples), inputTokens, cachedInputTokens, outputTokens, totalTokens, pricedTokens, unpricedTokens, costUsd, cacheHitRate, cacheTone,
       used: formatCompactTokens(totalTokens), input: formatCompactTokens(inputTokens), output: formatCompactTokens(outputTokens),
       cache: cacheHitRate === undefined ? '—' : cacheHitRate + '%',

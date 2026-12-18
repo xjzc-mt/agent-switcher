@@ -8,13 +8,13 @@ const profiles = names.map((name,i)=>({name,isActive:i===0,meta:{email:`account-
 profiles[0].meta.snapshot.quota.credits={balance:'12.5'};
 profiles[1].meta.snapshot.quota.credits={balance:'4.2'};
 const data = [{id:'codex',label:'Codex',active:names[0],status:profiles[0].meta.snapshot,profiles}, {id:'agy',label:'Antigravity',status:{available:false,state:'unsupported',extra:'仅管理文件凭据；切换后请重启 Antigravity'},profiles:[]}];
-const manualStartup = process.argv.includes('--test-manual-refresh');
-let settings = { showResetTimes: true, openPrivateLogin:true, liveRefreshInterval:manualStartup ? 'manual' : '1m', spareRefreshInterval:manualStartup ? 'manual' : '5m' };
-if (manualStartup) profiles.forEach(p => { p.meta.snapshot.checkedAt = new Date(0).toISOString(); });
+const autoStartup = process.argv.includes('--test-auto-refresh');
+let settings = { showResetTimes: true, openPrivateLogin:true, liveRefreshInterval:autoStartup ? '1m' : 'manual', spareRefreshInterval:autoStartup ? '5m' : 'manual' };
+if (!autoStartup) profiles.forEach(p => { p.meta.snapshot.checkedAt = new Date(0).toISOString(); });
 let failNextSettings = false;
 contextBridge.exposeInMainWorld('settingsTestApi', { failNext: () => { failNextSettings = true; } });
 const calls = [];
-let trayConfirmation;
+let trayConfirmation, cancelApply;
 let appUpdateState = (() => { try { return JSON.parse(sessionStorage.getItem('fixtureAppUpdateState')); } catch { return null; } })() || { currentVersion: '1.0.0', status: 'idle', autoCheck: true, autoDownload: true };
 let appUpdateFailure;
 const appUpdateListeners = new Set();
@@ -83,6 +83,7 @@ contextBridge.exposeInMainWorld('providerTestApi', {
   },
 });
 contextBridge.exposeInMainWorld('accountTestApi',{
+  cancelApply:()=>{cancelApply=true;},
   trayConfirmation: value => { trayConfirmation=value; },
   proTiers:()=>{['promax','prolite','pro','promax'].forEach((plan,i)=>profiles[i].meta.snapshot.plan=plan);},
   officialExpiry:(name,date,monthly,anchorDay)=>{const t=name?profiles.find(p=>p.name===name):data[0];t.officialExpiresAt=date;if(monthly===undefined)delete t.officialMonthly;else t.officialMonthly=monthly;if(anchorDay===undefined)delete t.officialAnchorDay;else t.officialAnchorDay=anchorDay;},
@@ -128,8 +129,8 @@ async function fixtureDashboard(retry) {
    statusReads++;
    if (retry === true) calls.push({ method: 'recheck-login' });
    if(failStatusReads)throw new Error('模拟账号列表读取失败');
-   const mins = { '1m':1, '3m':3, '5m':5, '15m':15, '30m':30, manual:Infinity };
-   const live = mins[settings.liveRefreshInterval], spare = mins[settings.spareRefreshInterval];
+   const parseMins = value => value === 'manual' ? Infinity : Math.max(1, Math.min(1440, Number.parseInt(value, 10) || 5));
+   const live = parseMins(settings.liveRefreshInterval), spare = parseMins(settings.spareRefreshInterval);
    const deadlines = (s, minutes) => {
      if (s?.available===false || !Number.isFinite(minutes)) return {refreshAt:Infinity,hotRefreshAt:Infinity};
      return { refreshAt:Date.parse(s?.checkedAt||now)+minutes*60000, hotRefreshAt:Date.parse(s?.checkedAt||now)+Math.min(minutes,2)*60000 };
@@ -213,7 +214,12 @@ contextBridge.exposeInMainWorld('api', {
    const {id,name}=pendingCredentialUpdate;calls.push({method:'update',id,name});
    const a=data.find(a=>a.id===id),p=a.profiles.find(p=>p.name===name);
    p.meta.snapshot={...p.meta.snapshot,state:'unverified',authExpired:false};if(p.isActive)a.status=p.meta.snapshot;
-   pendingCredentialUpdate=undefined;return {ok:true,agent:id,profile:name};
+   pendingCredentialUpdate=undefined;
+   if(p.isActive && cancelApply) {
+     p.isActive=false; a.active=undefined; a.pendingSyncProfile=name;
+     return {ok:true,agent:id,profile:name,warning:'账号池凭据已更新，客户端登录尚未同步'};
+   }
+   return {ok:true,agent:id,profile:name};
  },
  cancelImport:async()=>{calls.push({method:'cancel-import'});},
  refreshAccount:async(id,name,force,source)=>{
@@ -270,7 +276,8 @@ contextBridge.exposeInMainWorld('api', {
  useProfile:async(id,name,source,decision)=>{
    if(source==='tray' && trayConfirmation && decision?.token!==trayConfirmation.token) return {confirmation:trayConfirmation};
    calls.push({method:'switch',id,name,...(decision?{decision}:{})});
-   const a=data.find(a=>a.id===id); a.profiles.forEach(p=>p.isActive=p.name===name);
+   if(cancelApply){cancelApply=false;return {canceled:true};}
+   const a=data.find(a=>a.id===id); delete a.pendingSyncProfile; a.profiles.forEach(p=>p.isActive=p.name===name);
    a.active=name; a.status=a.profiles.find(p=>p.isActive).meta.snapshot;
    return {ok:true,clientRestartError:decision && '账号已切换，请手动打开客户端'};
  },

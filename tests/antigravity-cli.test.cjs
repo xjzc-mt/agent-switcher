@@ -261,6 +261,7 @@ test('a running client reads its own renewed token and never opens a second logi
   account.expiry = new Date(Date.now() + 3600000).toISOString();
   account.token.expiry = new Date(0).toISOString();
   live = Buffer.from(JSON.stringify(account));
+  await require('../dist/settings').saveSettings({ showResetTimes: true, openPrivateLogin: true, liveRefreshInterval: '1m', spareRefreshInterval: '5m' });
   await saveAccount(agent, name);
   const oldTime = new Date(Date.now() - 86400000).toISOString();
   const history = { fetchedAt: oldTime, checkedAt: oldTime, state: 'unverified', available: true, plan: 'Ultra',
@@ -364,7 +365,8 @@ test('current refresh binds the official renewal to its original login before up
     auth.token.access_token = initial;
     auth.token.expiry = initial === 'undated' ? undefined : new Date(0).toISOString();
     const original = live = Buffer.from(JSON.stringify(auth));
-    await saveAccount(agent, name);
+    await require('../dist/settings').saveSettings({ showResetTimes: true, openPrivateLogin: true, liveRefreshInterval: '1m', spareRefreshInterval: '5m' });
+  await saveAccount(agent, name);
     const dir = profileDir(agent.id, name), oldRevision = credentialState(agent, dir).revision;
     if (initial === 'external-login') auth.token.refresh_token = 'different-grant-same-email';
     auth.token.access_token = 'fresh';
@@ -384,6 +386,7 @@ test('current refresh binds the official renewal to its original login before up
       continue;
     }
     if (initial === 'unpublished') {
+      await require('../dist/settings').saveSettings({ showResetTimes: true, openPrivateLogin: true, liveRefreshInterval: '1m', spareRefreshInterval: '5m' });
       const published = successor, background = () => refreshAccount(agent, name, false);
       successor = original;
       const fresh = await background();

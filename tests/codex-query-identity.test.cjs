@@ -59,10 +59,26 @@ test('only rejection of a real renewal expires the Codex login', async t => {
     assert.equal(grant, scenario === 'held' ? 'ags-refresh-disabled' : 'saved-grant');
     assert.deepEqual(requests, scenario === 'quota-401' ? [0,3,2] : [0,force ? 3 : 1]);
     assert.equal(status.authExpired,expired); assert.equal(status.state,expired ? 'expired' : 'error');
-    assert.equal(require('../renderer/account-policy.js').needsCredentialUpdate(status),expired);
+    assert.equal(require('../renderer/account-policy.js').needsCredentialUpdate(status),expired || scenario === 'held');
     if (expired) assert.equal(status.extra,'登录凭据已失效，请点击「更新凭据」重新登录');
-    if (scenario === 'held') assert.match(status.extra,/客户端.*续期/);
+    if (scenario === 'held') assert.equal(status.authFailure,'authentication-rejected');
   }
+});
+
+test('running Codex defers only near expiry and keeps backend errors separate from account rejection', async t => {
+  const agent = fixtureAgent('live-boundary'), now = 1800000000;
+  t.mock.timers.enable({apis:['Date'],now:now*1000});
+  const query = seconds => agent.queryCredential(auth({...JSON.parse(signed('held')).tokens,
+    access_token:accessToken(workspace,sub,email,'held',now+seconds)}), {allowRefresh:false}).then(q=>q.status);
+  const rpc = t.mock.method(agent,'queryLiveRpc',async()=>{throw new CodexQueryError('no account','account-unavailable');});
+  const waiting = await query(30);
+  assert.equal(waiting.state,'unverified'); assert.equal(waiting.authExpired,false);
+  assert.equal(waiting.authFailure,undefined); assert.equal(rpc.mock.callCount(),0);
+  const refused = await query(31);
+  assert.equal(refused.authFailure,'account-unavailable'); assert.match(refused.extra,/官方拒绝.*更新凭据/);
+  t.mock.method(require('../dist/codex-file-auth'),'inspectCodexConfig',()=>({blocked:'unsupported storage'}));
+  const unsupported = await query(31);
+  assert.equal(unsupported.extra,'unsupported storage'); assert.equal(unsupported.authFailure,undefined);
 });
 
 test('fresh access uses a read-only nonpending copy and rechecks the login before retrying a rejection', async t => {
@@ -90,7 +106,12 @@ test('fresh access uses a read-only nonpending copy and rechecks the login befor
     };
     const result = accounts.refreshAccount(agent,outcome,true);
     if (outcome === 'pool-changed') await assert.rejects(result, CredentialChangedError);
-    else assert.equal((await result).state, outcome === 'ok' ? 'ok' : 'error');
+    else {
+      const status = await result;
+      assert.equal(status.state, outcome === 'ok' ? 'ok' : 'error');
+      assert.equal(status.authFailure, outcome === 'client-started' ? 'authentication-rejected' : undefined);
+      if (outcome === 'client-started') assert.match(status.extra,/官方拒绝.*更新凭据/);
+    }
     assert.equal(homes.length,1);
     assert.equal(fs.existsSync(homes[0]),false);
     assert.deepEqual(readCredentialFile(file), outcome === 'pool-changed' ? successor : input);
@@ -98,7 +119,7 @@ test('fresh access uses a read-only nonpending copy and rechecks the login befor
 });
 
 test('Windows file login honors effective storage and keeps unidentified live credentials separate from saved accounts', async t => {
-  const {codexFileIssue} = require('../dist/codex-file-auth');
+  const {codexFileIssue,inspectCodexConfig} = require('../dist/codex-file-auth');
   const agent = fixtureAgent('windows-policy');
   const envKeys = ['ProgramData','OPENAI_API_KEY','CODEX_API_KEY','CODEX_ACCESS_TOKEN','OPENAI_FEDERATION_RULE_ID','OPENAI_IDENTITY_TOKEN_FILE'];
   const previous = envKeys.map(k => process.env[k]);
@@ -108,7 +129,7 @@ test('Windows file login honors effective storage and keeps unidentified live cr
   process.env.OPENAI_API_KEY = 'sdk-fixture';
   const system = path.join(process.env.ProgramData,'OpenAI','Codex');
   if (process.platform !== 'win32') {
-    t.mock.method(agent,'switchSupport',() => codexFileIssue(agent.homeDir, false, system));
+    t.mock.method(require('../dist/codex-file-auth'),'inspectCodexConfig',(home,isolated) => inspectCodexConfig(home,isolated,system));
     t.mock.method(require('../dist/codex-file-auth'),'codexFileIssue',(home,isolated) => codexFileIssue(home,isolated,system));
   }
   fs.mkdirSync(system,{recursive:true}); fs.mkdirSync(agent.homeDir);
@@ -116,6 +137,8 @@ test('Windows file login honors effective storage and keeps unidentified live cr
   assert.equal(agent.switchSupport(),undefined);
   fs.writeFileSync(path.join(system,'config.toml'),'cli_auth_credentials_store="auto"');
   fs.writeFileSync(userConfig,'# default client\ncli_auth_credentials_store = "file"\n[projects.demo]\ntrust_level = "trusted"');
+  assert.match(agent.switchSupport(),/管理策略/);
+  fs.unlinkSync(path.join(system,'config.toml'));
   assert.equal(agent.management().canSaveCurrent,true);
   fs.writeFileSync(requirements,'allowed_chatgpt_workspaces=["restricted"]');
   assert.equal(agent.management().isolatedLogin,false);
@@ -128,7 +151,8 @@ test('Windows file login honors effective storage and keeps unidentified live cr
   assert.match(agent.switchSupport(),/环境变量/);
   delete process.env.OPENAI_FEDERATION_RULE_ID;
   fs.writeFileSync(userConfig,'cli_auth_credentials_store="file');
-  assert.match(agent.switchSupport(),/TOML/);
+  assert.equal(agent.switchSupport(),undefined);
+  assert.match(agent.configRecovery(),/TOML/);
   fs.writeFileSync(userConfig,'cli_auth_credentials_store="keyring"');
   const bytes = signed('windows-unchanged'), file = path.join(agent.homeDir,'auth.json'), saved = profile('windows-backup');
   atomicWrite(file,bytes); atomicWrite(saved,bytes);
@@ -194,4 +218,25 @@ test('normal quota checks reject conflicting claims and RPC returns, including a
     assert.deepEqual(fs.readFileSync(path.join(retained,'auth.json')),next);
     releaseTemporaryCredentials(retained);
   }
+});
+
+test('recoverable file routing permits isolated renewal but a running shared login stays read-only',async t=>{
+  const agent=fixtureAgent('routing'),cfg=path.join(agent.homeDir,'config.toml');
+  const original=signed('shared'), file=profile('routing');
+  atomicWrite(file,original);
+  atomicWrite(cfg,'model_provider="missing"');
+  t.mock.method(clients,'runningClients',async()=>['Codex']);
+  const calls=[];
+  agent.queryLiveRpc=async(dir,allow)=>{
+    calls.push([allow,JSON.parse(fs.readFileSync(path.join(dir,'auth.json'))).tokens.refresh_token]);
+    return live();
+  };
+  for(const shared of [false,true]){
+    atomicWrite(path.join(agent.homeDir,'auth.json'),shared ? original : Buffer.from('{broken'));
+    const name=shared?'shared-routing':'routing';
+    if(shared)atomicWrite(profile(name),original);
+    await accounts.refreshAccount(agent,name,true);
+    assert.equal(fs.readFileSync(cfg,'utf8'),'model_provider="missing"');
+  }
+  assert.deepEqual(calls,[[true,'shared'],[false,'ags-refresh-disabled']]);
 });

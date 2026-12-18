@@ -6,7 +6,17 @@ module.exports = suite(
   async ({ window, run, load, pause, click, capture }) => {
     const order = () => run(`[...document.querySelectorAll('.account-plan-group[data-family]')].map(g=>g.dataset.family)`);
     const fold = family => `.account-group-toggle[data-family="${family}"]`;
-    const move = (family, direction) => `[data-action="moveAccountGroup"][data-family="${family}"][data-direction="${direction}"]`;
+    const dragGroup = (family, deltaY) => run(`(async () => {
+      const head = document.querySelector('.account-plan-group[data-family="${family}"] .account-group-head');
+      const r = head.getBoundingClientRect(), x = Math.round(r.left + r.width * 0.6), y = Math.round(r.top + r.height / 2), dy = ${deltaY};
+      head.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 1, clientX: x, clientY: y }));
+      window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, button: 0, pointerId: 1, clientX: x, clientY: y + (dy >= 0 ? 6 : -6) }));
+      const foldedDuringDrag = [...document.querySelectorAll('.account-plan-group[data-family]')].every(el => el.classList.contains('is-temp-folded')) && !!document.querySelector('.sort-slot-guide');
+      window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, button: 0, pointerId: 1, clientX: x, clientY: y + dy }));
+      window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0, pointerId: 1, clientX: x, clientY: y + dy }));
+      await new Promise(resolve => setTimeout(resolve, 360));
+      return foldedDuringDrag;
+    })()`);
     const setup = () => run(`{
       const agent=agentsData[0],active=structuredClone(agent.profiles[0]),now=Date.now();
       const make=(name,plan,short,week,state='ok',flags={})=>{
@@ -73,15 +83,18 @@ module.exports = suite(
     assert.equal(await run(`document.querySelector('[data-family="plus"] .account-group-alert').textContent`),'5');
     assert.equal(await run(`document.activeElement.dataset.family`),'plus');
     await click('[data-action="startSelection"]');
-    assert.equal(await run(`document.querySelectorAll('.account-group-actions button').length`),4);
-    assert.equal(await run(`document.querySelector(${JSON.stringify(move('pro',-1))}).disabled`),true);
-    assert.equal(await run(`document.querySelector(${JSON.stringify(move('plus',1))}).disabled`),true);
-    assert.equal(await run(`document.querySelector('${invalid} .account-group-actions')`),null);
+    assert.equal(await run(`document.querySelectorAll('.account-group-actions').length`),0,'Clunky up/down group buttons are replaced by full-header pointer drag');
+    assert.equal(await run(`document.querySelector('[data-family="pro"]').dataset.movable`),'true');
+    assert.equal(await run(`document.querySelector('${invalid}').dataset.movable`),undefined);
     await click('[data-profile="失效Plus"] .account-select');
     assert.ok(await run(`['exportSelected','handleDeleteSelected'].every(a=>!document.querySelector('[data-action="'+a+'"]').disabled)`));
     await click(foldInvalid);
-    await click(move('plus',-1));
+    assert.equal(await dragGroup('plus', -48), true, 'Dragging a header row auto-folds all groups and shows target slot guide');
     assert.deepEqual(await order(), ['plus','pro','__invalid__']);
+    assert.equal(await run(`document.querySelector('[data-family="plus"] .accounts-grid').hidden`),true,'Originally collapsed group stays collapsed after drag');
+    assert.equal(await run(`document.querySelector('[data-family="pro"] .accounts-grid').hidden`),false,'Originally open group restores open after drag');
+    await dragGroup('__invalid__', -60);
+    assert.deepEqual(await order(), ['plus','pro','__invalid__'],'Pinned invalid group cannot be dragged above normal groups');
     assert.equal(await run(`document.querySelector('[data-profile="失效Plus"] .account-select').checked`),true);
     assert.equal(await run(`exportSelection.size`),1);
     await pause(50);
@@ -118,6 +131,43 @@ module.exports = suite(
     await click(fold('plus'));
     await run(`{const p=structuredClone(agentsData[0].profiles[1]);p.name='新套餐';p.meta.snapshot.plan='team';agentsData[0].profiles.push(p);renderWorkbench();}`);
     assert.deepEqual(await order(), ['plus','pro','team','__invalid__']);
+    const midDragRefresh = await run(`(async () => {
+      const savedProfiles = structuredClone(agentsData[0].profiles), savedPrefs = readLayout('accountGroups.codex', '');
+      const sample = structuredClone(savedProfiles[1]);
+      agentsData[0].profiles = [structuredClone(savedProfiles[0]), ...Array.from({ length: 30 }, (_, i) => {
+        const plan = ['pro', 'plus', 'team'][i % 3];
+        const copy = structuredClone(sample);
+        copy.name = '并发卡-' + i;
+        copy.meta.label = copy.name;
+        copy.meta.snapshot.plan = plan;
+        return copy;
+      })];
+      writeLayout('accountGroups.codex', JSON.stringify({ order: ['pro', 'plus', 'team'], collapsed: [] }));
+      accountLayout = 'cards';
+      renderWorkbench();
+      const head = document.querySelector('.account-plan-group[data-family="plus"] .account-group-head');
+      const r = head.getBoundingClientRect(), x = Math.round(r.left + r.width * 0.5), y = Math.round(r.top + r.height / 2);
+      head.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 9, clientX: x, clientY: y }));
+      window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, button: 0, pointerId: 9, clientX: x, clientY: y - 8 }));
+      window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, button: 0, pointerId: 9, clientX: x, clientY: y - 48 }));
+      const payload = structuredClone(agentsData);
+      payload[0].profiles[1].meta.snapshot.quota.secondaryWindow.usedPercent = 33;
+      await loadStatus(true, async () => payload);
+      const slotAliveBeforeDrop = !!document.querySelector('.sort-slot-guide') && [...document.querySelectorAll('.account-plan-group[data-family]')].every(el => el.classList.contains('is-temp-folded'));
+      window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0, pointerId: 9, clientX: x, clientY: y - 48 }));
+      const domOrder = [...document.querySelectorAll('.account-plan-group[data-family]')].map(g => g.dataset.family);
+      const storedOrder = JSON.parse(readLayout('accountGroups.codex', '{}')).order;
+      const refreshedApplied = agentsData[0].profiles[1].meta.snapshot.quota.secondaryWindow.usedPercent === 33 && !document.querySelector('.is-temp-folded');
+      agentsData[0].profiles = savedProfiles;
+      writeLayout('accountGroups.codex', savedPrefs);
+      accountLayout = 'rows';
+      renderWorkbench();
+      return { slotAliveBeforeDrop, domOrder, storedOrder, refreshedApplied };
+    })()`);
+    assert.equal(midDragRefresh.slotAliveBeforeDrop, true, 'Background status refresh must not wipe active group drag slot guide');
+    assert.deepEqual(midDragRefresh.domOrder, ['plus', 'pro', 'team']);
+    assert.deepEqual(midDragRefresh.storedOrder, ['plus', 'pro', 'team']);
+    assert.equal(midDragRefresh.refreshedApplied, true);
 
     window.setSize(636,900);
     await run(`writeLayout('sidebarCollapsed','true');applySidebar();startSelection()`);await pause(40);

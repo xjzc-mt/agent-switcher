@@ -87,6 +87,7 @@ header { height:38px; padding:0 10px; display:flex; align-items:center; gap:4px;
 .relay-col { flex:none; width:46px; text-align:center; }
 .plan-group-count:has(+.relay-col) { margin-right:auto; }
 .relay-chip { color:var(--text); background:none; box-shadow:none; }
-.relay-ample { color:#15803d; }
-.relay-low { color:#b45309; }
-.relay-error { color:#dc2626; }
+.relay-ample { color:var(--quota-ample-text); }
+.relay-low { color:var(--quota-low-text); }
+.relay-error { color:var(--quota-empty-text); }
+.relay-cached { color:var(--quota-cached-text); }

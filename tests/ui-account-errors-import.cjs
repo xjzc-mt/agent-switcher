@@ -127,6 +127,20 @@ module.exports = suite(
     await run(`submitAddAccount({preventDefault(){}})`);
     assert.match(await run(`$('toastBox').querySelector('.toast-item.ok').textContent`),/新增 0 个，跳过重复 2 个/);
     assert.equal(await run(`window.testApi.calls().filter(c=>c.method==='refresh').length`),beforeDuplicates);
+    await run(`Object.assign(agentsData[0].status,{state:'error',authExpired:false,authFailure:'authentication-rejected',extra:'当前登录已被官方拒绝'});
+      renderWorkbench();openAccountDetails('codex','个人主力')`);
+    assert.match(await run(`document.querySelector('dialog[open] .detail-status-note').textContent`),/官方拒绝/);
+    await run(`document.querySelector('dialog[open] [data-action="openCredentialUpdate"]').click()`);
+    await until(`$('saveModalOverlay').open`);
+    await run(`selectAddTab('session')`);
+    await run(`chooseImportFile()`);
+    await run(`window.accountTestApi.cancelApply();submitAddAccount({preventDefault(){}})`);
+    assert.equal(await run(`window.testApi.calls().filter(c=>c.method==='switch').at(-1)?.name`),'个人主力');
+    const card = await run(`document.querySelector('.active-session-card').innerText`);
+    assert.match(card,/个人主力（待重启生效）/); assert.doesNotMatch(card,/保存当前登录/);
+    assert.equal(await run(`detailAccount('codex','').p.meta.label`),'个人主力（待重启生效）');
+    await run(`document.querySelector('.active-session-card [data-action="handleSwitchProfile"]').click()`);
+    await until(`agentsData[0].active==='个人主力' && !agentsData[0].pendingSyncProfile`);
     await run(`localStorage.clear()`);
   },
 );

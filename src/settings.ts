@@ -1,8 +1,9 @@
 import path from 'path';
 import { STORE_DIR, withStoreLock } from './store';
 import { atomicWrite, readJsonFile } from './utils';
-export type LiveRefreshInterval = '1m' | '3m' | '5m' | 'manual';
-export type SpareRefreshInterval = '5m' | '15m' | '30m' | 'manual';
+export type MinuteRefreshInterval = `${number}m`;
+export type LiveRefreshInterval = MinuteRefreshInterval | 'manual';
+export type SpareRefreshInterval = MinuteRefreshInterval | 'manual';
 export interface Settings {
   showResetTimes: boolean;
   openPrivateLogin: boolean;
@@ -10,16 +11,27 @@ export interface Settings {
   spareRefreshInterval: SpareRefreshInterval;
 }
 type StoredSettings = Partial<Settings> & { autoRefreshInterval?: unknown };
+function parseRefreshInterval(value: unknown): MinuteRefreshInterval | 'manual' | undefined {
+  if (value === 'manual') return 'manual';
+  if (typeof value !== 'string') return;
+  const match = /^(\d{1,5})m$/.exec(value.trim());
+  if (!match) return;
+  const minutes = Number(match[1]);
+  if (!Number.isFinite(minutes) || minutes < 1) return;
+  return `${Math.min(1440, minutes)}m`;
+}
 function liveInterval(value: unknown, legacy?: unknown): LiveRefreshInterval {
-  if (value === '1m' || value === '3m' || value === '5m' || value === 'manual') return value;
+  const parsed = parseRefreshInterval(value);
+  if (parsed) return parsed;
+  if (legacy === '5m') return '1m';
   if (legacy === '15m') return '3m';
   if (legacy === '30m') return '5m';
-  if (legacy === 'manual') return 'manual';
-  return '1m';
+  return 'manual';
 }
 function spareInterval(value: unknown, legacy?: unknown): SpareRefreshInterval {
-  const candidate = value ?? legacy;
-  return candidate === '15m' || candidate === '30m' || candidate === 'manual' ? candidate : '5m';
+  const parsed = parseRefreshInterval(value);
+  if (parsed) return parsed;
+  return legacy === '5m' || legacy === '15m' || legacy === '30m' ? legacy : 'manual';
 }
 const file = path.join(STORE_DIR, 'settings.json');
 export function readSettings(): Settings {

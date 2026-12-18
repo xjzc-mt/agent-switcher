@@ -1,6 +1,6 @@
 {
   "name": "agent-switcher",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "Multi-account & quota manager for AI coding agents",
   "main": "dist/main.js",
   "bin": {

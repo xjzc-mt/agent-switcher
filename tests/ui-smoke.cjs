@@ -113,7 +113,7 @@ module.exports = suite(
     await click('#btnCopyLoginLink');
     await evaluate(`window.loginTestApi.complete('C@example.test'); handleModalDetect()`);
     await click('#keepAdding');
-    assert.equal(await evaluate("$('btnConfirmSave').textContent"),'保存账号');
+    assert.equal(await evaluate("$('btnConfirmSave').textContent"),'保存');
     await submitAdd();
     const saved=await evaluate("window.testApi.calls().filter(c=>c.method==='save').slice(-2)");
     assert.deepEqual(saved.map(c=>c.name),['工作 B','C-example-test']);
@@ -125,19 +125,34 @@ module.exports = suite(
     await click('[name="showResetTimes"][value="false"]');
     assert.equal(await evaluate(`document.querySelector('[name="openPrivateLogin"][value="true"]').checked`),true);
     await click('[name="openPrivateLogin"][value="false"]');
-    assert.deepEqual(await evaluate("window.testApi.calls().filter(c=>c.method==='settings').at(-1).value"),{showResetTimes:false,openPrivateLogin:false,liveRefreshInterval:'1m',spareRefreshInterval:'5m'});
+    assert.deepEqual(await evaluate("window.testApi.calls().filter(c=>c.method==='settings').at(-1).value"),{showResetTimes:false,openPrivateLogin:false,liveRefreshInterval:'manual',spareRefreshInterval:'manual'});
     await evaluate('selectTab("codex")');
+    assert.equal(await evaluate('document.querySelector("#viewTitle").textContent'), '');
     assert.equal(await evaluate('document.querySelectorAll(".reset-countdown").length'),0);
     assert.ok(await evaluate('document.querySelectorAll(".quota-reset").length') >= 6);
+    const [p1, p2, p3] = await evaluate(`(() => {
+      const pool = agentsData.find(a=>a.id==='codex').profiles.filter(p => !p.isActive);
+      pool[0].meta.snapshot = { state:'ok', plan:'prolite', fetchedAt:new Date().toISOString(), quota:{ plan:'prolite', primaryWindow:{ windowMins:10080, usedPercent:20, resetsAt:Math.floor(Date.now()/1000)+3600 } } };
+      pool[1].meta.snapshot = { state:'ok', plan:'pro', fetchedAt:new Date().toISOString(), quota:{ plan:'pro', primaryWindow:{ windowMins:10080, usedPercent:30, resetsAt:Math.floor(Date.now()/1000)+3600 } } };
+      pool[2].meta.snapshot = { state:'ok', plan:'plus', fetchedAt:new Date().toISOString(), quota:{ plan:'plus', primaryWindow:{ windowMins:300, usedPercent:10, resetsAt:Math.floor(Date.now()/1000)+3600 } } };
+      renderWorkbench();
+      return [pool[0].name, pool[1].name, pool[2].name];
+    })()`);
+    const searchHits = async q => evaluate(`filter=${JSON.stringify(q)}; renderCards(); [...document.querySelectorAll('#accountGrid .account-card')].map(c=>c.dataset.profile)`);
+    const plusHits = await searchHits('PLUS'), proHits = await searchHits('PRO');
+    assert.ok(plusHits.includes(p3) && !plusHits.includes(p1) && !plusHits.includes(p2));
+    assert.ok(proHits.includes(p1) && proHits.includes(p2) && !proHits.includes(p3));
+    assert.deepEqual(await searchHits('PRO100'), [p1]);
+    assert.deepEqual(await searchHits('100'), [p1]);
     await evaluate('document.querySelector("#accountSearch").value="no-match"; document.querySelector("#accountSearch").dispatchEvent(new Event("input", {bubbles:true}))');
     assert.equal(await evaluate('document.querySelectorAll(".account-card").length'),0);
     assert.ok(await evaluate('document.querySelector(".empty-accounts-box").textContent.includes("没有符合条件")'));
     await evaluate('filter=""; renderWorkbench()');
     await evaluate('agentsData.find(a=>a.id==="codex").profiles.forEach(p=>p.isActive=false)');
     await evaluate('agentsData.find(a=>a.id==="codex").status.available=false; renderWorkbench()');
-    assert.equal(await evaluate('document.querySelector(".unassigned-title").textContent'), '暂未激活账号');
+    assert.equal(await evaluate('document.querySelector(".unassigned-title").textContent'), '暂未激活');
     await evaluate('window._savedAgents=agentsData; agentsData=[]; statusRetryAt=0; renderWorkbench()');
-    assert.equal(await evaluate('document.querySelector(".unassigned-title").textContent'), '正在读取账号状态…');
+    assert.equal(await evaluate('document.querySelector(".unassigned-title").textContent'), '正在读取状态…');
     assert.equal(await evaluate('document.querySelector("#btnRefresh").disabled'), true);
     await evaluate(`
       window._origSetTimeout = window.setTimeout;
@@ -147,7 +162,7 @@ module.exports = suite(
     try {
       const startReads = await evaluate('window.refreshTestApi.statusReads()');
       await evaluate('window.refreshTestApi.failStatusReads(true); loadStatus(true)');
-      assert.equal(await evaluate('document.querySelector(".unassigned-title").textContent'), '账号状态暂未加载');
+      assert.equal(await evaluate('document.querySelector(".unassigned-title").textContent'), '状态暂未加载');
       assert.match(await evaluate('document.querySelector(".unassigned-tip").textContent'), /模拟账号列表读取失败/);
       await pause(220); // > 4 accelerated 5s intervals: must cap automatic retry to 1 extra attempt (2 reads total)
       assert.equal(await evaluate('window.refreshTestApi.statusReads()'), startReads + 2);

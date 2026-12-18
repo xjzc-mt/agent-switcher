@@ -222,10 +222,17 @@ export async function importRefreshTokens(text: unknown, id: string, profile?: s
         if (!email) throw new Error('此条缺少账号邮箱，请安装官方 agy CLI 或补充「邮箱----Token」后导入');
         bytes = Buffer.from(JSON.stringify({ auth_method: 'consumer', id_token_email: email, token: { refresh_token: token } }));
       } else {
-        const live = agent.readCredentials()[authFile];
-        const liveCopies = [live, ...agent.auxiliaryCredentials().map(source => source.files[authFile])];
-        if (liveCopies.some(copy => extractRefreshToken(copy) === token) &&
+        let liveCopies: (Buffer | null)[] | undefined;
+        try {
+          liveCopies = id === 'codex' ? codexAgent.readClientCopies() :
+            [agent.readCredentials()[authFile], ...agent.auxiliaryCredentials().map(source => source.files[authFile])];
+        } catch (error) {
+          if (id !== 'codex') throw error;
+          // An unreadable local file cannot conflict with isolated renewal while all clients are closed.
+        }
+        if ((!liveCopies || liveCopies.some(copy => extractRefreshToken(copy) === token)) &&
             ((await runningClients(id, { failClosed: true })).length || await agent.sharedSessionIssue())) {
+          if (!liveCopies) throw new Error('无法核对本机登录。请先退出 Codex 客户端或导入完整凭据。');
           throw new Error('此 Token 正由客户端使用。请先退出客户端，或导入完整凭据。');
         }
         directory = createTemporaryCredentials(id === 'agy' ? 'agy-quota' : 'quota');

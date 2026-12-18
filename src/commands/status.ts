@@ -25,7 +25,7 @@ export async function runStatus(agents: BaseAgent[]): Promise<void> {
       const result = await refreshAccount(agent, undefined, manual);
       if (result.relay) {
         const r = result.relay;
-        accountStr = '[中转] ' + r.host;
+        accountStr = '[API] ' + r.host;
         extraStr = chalk.dim(relaySummary(r));
       } else if (result.available) {
         const planBadge = result.plan ? chalk.magenta(` [${result.plan.toUpperCase()}]`) : '';

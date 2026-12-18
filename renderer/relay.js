@@ -1,6 +1,6 @@
 function relayBadge(unsaved) {
-  return '<span class="relay-badge">中转</span>' + (unsaved
-    ? '<span class="current-plan">未保存</span><button class="relay-link" data-action="saveCurrentRelay">保存当前中转</button>' : '');
+  return '<span class="relay-badge">API</span>' + (unsaved
+    ? '<span class="current-plan">未保存</span><button class="relay-link" data-action="saveCurrentRelay">保存当前 API</button>' : '');
 }
 
 function relayLatency({ latencyMs: ms, probeError }) {
@@ -12,17 +12,41 @@ function latencyText(relay, detail = false) {
   const { latency, tone } = relayLatency(relay);
   return `<b class="relay-${tone}${relay.probeError?' relay-failed':''}" data-tooltip="${escapeHTML(relay.detail || latency)}">${escapeHTML(detail && latency === '—' ? '未测速' : latency)}</b>`;
 }
+function adaptiveRelayVal(wide, tight) {
+  if (!tight || wide === tight) return escapeHTML(wide);
+  return `<span class="relay-val-wide">${escapeHTML(wide)}</span><span class="relay-val-tight">${escapeHTML(tight)}</span>`;
+}
 function throughputText(r, compact = false, detail = false) {
   const error = !detail && r.probeError;
   const tip = [error, error && r.detail !== error && r.detail, r.tps ? `本机近期输出吞吐 ${r.throughput}` : '暂无本机有效生成样本',
     r.tpsTone === 'low' && '近期实测输出吞吐偏慢',
+    compact && r.cacheTone === 'low' && `缓存命中偏低（${r.cache}）`,
     !r.probeError && r.latencyMs && `上次连通测速 ${r.latencyMs}ms`].filter(Boolean).join(' · ');
-  const value = error || (compact ? r.throughputCompact : r.throughput);
-  return `<b class="relay-${error ? 'error relay-failed' : r.tpsTone}" data-tooltip="${escapeHTML(tip)}">${escapeHTML(value)}</b>`;
+  const html = error ? escapeHTML(error) : compact ? adaptiveRelayVal(r.throughputCompact, r.throughputTight) : escapeHTML(r.throughput);
+  return `<b class="relay-${error ? 'error relay-failed' : r.tpsTone}" data-tooltip="${escapeHTML(tip)}">${html}</b>`;
 }
 function cacheText(r) {
-  const tip = r.cacheTone === 'low' ? '输入已超 20K 但缓存命中低于 15%，该中转站可能未透传 Prompt Cache' : '';
+  const tip = r.cacheTone === 'low' ? '输入已超 20K 但缓存命中低于 15%，该接口可能未透传 Prompt Cache' : '';
   return `<b class="relay-${r.cacheTone}" data-tooltip="${tip}">${r.cache}</b>`;
+}
+function relayBalanceTip(r) {
+  if (!r?.hasBalance) return '';
+  return [
+    `剩余余额 ${r.balanceText}${r.balanceCached ? '（上次记录）' : ''}`,
+    r.balanceTone === 'error' && '余额已耗尽',
+    r.balanceTone === 'low' && '余额偏低',
+    r.totalTokens > 0 && `本机已用 ${r.used}`,
+  ].filter(Boolean).join(' · ');
+}
+function relayHeaderBalance(r) {
+  if (!r?.hasBalance) return '';
+  const tip = relayBalanceTip(r);
+  return `<div class="relay-header-balance"${r.balanceTone ? ` data-tone="${r.balanceTone}"` : ''} aria-label="${escapeHTML(tip)}" data-tooltip="${escapeHTML(tip)}"><span class="relay-balance-label"><i class="relay-balance-dot" aria-hidden="true"></i>剩余余额</span><b class="relay-balance-val">${escapeHTML(r.balanceText)}</b></div>`;
+}
+function relayBalanceCell(r, compact = false) {
+  const cls = r.balanceTone ? `relay-${r.balanceTone}` : '';
+  const html = compact ? adaptiveRelayVal(r.balanceCompact, r.balanceTight) : escapeHTML(r.balanceText);
+  return `<b class="${cls}" data-tooltip="${escapeHTML(relayBalanceTip(r))}">${html}</b>`;
 }
 function relayFlowArrow() {
   return `<svg class="relay-flow-arrow" width="24" height="39" viewBox="0 0 24 39" aria-hidden="true"
@@ -36,34 +60,53 @@ function relayFlowArrow() {
 function relayMetrics(r, detail = false) {
   const tip = '按模型官方标准 API 单价（含缓存折扣）折算参考' + (r.unpricedTokens ? '，未收录的模型不计价' : '');
   const sep = '<i class="relay-sep" aria-hidden="true"></i>';
+  if (detail) {
+    const ioTip = r.totalTokens > 0 ? `入 ${r.input} · 出 ${r.output}` : '';
+    const usedTip = [ioTip, r.hasBalance && r.value !== '—' && tip].filter(Boolean).join(' · ');
+    const usedLabel = r.hasBalance && r.value !== '—' ? `已用 · 约${escapeHTML(r.value)}` : '已用 Token';
+    return `<div class="relay-metrics">
+      ${r.hasBalance ? `<div class="relay-balance-metric"><small>剩余余额</small>${relayBalanceCell(r, false)}</div>${sep}` : ''}
+      <div><small>吞吐速率</small>${throughputText(r,false,true)}</div>
+      ${sep}
+      <div><small>缓存命中</small>${cacheText(r)}</div>
+      ${sep}
+      ${r.hasBalance ? '' : `<div data-tooltip="${tip}"><small>计算价值</small><b>${escapeHTML(r.value)}</b></div>${sep}`}
+      <div${usedTip ? ` data-tooltip="${escapeHTML(usedTip)}"` : ''}><small>${usedLabel}</small><b>${r.used}</b></div>
+    </div>`;
+  }
   return `<div class="relay-metrics">
-    <div><small>吞吐速率</small>${throughputText(r,false,detail)}</div>
+    <div><small>吞吐速率</small>${throughputText(r,false,false)}</div>
     ${sep}
     <div><small>缓存命中</small>${cacheText(r)}</div>
     ${sep}
     <div data-tooltip="${tip}"><small>计算价值</small><b>${escapeHTML(r.value)}</b></div>
     ${sep}
     <div class="relay-total"><div><small>已用 Token</small><b>${r.used}</b></div>
-      ${r.totalTokens > 0 ? `${detail ? '' : relayFlowArrow()}<div class="relay-io">
-        ${detail?'入':'输入'}<span>${r.input}</span>${detail?'出':'输出'}<span>${r.output}</span>
+      ${r.totalTokens > 0 ? `${relayFlowArrow()}<div class="relay-io">
+        输入<span>${r.input}</span>输出<span>${r.output}</span>
       </div>` : ''}
     </div>
   </div>`;
 }
-function relayCompact(r, row) {
+function relayCompact(r, row, showBalanceCol = false) {
   const cell = (label, value) => `<div>${row ? '' : `<small>${label}</small>`}${value}</div>`;
-  return `<div class="relay-compact">${cell('吞吐',throughputText(r,true))}${cell('缓存',cacheText(r))}${cell('已用',`<b>${r.used}</b>`)}</div>`;
+  if (row) {
+    const bal = showBalanceCol ? cell('余额', r.hasBalance ? relayBalanceCell(r, false) : '<b class="relay-cached">—</b>') : '';
+    return `<div class="relay-compact">${cell('吞吐',throughputText(r,true))}${cell('缓存',cacheText(r))}${cell('已用',`<b>${r.used}</b>`)}${bal}</div>`;
+  }
+  const second = r.hasBalance ? cell('余额', relayBalanceCell(r, true)) : cell('已用', `<b>${r.used}</b>`);
+  return `<div class="relay-compact">${cell('吞吐',throughputText(r,true))}${second}</div>`;
 }
 
-function relayButton(action, title, image) {
-  return `<button type="button" class="btn-icon-ghost" data-action="${action}" aria-label="${title}" data-tooltip="${title}">${icon(image)}</button>`;
+function relayButton(action, title, image, extra = '') {
+  return `<button type="button" class="btn-icon-ghost"${extra} data-action="${action}" aria-label="${title}" data-tooltip="${title}">${icon(image)}</button>`;
 }
 
-function relayFields(relay) {
+function relayFields() {
   return `<div class="grouped-form">
-    ${relay ? '' : `<label class="grouped-row"><span>名称</span><input id="relayName" maxlength="100" placeholder="例如：团队私密中转（留空取域名）"></label>`}
-    <label class="grouped-row"><span>地址</span><input class="relay-url relay-mono" spellcheck="false" value="${escapeHTML(relay?.baseUrl)}" placeholder="https://.../v1"></label>
-    <div class="grouped-row"><span>密钥</span><input class="relay-key relay-mono" aria-label="密钥" autocomplete="off" type="password" placeholder="${relay?'输入新 API Key（留空不修改）':'sk-...'}">
+    <label class="grouped-row"><span>名称</span><input id="relayName" maxlength="100" placeholder="例如：DeepSeek / 团队网关（留空取域名）"></label>
+    <label class="grouped-row"><span>地址</span><input class="relay-url relay-mono" spellcheck="false" autocomplete="off" placeholder="https://.../v1"></label>
+    <div class="grouped-row"><span>密钥</span><input class="relay-key relay-mono is-masked" aria-label="密钥" autocomplete="off" spellcheck="false" type="text" placeholder="sk-...">
       ${relayButton('toggleRelayKey','显示或隐藏密钥','eye')}</div>
   </div>`;
 }
@@ -72,52 +115,70 @@ function relayModelRank(model) {
   if (/embedding|bge-|tts|whisper|audio|realtime|moderation|rerank|dall-e|gpt-image|flux|stable-diffusion/i.test(model)) return 2;
   return /gpt-[456]|o[134]|codex|claude|gemini|deepseek|qwen|glm|kimi/i.test(model) ? 0 : 1;
 }
-function relayPills(r, expanded, query = '', pinStars = false) {
+function sortedRelayModels(r) {
+  return [...new Set([...r.catalogModels, ...r.starredModels])]
+    .sort((a,b) => relayModelRank(a) - relayModelRank(b) || a.localeCompare(b));
+}
+function relayPills(r, expanded, query = '') {
   const stars = new Set(r.starredModels);
-  const others = expanded ? r.catalogModels.filter(m => !stars.has(m))
-    .sort((a,b) => relayModelRank(a) - relayModelRank(b) || a.localeCompare(b)) : [];
-  const match = query.trim().toLowerCase();
-  return [...stars,...others].filter(m => (pinStars && stars.has(m)) || m.toLowerCase().includes(match)).map(model => {
+  const all = sortedRelayModels(r);
+  const list = expanded ? all : all.filter(m => stars.has(m));
+  const match = expanded ? (query || '').trim().toLowerCase() : '';
+  const visible = match ? list.filter(m => m.toLowerCase().includes(match)) : list;
+  if (!visible.length && match) return '<div class="relay-model-empty">未找到匹配的模型</div>';
+  return visible.map(model => {
     const selected = stars.has(model);
     return `<button type="button" class="relay-pill relay-mono${!selected && relayModelRank(model) === 2 ? ' aux' : ''}" data-action="toggleRelayStar"
       data-star-model="${escapeHTML(model)}" aria-pressed="${selected}">${selected ? '<span aria-hidden="true">✓</span>' : ''}<span>${escapeHTML(model)}</span></button>`;
   }).join('');
 }
 function relayModels(r, detail = false, expanded = true, query = '') {
+  const all = sortedRelayModels(r);
   const selected = r.starredModels.length;
-  const initial = !detail && !r.probedAt && !selected;
-  const hint = detail ? '搜索或回车添加可见模型' : initial ? '添加可见模型（输入模型名按 Enter）' : '搜索或回车添加可见模型…';
-  const count = new Set([...r.starredModels, ...r.catalogModels]).size;
   const heading = selected ? `可见模型（${selected}）` : '可见模型（未限制，使用客户端默认）';
-  const note = initial ? '选中的模型将显示在 Codex /model 列表中；不选则保持客户端默认'
-    : selected ? `已选 ${selected} 个可见模型（首项 ${r.starredModels[0]} 为默认）` : '未选择特定模型，将保持 Codex 默认列表';
+  if (!all.length) {
+    const emptyNote = r.probedAt && !r.probeError
+      ? '该接口未返回模型列表，将保持 Codex 默认列表'
+      : '选中的模型将显示在 Codex /model 列表中；不选则保持客户端默认';
+    if (detail) {
+      return `<div class="relay-heading"><span>${heading}</span>${r.needsKey ? '' : `<button type="button" class="btn btn-xs" data-action="refreshRelay">${icon('restart')} 获取模型</button>`}</div>
+        ${r.probedAt && !r.probeError ? `<div class="relay-model-note">${emptyNote}</div>` : ''}`;
+    }
+    return `<div class="relay-empty-fetch"><div class="relay-model-note" data-tooltip-overflow data-tooltip="${emptyNote}">${emptyNote}</div>
+      <button type="button" class="btn btn-sm" data-action="fetchRelayModels">${icon('restart')} 获取模型</button></div>`;
+  }
+  const note = selected ? `已选 ${selected} 个可见模型（首项 ${r.starredModels[0]} 为默认）` : '未选择特定模型，将保持 Codex 默认列表';
   return `${detail ? `<div class="relay-heading"><span${selected ? ' data-tooltip="首个勾选的模型为默认模型"' : ''}>${heading}</span>
-      <button type="button" class="relay-link" data-action="expandRelay" aria-expanded="${expanded}">${expanded ? '收起 ▴' : r.starredModels.length ? `全部 (${count}) ▾` : '选择模型 ▾'}</button></div>` : ''}
+      <button type="button" class="relay-link" data-action="expandRelay" aria-expanded="${expanded}">${expanded ? '收起 ▴' : selected ? `全部 (${all.length}) ▾` : '选择模型 ▾'}</button></div>` : ''}
     ${expanded ? `<div class="relay-tools">
-      <input class="modal-input relay-search" aria-label="搜索或添加可见模型" maxlength="120" value="${escapeHTML(query)}" placeholder="${hint}">
-      ${detail || initial ? '' : latencyText(r)}
-      ${initial ? `<button type="button" class="btn btn-sm" data-action="fetchRelayModels" data-tooltip="可选，拉取站点模型列表并勾选显示在 Codex 中">${icon('restart')} 获取模型</button>`
-        : relayButton(detail ? 'refreshRelay' : 'fetchRelayModels','同步站点模型','restart')}
+      <input class="modal-input relay-search" aria-label="搜索模型" maxlength="120" value="${escapeHTML(query)}" placeholder="搜索模型…">
+      ${detail ? '' : latencyText(r)}
+      ${relayButton(detail ? 'refreshRelay' : 'fetchRelayModels','同步模型列表','restart')}
     </div>` : ''}
-    <div class="model-scroll-box">${relayPills(r, expanded, query, !detail)}</div>
+    <div class="model-scroll-box">${relayPills(r, expanded, query)}</div>
     ${detail ? '' : `<div class="relay-model-note" data-tooltip-overflow data-tooltip="${escapeHTML(note)}">${escapeHTML(note)}</div>`}`;
 }
 
 function relayDetails(r, profile, dialog) {
-  const edit = profile.unsaved ? '' : relayButton('editRelay','编辑地址与密钥','edit');
-  const credentials = dialog?.relayEditing ? `<div class="relay-edit" data-revision="${r.revision}">${relayFields(r)}
-      <div class="relay-edit-actions"><button class="btn btn-sm" data-action="cancelRelayEdit">取消</button>
-        <button class="btn btn-sm btn-primary" data-action="saveRelayEdit">保存</button></div></div>`
-    : `<div class="relay-line"><span>接口地址</span><code>${escapeHTML(r.baseUrl)}</code>${relayButton('copyRelay','复制地址','copy')}${edit}</div>
-       <div class="relay-line"><span>接口密钥</span><code>${escapeHTML(r.maskedKey)}</code>${edit}</div>`;
+  const editing = !profile.unsaved && dialog?.relayEditing;
+  const saveCancel = `<button type="button" class="btn-icon-ghost relay-inline-save" data-action="saveRelayEdit" aria-label="保存" data-tooltip="保存">${icon('check')}</button>${relayButton('cancelRelayEdit','取消','close')}`;
+  const urlRow = editing === 'url'
+    ? `<div class="relay-line relay-sub-url"><div class="relay-edit" data-field="url" data-revision="${r.revision}">
+        <input type="text" class="relay-inline-input relay-url relay-mono" spellcheck="false" autocomplete="off" aria-label="接口地址" value="${escapeHTML(r.baseUrl)}">${saveCancel}</div></div>`
+    : `<div class="relay-line relay-sub-url"><code>${escapeHTML(r.baseUrl)}</code>${relayButton('copyRelay','复制地址','copy')}${profile.unsaved ? '' : relayButton('editRelay','编辑地址','edit',' data-field="url"')}</div>`;
+  const keyRow = editing === 'key'
+    ? `<div class="relay-line relay-key-row"><span>密钥</span><div class="relay-edit" data-field="key" data-revision="${r.revision}">
+        <div class="relay-key-box"><input type="text" class="relay-inline-input relay-key relay-mono is-masked" spellcheck="false" autocomplete="off" aria-label="密钥" placeholder="输入新 API Key">${relayButton('toggleRelayKey','显示或隐藏密钥','eye')}</div>${saveCancel}</div></div>`
+    : `<div class="relay-line relay-key-row"><div class="relay-key-part"><span>密钥</span><code>${escapeHTML(r.maskedKey)}</code>${profile.unsaved ? '' : relayButton('editRelay','编辑密钥','edit',' data-field="key"')}</div>
+        <div class="relay-latency-part"><span>延迟</span>${latencyText(r,true)}${r.needsKey ? '' : relayButton('refreshRelay','测速','restart')}</div></div>`;
   return `<div class="relay-connection">
-      ${credentials}
-      <div class="relay-line"><span>连接延迟</span>${latencyText(r,true)}${r.needsKey ? '' : relayButton('refreshRelay','测速','restart')}</div>
+      ${urlRow}
+      ${keyRow}
       ${r.probeError && r.detail !== r.probeError ? `<p class="relay-error">${escapeHTML(r.detail)}</p>` : ''}
       ${r.envOverride ? '<p class="relay-low">检测到系统环境变量覆盖，客户端可能优先使用环境变量</p>' : ''}
     </div>
     <div class="relay-usage">${relayMetrics(r, true)}
-      ${profile.unsaved ? relayBadge(true) : relayModels(r, true, !!dialog?.relayExpanded, dialog?.relayQuery)}
+      ${profile.unsaved ? relayBadge(true) : relayModels(r, true, dialog?.relayExpanded ?? true, dialog?.relayQuery)}
     </div>`;
 }
 
@@ -145,14 +206,23 @@ function drawRelayPicker() {
   const r = activeDialog.relay, tray = $('relayPicker');
   const search = tray.querySelector('.relay-search');
   const editing = search === document.activeElement;
-  tray.classList.toggle('relay-tray', !!r.probedAt || r.starredModels.length > 0);
+  const scrollTop = tray.querySelector('.model-scroll-box')?.scrollTop ?? 0;
+  const starFocus = tray.contains(document.activeElement) ? document.activeElement.dataset?.starModel : null;
+  tray.classList.toggle('relay-tray', sortedRelayModels(r).length > 0);
   tray.innerHTML = relayModels(r, false, true, r.query);
+  const nextBox = tray.querySelector('.model-scroll-box');
+  if (nextBox) nextBox.scrollTop = scrollTop;
   if (editing) {
     const field = tray.querySelector('.relay-search');
-    field.focus({preventScroll:true});
-    field.setSelectionRange(search.selectionStart,search.selectionEnd);
+    if (field) {
+      field.focus({preventScroll:true});
+      field.setSelectionRange(search.selectionStart,search.selectionEnd);
+    }
+  } else if (starFocus) {
+    [...tray.querySelectorAll('[data-star-model]')].find(el => el.dataset.starModel === starFocus)?.focus({preventScroll:true});
   }
-  setRelayProbeBusy(tray.querySelector('[data-action=fetchRelayModels]'), !!activeDialog.relayProbing);
+  const fetchBtn = tray.querySelector('[data-action=fetchRelayModels]');
+  if (fetchBtn) setRelayProbeBusy(fetchBtn, !!activeDialog.relayProbing);
 }
 function initRelayPanel() {
   activeDialog.relay = { starredModels:[], catalogModels:[] };
@@ -168,37 +238,29 @@ function relayAt(target) {
 
 async function saveRelayChanges(dialog, input) {
   const result = check(await window.api.editRelay(dialog.dataset.profile, input));
-  if (input.base_url) dialog.relayEditing = false;
+  if (input.base_url !== undefined || input.api_key !== undefined) dialog.relayEditing = false;
   else if (dialog.relayEditing) dialog.querySelector('.relay-edit').dataset.revision = result.revision;
   if (loading) await loading;
   await loadStatus();
   if (result.warning) showToast(result.warning,'warn');
   else if (result.notice) showToast(result.notice,'ok');
 }
-async function changeRelayStar(target, model, addOnly = false) {
+async function changeRelayStar(target, model) {
   const { dialog, r } = relayAt(target);
   if (!model || /\p{Cc}/u.test(model) || model.length > 120) throw new Error('请输入有效的模型名');
   const selected = r.starredModels.includes(model);
   const stars = selected ? r.starredModels.filter(m => m !== model) : [...r.starredModels, model];
-  if (dialog) {
-    if (addOnly) {
-      dialog.relayQuery = '';
-      target.value = '';
-    }
-    if (!selected || !addOnly) await saveRelayChanges(dialog, { revision:r.revision, starred_models:stars });
-    else updateAccountDetails();
-  } else {
-    if (!selected || !addOnly) r.starredModels = stars;
-    if (addOnly) r.query = '';
+  if (dialog) await saveRelayChanges(dialog, { revision:r.revision, starred_models:stars });
+  else {
+    r.starredModels = stars;
     drawRelayPicker();
-    if (addOnly) $('relayPicker').querySelector('input').focus();
   }
 }
 
 const relayActions = {
   toggleRelayKey(_id, _name, target) {
-    const input = target.closest('.grouped-row').querySelector('input');
-    input.type = input.type === 'password' ? 'text' : 'password';
+    const input = target.closest('.grouped-row, .relay-key-box').querySelector('input');
+    input.classList.toggle('is-masked');
   },
   async fetchRelayModels(_id, _name, target) {
     const form = activeDialog, r = form.relay;
@@ -228,19 +290,19 @@ const relayActions = {
   toggleRelayStar: (_id, _name, target) => changeRelayStar(target, target.dataset.starModel),
   expandRelay(_id, _name, target) {
     const { dialog } = relayAt(target);
-    dialog.relayExpanded = !dialog.relayExpanded;
+    dialog.relayExpanded = !(dialog.relayExpanded ?? true);
     dialog.relayQuery = '';
     updateAccountDetails();
-    dialog.querySelector('.relay-search')?.focus();
+    if (dialog.relayExpanded) dialog.querySelector('.relay-search')?.focus();
   },
   async refreshRelay(_id, _name, target) {
     const { dialog, profile } = relayAt(target);
     const restore = document.activeElement === target;
-    const row = target.closest('.relay-tools') ? '.relay-tools' : '.relay-line';
-    try { await refreshSelected('codex', profile, true, undefined, 'manual'); }
+    const inLine = !!target.closest('.relay-line');
+    try { await refreshSelected('codex', profile, true, undefined, 'detail'); }
     finally {
       if (restore && dialog.isConnected && document.activeElement === document.body) {
-        dialog.querySelector(row + ' [data-action=refreshRelay]')?.focus({preventScroll:true});
+        dialog.querySelector((inLine ? '.relay-line' : ':is(.relay-tools, .relay-heading)') + ' [data-action=refreshRelay]')?.focus({preventScroll:true});
       }
     }
   },
@@ -250,9 +312,11 @@ const relayActions = {
   },
   editRelay(_id, _name, target) {
     const { dialog } = relayAt(target);
-    dialog.relayEditing = true;
+    dialog.relayEditing = target.dataset.field || 'url';
     updateAccountDetails();
-    dialog.querySelector('.relay-url').focus();
+    const input = dialog.querySelector('.relay-edit input');
+    input?.focus();
+    if (dialog.relayEditing === 'url') input?.select();
   },
   cancelRelayEdit(_id, _name, target) {
     relayAt(target).dialog.relayEditing = false;
@@ -261,7 +325,16 @@ const relayActions = {
   saveRelayEdit(_id, _name, target) {
     const { dialog } = relayAt(target);
     const editor = target.closest('.relay-edit');
-    return saveRelayChanges(dialog, { ...relayConnection(editor), revision:editor.dataset.revision });
+    const field = editor.dataset.field;
+    const patch = field === 'key'
+      ? { api_key: editor.querySelector('.relay-key').value.trim() }
+      : { base_url: editor.querySelector('.relay-url').value.trim() };
+    if (field === 'key' && !patch.api_key) {
+      dialog.relayEditing = false;
+      updateAccountDetails();
+      return;
+    }
+    return saveRelayChanges(dialog, { ...patch, revision:editor.dataset.revision });
   },
   async saveCurrentRelay(_id, _name, target) {
     const r = detailAccount('codex').status.relay;
@@ -292,10 +365,13 @@ document.addEventListener('input', ({target}) => {
   const { dialog, r } = relayAt(target);
   if (dialog) dialog.relayQuery = target.value;
   else r.query = target.value;
-  target.closest('.relay-usage, #relayPicker').querySelector('.model-scroll-box').innerHTML = relayPills(r,true,target.value,!dialog);
+  target.closest('.relay-usage, #relayPicker').querySelector('.model-scroll-box').innerHTML = relayPills(r,true,target.value);
 });
 document.addEventListener('keydown', event => {
-  if (!event.target.matches?.('.relay-search') || event.key !== 'Enter' || event.isComposing) return;
-  event.preventDefault();
-  changeRelayStar(event.target, event.target.value.trim(), true).catch(error => showToast(error.message,'error'));
+  if (event.target.matches?.('.relay-edit input') && event.key === 'Enter' && !event.isComposing) {
+    event.preventDefault();
+    Promise.resolve(relayActions.saveRelayEdit(undefined, undefined, event.target)).catch(error => showToast(error.message,'error'));
+    return;
+  }
+  if (event.target.matches?.('.relay-search') && event.key === 'Enter') event.preventDefault();
 });

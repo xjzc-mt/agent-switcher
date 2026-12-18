@@ -21,9 +21,17 @@ module.exports = suite({ additionalArguments:['--test-relay','--test-tray-menu']
     const { initializeDiagnostics, exportDiagnostics } = require('../dist/diagnostics');
     const logDir = path.join(root,'diagnostics');
     initializeDiagnostics(logDir,'0.1.7');
-    const requests = [], refreshes = [];
+    const requests = [], balanceRequests = [], refreshes = [];
     let holdResponse;
     const server = require('node:http').createServer((req,res) => {
+      if (!req.url.endsWith('/models')) {
+        balanceRequests.push([req.url, req.headers.authorization]);
+        if (req.url === '/v1/usage' && req.headers.authorization === 'Bearer sk-example-live') {
+          return res.end(JSON.stringify({ isValid:true, unit:'USD', remaining:48.25 }));
+        }
+        res.statusCode = 404;
+        return res.end('{}');
+      }
       requests.push(req.url);
       if (req.headers.authorization === 'Bearer bad') res.statusCode = 401;
       const send = () => res.end(JSON.stringify(['embedding','zebra','gpt-5.4',...Array.from({length:60},(_,i)=>'model-'+i)]));
@@ -66,10 +74,11 @@ module.exports = suite({ additionalArguments:['--test-relay','--test-tray-menu']
       assert.deepEqual(requests,[]);
       await run(`window.q=s=>document.querySelector(s); window.qa=s=>Array.from(document.querySelectorAll(s));
         window.fill=(s,text)=>{const el=q(s);el.value=text;el.dispatchEvent(new Event('input',{bubbles:true}));};true`);
-      assert.deepEqual(await run(`[qa('.active-session-card .detail-header-actions button').map(b=>b.innerText.trim()),qa('.relay-metrics>div').length,
+      assert.deepEqual(await run(`[qa('.active-session-card .detail-header-actions button').map(b=>b.getAttribute('aria-label')||b.innerText.trim()),qa('.relay-metrics>div').length,
         q('.relay-total b').innerText,q('.relay-io').offsetHeight,q('.relay-total>div').offsetHeight,
         qa('.relay-card').map(c=>c.dataset.profile),qa('.relay-card .relay-compact>div').length]`),
-        [['重启客户端'],4,'18.4M',30,35,['A','Z'],6]);
+        [['启动或重启 Codex 客户端'],4,'18.4M',30,35,['A','Z'],4]);
+      assert.equal(await run(`q('.matrix-title h4').firstChild.textContent.trim()`), '其他备用');
       const cardSize = () => run(`(() => {
         const card=q('.active-session-card').getBoundingClientRect();
         const divider=q('.current-quota').getBoundingClientRect();
@@ -78,6 +87,28 @@ module.exports = suite({ additionalArguments:['--test-relay','--test-tray-menu']
       const liveSize = await cardSize();
       assert.equal(liveSize[1], 60);
       assert.ok(liveSize[0] >= 129 && liveSize[0] <= 133, `unexpected active card height: ${liveSize[0]}`);
+      // Switching between relay, official Plus, and unqueried official states must cause 0px active-card height jump.
+      const stateHeights = await run(`(() => {
+        const a = agentsData[0], origStatus = a.status, origProfiles = a.profiles.map(p => p.isActive);
+        try {
+          const hRelay = q('.active-session-card').getBoundingClientRect().height;
+          a.profiles.forEach((p, i) => p.isActive = i === 1);
+          a.status = { available:true, state:'ok', account:'plus@example.test', plan:'plus', fetchedAt:new Date().toISOString(),
+            quota:{ plan:'plus', primaryWindow:{ windowMins:300, usedPercent:25, resetsAt:Math.floor(Date.now()/1000)+3600 }, secondaryWindow:{ windowMins:10080, usedPercent:40, resetsAt:Math.floor(Date.now()/1000)+86400 } } };
+          renderWorkbench();
+          const hPlus = q('.active-session-card').getBoundingClientRect().height;
+          a.status = { available:true, state:'unverified', account:'pending@example.test', plan:'plus' };
+          renderWorkbench();
+          const hPending = q('.active-session-card').getBoundingClientRect().height;
+          return [hRelay, hPlus, hPending];
+        } finally {
+          a.status = origStatus;
+          a.profiles.forEach((p, i) => p.isActive = origProfiles[i]);
+          renderWorkbench();
+        }
+      })()`);
+      assert.equal(stateHeights[0], stateHeights[1], `relay vs Plus height mismatch: ${stateHeights}`);
+      assert.equal(stateHeights[0], stateHeights[2], `relay vs pending height mismatch: ${stateHeights}`);
       const geometry = await run(`(() => {
         const metrics=q('.active-session-card .relay-metrics');
         const svg=metrics.querySelector('.relay-flow-arrow');
@@ -99,12 +130,14 @@ module.exports = suite({ additionalArguments:['--test-relay','--test-tray-menu']
       const metrics = scope => run(`qa('${scope} .relay-metrics small').map(s=>s.innerText)`);
       assert.deepEqual(await metrics('.active-session-card'),headings);
       assert.deepEqual(await run(`qa('.active-session-card .relay-metrics b').map(b=>b.innerText)`),['94 tok/s','78%','$59.32','18.4M']);
-      assert.deepEqual(await run(`qa('.relay-card[data-profile=A] small').map(s=>s.innerText)`),['吞吐','缓存','已用']);
-      assert.deepEqual(await run(`qa('.relay-card[data-profile=A] .relay-compact b').map(b=>b.innerText)`),['20 t/s','0%','18.4M']);
+      assert.deepEqual(await run(`qa('.relay-card[data-profile=A] small').map(s=>s.innerText)`),['吞吐','已用']);
+      assert.deepEqual(await run(`qa('.relay-card[data-profile=A] .relay-compact b').map(b=>b.innerText)`),['20 t/s','18.4M']);
       assert.deepEqual(await run(`qa('.relay-card .relay-compact b').map(b=>getComputedStyle(b).backgroundColor)`),
-        ['rgb(255, 251, 235)','rgb(255, 251, 235)',...Array(4).fill('rgba(0, 0, 0, 0)')]);
-      assert.match(await run("q('.relay-compact .relay-low').dataset.tooltip"),/近期实测输出吞吐偏慢/);
+        Array(4).fill('rgba(0, 0, 0, 0)'));
+      assert.match(await run("q('.relay-compact .relay-low').dataset.tooltip"),/近期实测输出吞吐偏慢.*缓存命中偏低（0%）/);
       // Force even stale standby deadlines due. Both queue admission and the IPC path must stay local.
+      await require('../dist/settings').saveSettings({ showResetTimes:true, openPrivateLogin:true, liveRefreshInterval:'1m', spareRefreshInterval:'5m' });
+      await run(`settings.liveRefreshInterval='1m';settings.spareRefreshInterval='5m'`);
       await until("quotaInitialized");
       for (const source of ['automatic','on-open']) {
         await run(`{
@@ -131,12 +164,29 @@ module.exports = suite({ additionalArguments:['--test-relay','--test-tray-menu']
       assert.deepEqual(fs.readdirSync(logDir),[]);
       await run("refreshAll(true,'codex')");
       assert.deepEqual(requests,Array(3).fill('/v1/models'));
+      const firstBalanceCount = balanceRequests.length;
+      assert.equal(await run("q('.relay-header-balance .relay-balance-val')?.innerText"),'$48.25');
+      assert.equal(await run("getComputedStyle(q('.relay-header-balance .relay-balance-val')).color"),'rgb(21, 112, 76)');
+      assert.deepEqual(await run("qa('.active-session-card .relay-metrics b').slice(0,2).map(b=>getComputedStyle(b).color)"),
+        ['rgb(23, 32, 51)','rgb(23, 32, 51)']);
+      assert.deepEqual(await cardSize(),liveSize);
+      // Verify 0px geometry shift across ample / low / error header balance tones.
+      const toneBoxes = await run(`(() => {
+        const el = q('.relay-header-balance');
+        return ['ample', 'low', 'error'].map(t => {
+          el.dataset.tone = t;
+          const r = el.getBoundingClientRect();
+          return [Math.round(r.width), Math.round(r.height)];
+        });
+      })()`);
+      assert.deepEqual(toneBoxes[0], toneBoxes[1]);
+      assert.deepEqual(toneBoxes[0], toneBoxes[2]);
       assert.equal(await run("q('.relay-card[data-profile=Z] .relay-error').innerText"),'密钥无效');
       assert.match(await run("q('.relay-compact .relay-failed').dataset.tooltip"),/401.*94 tok\/s/);
-      assert.match(await run("q('.relay-metrics .relay-ample').dataset.tooltip"),/94 tok\/s.*上次连通测速 \d+ms/);
+      assert.match(await run("q('.relay-metrics>div:first-child b').dataset.tooltip"),/94 tok\/s.*上次连通测速 \d+ms/);
       assert.equal(await run("q('.relay-metrics').scrollWidth<=q('.relay-metrics').clientWidth"),true);
-      assert.deepEqual(await run(`[trayGroups[0].current.relay.throughputCompact,trayGroups[0].alternates[1].relay.probeError]`),
-        ['94 t/s','密钥无效']);
+      assert.deepEqual(await run(`[trayGroups[0].current.relay.throughputCompact,trayGroups[0].current.relay.balanceText,trayGroups[0].alternates[1].relay.probeError]`),
+        ['94 t/s','$48.25','密钥无效']);
       await capture('relay-main');
       await run("agentsData[0].status.relay=agentsData[0].profiles.find(p=>p.name==='Z').meta.snapshot.relay;renderWorkbench()");
       assert.equal(await run("q('.relay-metrics>div:first-child .relay-error.relay-failed').innerText"),'密钥无效');
@@ -147,21 +197,25 @@ module.exports = suite({ additionalArguments:['--test-relay','--test-tray-menu']
       assert.deepEqual(await cardSize(),liveSize);
       await run('loadStatus()');
       await run("openAccountDetails('codex','Live')");
-      assert.deepEqual(await metrics('.relay-usage'),headings);
-      assert.deepEqual(await run(`qa('.relay-usage .relay-metrics b').map(b=>b.innerText)`),['94 tok/s','78%','$59.32','18.4M']);
+      assert.equal(await run("q('#accountSearch').placeholder"),'搜索…');
+      assert.deepEqual(await metrics('.relay-usage'),['剩余余额','吞吐速率','缓存命中','已用 · 约$59.32']);
+      assert.deepEqual(await run(`qa('.relay-usage .relay-metrics b').map(b=>b.innerText)`),['$48.25','94 tok/s','78%','18.4M']);
+      assert.deepEqual(await run(`(()=>{const s=getComputedStyle(q('.relay-usage .relay-balance-metric b'));return [s.fontSize,s.color];})()`),
+        ['16.5px','rgb(21, 112, 76)']);
       assert.equal(await run("q('.relay-usage .relay-metrics').scrollWidth<=q('.relay-usage').clientWidth"),true);
-      assert.match(await run("q('.relay-line:last-of-type').innerText"),/连接延迟\s*\d+ms/);
+      assert.match(await run("q('.relay-key-row').innerText"),/密钥.*延迟\s*\d+ms/s);
       await pause(150);
       await capture('relay-usage');
-      assert.equal(await run("q('dialog:has(.relay-usage)').offsetWidth"),456);
-      assert.equal(await run("qa('.relay-usage .relay-flow-arrow').length"),0);
-      assert.equal(await run("getComputedStyle(q('.relay-usage .relay-io')).borderLeftStyle"),'dashed');
-      assert.deepEqual(await run("qa('.relay-usage .relay-sep').map(el=>el.offsetHeight)"),[23,23,23]);
+      assert.equal(await run("q('dialog:has(.relay-usage)').offsetWidth"),420);
+      assert.equal(await run("qa('.relay-usage .relay-flow-arrow,.relay-usage .relay-io').length"),0);
+      assert.deepEqual(await run("qa('.relay-usage .relay-sep').map(el=>el.offsetHeight)"),[22,22,22]);
       assert.equal(await run("q('.relay-heading span').textContent"),'可见模型（未限制，使用客户端默认）');
       await click('[data-close-dialog]');
       await until("!q('[data-account-details]')");
       await run("handleTrayCommand({action:'refresh',agent:'codex'})");
       assert.equal(requests.length,6);
+      // Second batch refresh must reuse remembered 'sub2api' (1 request) and skip remembered 'none' on 'A' (0 requests).
+      assert.equal(balanceRequests.length - firstBalanceCount, 1);
       for (const source of ['manual','tray']) {
         assert.deepEqual(refreshes.filter(([,s])=>s===source).map(([name])=>name).sort(),['A','Live','Z']);
         const records = exportDiagnostics().operations.filter(r=>r.trigger===source);
@@ -170,14 +224,22 @@ module.exports = suite({ additionalArguments:['--test-relay','--test-tray-menu']
         assert.equal(records.filter(r=>r.result==='failed').length,1);
       }
       assert.doesNotMatch(JSON.stringify(exportDiagnostics()),/127\.0\.0\.1|https?:|sk-example|gpt-5|Live/);
-      // Add an official layout fixture only after the network assertions. It never enters the real pool.
-      await run(`agentsData[0].profiles.push({name:'Plus',refreshAt:Date.now()+600000,meta:{snapshot:{
-        available:true,state:'ok',plan:'plus',account:'plus@example.test',quota:{
-          primaryWindow:{windowMins:300,usedPercent:12},secondaryWindow:{windowMins:10080,usedPercent:40}
-        }
-      }}});renderWorkbench();`);
-      assert.equal(await run("q('[data-family=plus] .account-card').offsetHeight"),await run("q('.relay-card').offsetHeight"));
-      await run("window.liveStatus=agentsData[0].status;agentsData[0].status=agentsData[0].profiles.at(-1).meta.snapshot;renderWorkbench()");
+      // Add official Plus (2-row) and Pro (single-row) layout fixtures only after the network assertions.
+      await run(`agentsData[0].profiles.push(
+        {name:'Plus',refreshAt:Date.now()+600000,meta:{snapshot:{
+          available:true,state:'ok',plan:'plus',account:'plus@example.test',quota:{
+            primaryWindow:{windowMins:300,usedPercent:12},secondaryWindow:{windowMins:10080,usedPercent:40}
+          }
+        }}},
+        {name:'Pro',refreshAt:Date.now()+600000,meta:{snapshot:{
+          available:true,state:'ok',plan:'pro',account:'pro@example.test',quota:{
+            primaryWindow:{windowMins:10080,usedPercent:18}
+          }
+        }}}
+      );renderWorkbench();`);
+      assert.equal(await run("q('[data-family=pro] .account-card').offsetHeight"),await run("q('.relay-card').offsetHeight"));
+      assert.ok(await run("q('.relay-card').offsetHeight < q('[data-family=plus] .account-card').offsetHeight"));
+      await run("window.liveStatus=agentsData[0].status;agentsData[0].status=agentsData[0].profiles.find(p=>p.name==='Plus').meta.snapshot;renderWorkbench()");
       assert.equal(await run("qa('.current-quota .quota-cell').length"),2);
       assert.deepEqual(await cardSize(),liveSize);
       await run("agentsData[0].status=window.liveStatus;renderWorkbench()");
@@ -196,36 +258,43 @@ module.exports = suite({ additionalArguments:['--test-relay','--test-tray-menu']
         const box=group=>q('[data-family='+group+'] '+s).getBoundingClientRect();
         return box('plus').left===box('__relay__').left && box('plus').right===box('__relay__').right;
       })`),true);
+      // Verify 3-col small card mixed fallback (余额 vs 已用) and 4-col adaptive row header when a standby relay has balance.
+      await run(`{
+        const pA = agentsData[0].profiles.find(p => p.name === 'A');
+        pA.meta.snapshot.relay = {
+          ...pA.meta.snapshot.relay,
+          throughputCompact:'1280 t/s', throughputTight:'1.3K t/s',
+          hasBalance:true, balanceText:'$1,280.50', balanceCompact:'$1.28K', balanceTight:'$1.3K', balanceTone:'ample',
+        };
+        renderWorkbench();
+      }`);
+      assert.deepEqual(await run("qa('[data-family=__relay__] .row-window-head span').map(s=>s.innerText)"),['吞吐','缓存','已用','余额']);
+      assert.deepEqual(await run("qa('.relay-card[data-profile=A] .relay-compact b').map(b=>b.innerText)"),['1280 t/s','0%','18.4M','$1,280.50']);
+      assert.deepEqual(await run("qa('.relay-card[data-profile=Z] .relay-compact b').map(b=>b.innerText)"),['密钥无效','78%','18.4M','—']);
+      await run("setAccountLayout('cards')");
+      assert.deepEqual(await run("qa('.relay-card[data-profile=A] small').map(s=>s.innerText)"),['吞吐','余额']);
+      assert.deepEqual(await run(`(()=>{const b=qa('.relay-card[data-profile=A] .relay-compact b')[1],s=getComputedStyle(b);return [b.innerText,s.color,s.backgroundColor];})()`),
+        ['$1.28K','rgb(21, 112, 76)','rgba(0, 0, 0, 0)']);
+      // Narrowing the card to 180px automatically switches both throughput and balance to tight K units.
+      await run("q('.relay-card[data-profile=A]').style.width='180px'");
+      assert.deepEqual(await run("qa('.relay-card[data-profile=A] .relay-compact b').map(b=>b.innerText)"),['1.3K t/s','$1.3K']);
+      await run("q('.relay-card[data-profile=A]').style.width=''");
+      assert.deepEqual(await run("qa('.relay-card[data-profile=Z] small').map(s=>s.innerText)"),['吞吐','已用']);
+      await run("setAccountLayout('rows')");
       await capture('relay-rows');
-      await run("agentsData[0].profiles.pop();renderWorkbench()");
+      await run("agentsData[0].profiles.splice(-2,2);renderWorkbench()");
       await run("openSaveModal('codex')");
       await click('#addTab-relay');
       assert.deepEqual(await run("qa('#addPanel-relay .grouped-form>.grouped-row>span').map(el=>el.innerText)"),['名称','地址','密钥']);
       await run(`fill('#relayName','New');fill('.relay-url','${url}');fill('.relay-key','sk-fixture-new')`);
       assert.equal(await run("$('btnConfirmSave').disabled"),false);
-      const enterModel = model => run(`fill('.relay-search',${JSON.stringify(model)});
-        q('.relay-search').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));`);
       const stars = () => run(`qa('#relayPicker [aria-pressed=true]').map(b=>b.dataset.starModel)`);
       const note = () => run("q('.relay-model-note').textContent");
       assert.equal(await note(),'选中的模型将显示在 Codex /model 列表中；不选则保持客户端默认');
-      assert.equal(await run("q('.relay-search').placeholder"),'添加可见模型（输入模型名按 Enter）');
-      assert.notEqual(await run("getComputedStyle(q('.relay-search')).borderLeftColor"),'rgba(0, 0, 0, 0)');
+      assert.equal(await run("!!q('#relayPicker .relay-search')"),false);
+      assert.equal(await run("q('[data-action=fetchRelayModels]').innerText.trim()"),'获取模型');
       await capture('relay-before-probe');
-      await enterModel('offline-model');
-      assert.equal(await note(),'已选 1 个可见模型（首项 offline-model 为默认）');
-      assert.equal(await run("q('.relay-tray .relay-search').placeholder"),'搜索或回车添加可见模型…');
-      assert.equal(await run("q('.relay-pill').textContent"),'✓offline-model');
-      await run(`fill('.relay-url','${url}/alt');fill('.relay-key','sk-edited')`);
-      assert.deepEqual(await stars(),['offline-model']);
-      await run("fill('.relay-search','different')");
-      assert.deepEqual(await stars(),['offline-model']);
-      await enterModel('second');
-      await click('[data-star-model=offline-model]');
-      assert.deepEqual(await stars(),['second']);
-      await click('[data-star-model=second]');
-      assert.deepEqual(await stars(),[]);
       assert.equal(requests.length,6);
-      await run(`fill('.relay-url','${url}');fill('.relay-key','sk-fixture-new')`);
 
       // Hold each response until both the initiating control and its sibling have been exercised.
       async function checkProbe(selector,buttons,expected,whileBusy) {
@@ -251,27 +320,38 @@ module.exports = suite({ additionalArguments:['--test-relay','--test-tray-menu']
       await checkProbe(fetchButton,fetchButton,7);
       assert.equal(exportDiagnostics().operations.length,7);
       await until("!!q('.relay-tray')");
+      assert.equal(await run("q('.relay-tray .relay-search').placeholder"),'搜索模型…');
       assert.deepEqual(await run(`[q('.model-scroll-box').clientHeight, q('.model-scroll-box').scrollHeight>112,
         q('.relay-pill').dataset.starModel,qa('.relay-pill').at(-1).dataset.starModel]`),[112,true,'gpt-5.4','embedding']);
       assert.equal(await note(),'未选择特定模型，将保持 Codex 默认列表');
       assert.equal(await run("q('.relay-pill').textContent"),'gpt-5.4');
-      await click('.relay-pill');
-      assert.equal(await run("getComputedStyle(q('.relay-pill')).backgroundColor"),'rgb(238, 242, 255)');
-      await enterModel('custom');
+      // Selecting a pill down the list must NOT move its position or reorder pills.
+      const orderBefore = await run("qa('#relayPicker .relay-pill').map(b=>b.dataset.starModel)");
+      await click('[data-star-model=zebra]');
+      assert.deepEqual(await run("qa('#relayPicker .relay-pill').map(b=>b.dataset.starModel)"),orderBefore);
+      await click('[data-star-model="gpt-5.4"]');
+      assert.deepEqual(await run("qa('#relayPicker .relay-pill').map(b=>b.dataset.starModel)"),orderBefore);
+      assert.equal(await run("getComputedStyle(q('[data-star-model=\"gpt-5.4\"]')).backgroundColor"),'rgb(238, 242, 255)');
+      // Unmatched search shows empty hint and pressing Enter never fabricates a fake model or submits the modal.
+      await run(`fill('.relay-search','qian');q('.relay-search').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}))`);
+      assert.equal(await run("q('#relayPicker .relay-model-empty')?.textContent"),'未找到匹配的模型');
+      assert.equal(await run("qa('#relayPicker .relay-pill').length"),0);
+      assert.equal(await run("$('saveModalOverlay').open"),true);
+      await run("fill('.relay-search','')");
+      assert.deepEqual(await stars(),['gpt-5.4','zebra']);
       await run(`fill('.relay-url','${url}/new')`);
-      assert.deepEqual(await stars(),['gpt-5.4','custom']);
+      assert.deepEqual(await stars(),['gpt-5.4','zebra']);
       assert.equal(await run("qa('#relayPicker .relay-pill').length"),2);
-      await click('[data-star-model=custom]');
+      await click('[data-star-model=zebra]');
       await run(`fill('.relay-key','bad')`);
       assert.deepEqual(await stars(),['gpt-5.4']);
-      await enterModel('custom');
       await checkProbe(fetchButton,fetchButton,8);
       assert.match(await run("$('addAccountError').textContent"),/401/);
       await run(`fill('.relay-url','${url}');fill('.relay-key','sk-fixture-new')`);
       await checkProbe(fetchButton,fetchButton,9);
       await checkProbe(fetchButton,fetchButton,10,()=>run(`q('.relay-key').focus();fill('.relay-key','sk-changed')`));
       assert.deepEqual(await run("[document.activeElement===q('.relay-key'),qa('.relay-pill').length,q('#relayPicker .relay-tools b').textContent]"),
-        [true,2,'—']);
+        [true,1,'—']);
       await checkProbe(fetchButton,fetchButton,11,()=>run(`q('.relay-search').focus();fill('.relay-search','zeb')`));
       assert.equal(await run("document.activeElement===q('.relay-search') && !!q('[data-star-model=zebra]')"),true);
       await run("fill('.relay-search','')");
@@ -280,30 +360,51 @@ module.exports = suite({ additionalArguments:['--test-relay','--test-tray-menu']
       await click('#btnConfirmSave');
       await until("!!q('.relay-card[data-profile=New]')");
       await run("openAccountDetails('codex','New')");
-      assert.deepEqual(await run(`[qa('dialog[open] .relay-pill').map(b=>b.dataset.starModel),
+      assert.deepEqual(await run(`[qa('dialog[open] .relay-pill[aria-pressed=true]').map(b=>b.dataset.starModel),
+        qa('dialog[open] .relay-pill').length>2,q('[data-action=expandRelay]').getAttribute('aria-expanded'),
         qa('.relay-usage .relay-metrics>div').length,qa('.account-actions button').map(b=>b.innerText.trim())]`),
-        [['gpt-5.4','custom'],4,['删除账号','导出账号']]);
+        [['gpt-5.4'],true,'true',4,['删除','导出']]);
       await pause(150);
       assert.equal(await run("q('.relay-usage .relay-metrics b').innerText"),'—');
       assert.equal(await run("qa('.relay-usage .relay-flow-arrow,.relay-usage .relay-io').length"),0);
-      assert.equal(await run("q('.relay-heading span').textContent"),'可见模型（2）');
+      assert.equal(await run("q('.relay-heading span').textContent"),'可见模型（1）');
       assert.match(await run("q('.relay-heading span').dataset.tooltip"),/首个.*默认/);
+      assert.equal(await run("q('.relay-usage .relay-search').placeholder"),'搜索模型…');
+      // Verify detail model list preserves exact order & scrollTop on toggle, and Enter never fabricates fake models.
+      const detailOrder = await run("qa('.relay-usage .relay-pill').map(b=>b.dataset.starModel)");
+      await run("q('.relay-usage .model-scroll-box').scrollTop = 44");
+      await click('.relay-usage [data-star-model=zebra]');
+      await until("qa('.relay-usage [aria-pressed=true]').length===2");
+      assert.deepEqual(await run("qa('.relay-usage .relay-pill').map(b=>b.dataset.starModel)"),detailOrder);
+      assert.ok(await run("Math.abs(q('.relay-usage .model-scroll-box').scrollTop - 44) <= 1"));
+      await run(`fill('.relay-usage .relay-search','qian');q('.relay-usage .relay-search').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}))`);
+      assert.equal(await run("q('.relay-usage .relay-model-empty')?.textContent"),'未找到匹配的模型');
+      await run("fill('.relay-usage .relay-search','')");
       await capture('relay-detail');
       assert.equal(requests.length,11);
       await click('[data-action=expandRelay]');
-      assert.equal(await run("q('.relay-usage .relay-search').placeholder"),'搜索或回车添加可见模型');
+      assert.deepEqual(await run("[!!q('.relay-usage .relay-search'),qa('dialog[open] .relay-pill').length]"),[false,2]);
+      await click('[data-action=expandRelay]');
       assert.equal(await run("q('.relay-usage .relay-pill').textContent"),'✓gpt-5.4');
-      await click('.relay-usage .relay-pill');
+      await click('.relay-usage [data-star-model=zebra]');
       await until("qa('.relay-usage [aria-pressed=true]').length===1");
       assert.equal(requests.length,11);
       assert.equal(await run("qa('[data-action=refreshRelay]').length"),2);
       await checkProbe('.relay-line '+detailButtons,detailButtons,12);
       await checkProbe('.relay-tools '+detailButtons,detailButtons,13);
       await checkProbe('.relay-tools '+detailButtons,detailButtons,14,()=>run("updateAccountDetails()"));
-      await click('[data-action=editRelay]');
+      await click('[data-action=editRelay][data-field=url]');
       await run("fill('.relay-edit .relay-url','"+url+"/next')");
       await click('[data-action=saveRelayEdit]');
-      await until("q('.relay-line code')?.textContent.endsWith('/next')");
+      await until("q('.relay-sub-url code')?.textContent.endsWith('/next')");
+      // Single-row key edit uses text + CSS disc mask (never type=password) and Escape exits edit without closing modal.
+      await click('[data-action=editRelay][data-field=key]');
+      assert.deepEqual(await run(`(()=>{const k=q('.relay-edit .relay-key'),s=getComputedStyle(k);return [document.activeElement===k,k.type,s.webkitTextSecurity,s.outlineStyle,s.borderTopColor,qa('dialog[open]').length];})()`),
+        [true,'text','disc','none','rgb(129, 140, 248)',1]);
+      await click('[data-action=toggleRelayKey]');
+      assert.equal(await run("getComputedStyle(q('.relay-edit .relay-key')).webkitTextSecurity"),'none');
+      await run("q('.relay-edit .relay-key').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))");
+      assert.deepEqual(await run("[!!q('.relay-edit'),qa('dialog[open]').length]"),[false,1]);
       await click('[data-close-dialog]');
       await until("!q('[data-account-details]')");
       await run("openAccountDetails('codex','Live')");
@@ -312,7 +413,6 @@ module.exports = suite({ additionalArguments:['--test-relay','--test-tray-menu']
         support_verbosity:true,shell_type:'shell_command',truncation_policy:{},apply_patch_tool_type:'freeform',base_instructions:'test',priority:0
       }]}));
       clients.runningClients = async()=>['Codex'];
-      await click('[data-action=expandRelay]');
       for (const name of ['gpt-5.4','zebra']) {
         await click('.relay-usage [data-star-model="'+name+'"]');
         await until(`!!q('.relay-usage [data-star-model="${name}"][aria-pressed=true]') && !!q('.toast-item.ok')`);
@@ -321,7 +421,7 @@ module.exports = suite({ additionalArguments:['--test-relay','--test-tray-menu']
       mockIdleClients();
       await click('[data-action=handleDeleteProfile]');
       await until("!!q('[data-delete-logout]')");
-      assert.match(await run("q('.delete-logout-choice').innerText"),/同时清除当前客户端中转配置/);
+      assert.match(await run("q('.delete-logout-choice').innerText"),/同时清除当前客户端 API 配置/);
       await click('[data-close-dialog]');
       await until("!q('[data-account-details]')");
       await accounts.removeAccount(codexAgent,'Live');

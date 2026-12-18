@@ -13,8 +13,8 @@ export function installApplicationMenu(dispatch: (action: MenuAction) => void, o
       { role: 'services' }, { type: 'separator' }, { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' },
       { type: 'separator' }, { role: 'quit', label: '退出 AgentSwitcher' },
     ] },
-    { label: '账号', submenu: [
-      item('add','添加账号…','Cmd+N'), item('refresh','刷新全部额度','Cmd+R'), item('restart','重启当前客户端','Cmd+Shift+R'),
+    { label: '管理', submenu: [
+      item('add','添加…','Cmd+N'), item('refresh','刷新全部状态','Cmd+R'), item('restart','重启当前客户端','Cmd+Shift+R'),
       { type: 'separator' }, { role: 'close', label: '关闭窗口' },
     ] },
     { label: '编辑', role: 'editMenu' },

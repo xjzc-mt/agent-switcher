@@ -41,7 +41,7 @@ export async function runList(agents: BaseAgent[], filterAgentId?: string): Prom
         const auth = agent.id === 'codex' && readRelay(files['auth.json']);
         if (auth) {
           const { relay } = relayStatus(auth, scan ??= scanRelayUsage(agent.homeDir), readProfileMeta(agent.id, p).relayProbe);
-          detail = ` [中转] ${relay.host} · ${relaySummary(relay)}`;
+          detail = ` [API] ${relay.host} · ${relaySummary(relay)}`;
         }
       } catch (error) {
         brokenReason = (error as Error).message || '凭据读取失败';

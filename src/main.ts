@@ -7,7 +7,8 @@ import { antigravityLogin } from './antigravity-login';
 import { antigravityCliGuide } from './antigravity-cli';
 import { antigravityAgent } from './agents/antigravity';
 import { withDashboardNativeSnapshot, withNativeReadSnapshot } from './antigravity-native';
-import { withStoreLock } from './store';
+import { readProfileMeta, withStoreLock } from './store';
+import { credentialState } from './credential-state';
 import { codexLogin } from './codex-login';
 import { runningClients, quitClients, openClients } from './clients';
 import { exportBackup, parseBackup, parseCredentials, isEncryptedBackup, installBackup, ParsedBackup, BackupItem, previewCredentialUpdate, installCredentialUpdate } from './backup';
@@ -565,9 +566,9 @@ handle('use-profile', async (id: string, name: string, source?: string, decision
     for (;;) {
       const { state, recheck } = await previewTraySwitch(agent, name);
       const clients = state.alreadySelected ? [] : await runningClients(id, { failClosed: native });
-      const { interrupted, unsaved, migration } = state;
-      if (interrupted || unsaved || migration || clients.length) {
-        const risks = { clients: [...new Set([...clients, ...closed])].sort(), unsaved, migration, interrupted };
+      const { interrupted, unsaved, migration, recovery } = state;
+      if (interrupted || unsaved || migration || recovery || clients.length) {
+        const risks = { clients: [...new Set([...clients, ...closed])].sort(), unsaved, migration, interrupted, ...(recovery && { recovery }) };
         const signature = JSON.stringify([id, name, state, risks]);
         if (!decision || !previous || previous.token !== decision.token || previous.signature !== signature ||
             (unsaved && typeof decision.saveUnmanaged !== 'boolean')) {
@@ -585,7 +586,7 @@ handle('use-profile', async (id: string, name: string, source?: string, decision
       }
       if (!interrupted) return useAccount(agent, name, {
         expectedCurrentRevision: state.currentRevision, expectedBackupNotice: unsaved, saveUnmanaged: unsaved ? decision?.saveUnmanaged : undefined,
-        allowFileMigration: migration, recheckConfirmation: recheck,
+        allowFileMigration: migration, restoreConfig: !!recovery, recheckConfirmation: recheck,
       });
       await recoverSwitch(recheck);
       if (agent.hasInterruptedSwitch?.()) throw new Error('上次切换的恢复尚未完成，请重新核对');
@@ -607,9 +608,28 @@ handle('use-profile', async (id: string, name: string, source?: string, decision
       await recoverSwitch();
     }
 
-    const { expectedCurrentRevision, notice } = withNativeReadSnapshot(() => ({
-      expectedCurrentRevision: clientSwitchRevision(agent), notice: switchBackupNotice(agent, name),
-    }));
+    if (agent.configRecovery?.()) {
+      const { state, recheck } = await previewTraySwitch(agent, name);
+      const clients = await runningClients(id, { failClosed: true });
+      const { unsaved, recovery } = state;
+      if (!recovery) throw new Error('配置已变化，请重新选择账号');
+      const { response } = await confirmSwitch({
+        type: 'question', defaultId: 0, cancelId: 0,
+        buttons: unsaved ? ['取消', '不保存，恢复并切换', '保存、恢复并切换'] : ['取消', '恢复并切换'],
+        message: `恢复 Codex 配置并切换到「${name}」？`,
+        detail: [recovery, unsaved?.detail, clients.length && '请先结束当前任务。将退出 Codex，切换后重新打开。'].filter(Boolean).join('\n'),
+      });
+      if (!response) return { canceled: true };
+      recheck();
+      if (clients.length) await closeForSwitch(clients);
+      return useAccount(agent, name, { restoreConfig: true, expectedCurrentRevision: state.currentRevision,
+        expectedBackupNotice: unsaved, saveUnmanaged: unsaved ? response === 2 : undefined, recheckConfirmation: recheck });
+    }
+    const { expectedCurrentRevision, notice, applying } = withNativeReadSnapshot(() => {
+      const pending = readProfileMeta(agent.id, name).pendingLiveRevision;
+      return { expectedCurrentRevision: clientSwitchRevision(agent), notice: switchBackupNotice(agent, name),
+        applying: !!pending && pending === credentialState(agent).revision };
+    });
     let saveUnmanaged: boolean | undefined;
     if (notice) {
       const { response } = await confirmSwitch({
@@ -630,8 +650,8 @@ handle('use-profile', async (id: string, name: string, source?: string, decision
         ? '完整凭据将保存到 Antigravity 桌面和 CLI 的两个私有登录文件。两份文件核对成功后，AGS 才会移除 Windows 凭据管理器中该客户端原有的登录项。'
         : '完整凭据将保存到 Antigravity 桌面和 CLI 的两个本机认证文件（权限 0600）。两份文件核对成功后，AGS 才会移除该平台原有的个人登录钥匙串项。');
       const { response } = await confirmSwitch({
-        type: 'question', buttons: ['取消', clients.length ? '退出并切换' : '使用文件并切换'], defaultId: 0, cancelId: 0,
-        message: clients.length ? `需要退出 ${clients.join('、')} 才能切换账号` : '使用官方文件保存长凭据并切换账号？',
+        type: 'question', buttons: ['取消', clients.length ? (applying ? '退出并应用' : '退出并切换') : '使用文件并切换'], defaultId: 0, cancelId: 0,
+        message: clients.length ? `需要退出 ${clients.join('、')} ${applying ? '以应用新凭据' : '才能切换账号'}` : '使用官方文件保存长凭据并切换账号？',
         detail: details.join('\n'),
       });
       if (response !== 1) return { canceled: true };
@@ -662,9 +682,19 @@ handle('use-profile', async (id: string, name: string, source?: string, decision
   return result;
 });
 handle('restart-client', async (id: string) => {
-  resolveAgent(id);
+  const agent = resolveAgent(id);
   const clients = await runningClients(id);
-  if (!clients.length) return { ok: true, message: '没有需要重启的桌面客户端；终端会话请手动重启' };
+  if (!clients.length) {
+    if (process.platform !== 'darwin' && process.platform !== 'win32') {
+      return { ok: true, message: '暂不支持自动启动桌面客户端，请手动启动' };
+    }
+    try { await openClients([agent.label]); }
+    catch (error) {
+      const detail = (error as Error)?.message || '';
+      throw new Error(/请手动|未确认/.test(detail) ? detail : `未找到或无法启动 ${agent.label} 桌面客户端，终端会话请手动启动`);
+    }
+    return { ok: true, message: `已启动 ${agent.label}` };
+  }
   const { response } = await dialog.showMessageBox(mainWindow!, {
     type: 'question', buttons: ['取消', '重启'], defaultId: 0, cancelId: 0,
     message: `重启 ${clients.join('、')}？`, detail: '请先完成或停止正在运行的任务。',
