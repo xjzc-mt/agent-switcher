@@ -26,14 +26,15 @@ interface RateLimit {
   credits?: { balance?: string; unlimited?: boolean; hasCredits?: boolean };
 }
 interface Account { email?: string; planType?: string; type?: string }
-export const liveAuthRejected = '当前登录已被官方拒绝（客户端可能已退回登录页），请点击「更新凭据」重新登录';
+export const liveAuthRejected = '当前登录已被官方拒绝（客户端可能已退回登录页），请更新凭据重新登录';
 type AuthFailure = NonNullable<StatusResult['authFailure']>;
 export class CodexQueryError extends Error {
   constructor(message: string, readonly authFailure?: AuthFailure, readonly unknown = false) { super(message); }
 }
 const failedExchange = /access token could not be refreshed/i;
-const expiredGuidance = '登录凭据已失效，请点击「更新凭据」重新登录';
+const expiredGuidance = '登录凭据已失效，请更新凭据重新登录';
 const networkGuidance = '网络连接或官方服务响应异常，无需重新登录，请检查网络或代理后点击刷新重试';
+const subscriptionRestrictedGuidance = '账号暂无可用订阅或工作区受限，已暂停自动刷新；请在网页端确认恢复后在详情中单独刷新或重新登录';
 function unknownQueryGuidance(rpcCode?: number, httpStatus?: number): string {
   const tag = httpStatus ? `HTTP ${httpStatus}` : rpcCode !== undefined ? `RPC ${rpcCode}` : '';
   return `额度查询未完成${tag ? `（${tag}）` : ''}，多为网络或服务瞬断，请稍后刷新重试`;
@@ -67,10 +68,12 @@ const positiveNumber = (value: unknown): number | undefined =>
 
 function quotaGuidance(status: number | undefined, text: string): string | undefined {
   if (status === 429 || (!status && /too many requests|rate[ _-]?limit[ _-]?exceeded/i.test(text)))
-    return '官方接口请求过于频繁（429），无需重新登录。稍后可手动刷新，已开启自动刷新的账号会按设置重试';
+    return '官方接口请求过于频繁（429），无需重新登录，请稍后刷新重试';
   if (status === 402 || status === 403 || (!status && /forbidden|deactivated|subscription/i.test(text)))
-    return '账号暂无可用订阅或工作区受限，请在网页端确认订阅状态或重新登录';
-  if ((status && (status >= 500 || status === 407 || status === 408)) || (!status && /timed?\s*out|econn|enotfound|tls|ssl|dns|proxy|network|fetch failed|connection|trying to connect|error sending request|lookup address|workspace routing|broken pipe|channel closed|\beof\b/i.test(text)))
+    return subscriptionRestrictedGuidance;
+  if (status && status >= 500)
+    return `官方服务暂不可用（HTTP ${status}），无需重新登录，请稍后刷新重试`;
+  if ((status === 407 || status === 408) || (!status && /timed?\s*out|econn|enotfound|tls|ssl|dns|proxy|network|fetch failed|connection|trying to connect|error sending request|lookup address|workspace routing|broken pipe|channel closed|\beof\b/i.test(text)))
     return networkGuidance;
 }
 
@@ -242,9 +245,9 @@ export class CodexAgent extends BaseAgent {
   get usesCredentialRevisions() { return true; }
   management() {
     const state = inspectCodexConfig(this.homeDir);
-    const notice = state.blocked || state.recovery;
+    const notice = state.blocked || state.idleNotice;
     return { quota: true, storage: state.blocked || state.unknownStorage ? 'unknown' as const : 'file' as const,
-      canSaveCurrent: !notice, isolatedLogin: !notice || !codexFileIssue(this.homeDir, true), notice };
+      canSaveCurrent: !(state.blocked || state.recovery), isolatedLogin: !(state.blocked || state.recovery) || !codexFileIssue(this.homeDir, true), notice };
   }
   readCredentials(dir = this.homeDir) {
     if (dir === this.homeDir && codexFileIssue(dir)) return { 'auth.json': null };
@@ -522,9 +525,11 @@ export class CodexAgent extends BaseAgent {
     if (remainingMs !== undefined) stepDiagnostic(remainingMs <= 0 ? 'access-expired' : 'access-valid');
     if (!allowRefresh && remainingMs !== undefined && remainingMs <= 30_000) {
       return {
+        waitingForClient: !backendIssue,
         status: {
           available: true, account, state: 'unverified', authExpired: false, checkedAt,
-          extra: backendIssue || '客户端正在运行且访问令牌待续期，将在客户端自动续期或关闭后刷新',
+          unverifiedReason: backendIssue ? 'sources-unknown' : 'client-renewal',
+          extra: backendIssue || '客户端正在运行且访问令牌待续期，请稍后或关闭客户端后刷新',
         },
       };
     }
@@ -567,6 +572,7 @@ export class CodexAgent extends BaseAgent {
       } catch (error) {
         const message = (error as Error).message;
         const authFailure = error instanceof CodexQueryError ? error.authFailure : codexAuthFailure(message);
+        const restricted = !backendIssue && message.startsWith('账号暂无可用订阅或工作区受限');
         if (!canRotate) {
           const rejected = authFailure === 'authentication-rejected' || authFailure === 'account-unavailable';
           if (allowRefresh && options.reportRejectedBearer && rejected) {
@@ -574,11 +580,13 @@ export class CodexAgent extends BaseAgent {
           }
           status = {
             available: true, account, state: 'error', authExpired: false, checkedAt,
+            ...(restricted ? { accessRestricted: true } : {}),
             ...(!backendIssue && !allowRefresh && rejected ? { authFailure, extra: liveAuthRejected } : { extra: backendIssue || message }),
           };
         } else {
           const expired = !!authFailure?.startsWith('refresh-');
-          status = { available: true, account, state: expired ? 'expired' : 'error', authExpired: expired, extra: message, authFailure, checkedAt };
+          status = { available: true, account, state: expired ? 'expired' : 'error', authExpired: expired,
+            ...(restricted ? { accessRestricted: true } : {}), extra: message, authFailure, checkedAt };
         }
       }
       if (!canRotate) return { status };

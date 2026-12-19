@@ -324,35 +324,44 @@ test('refresh deadlines honor independent intervals and query once after each re
     const delay = deadline(status, interval) - checked;
     assert.ok(minutes * 60000 * 0.88 <= delay && delay <= minutes * 60000 * 1.15);
     assert.equal(deadline(status, interval), checked + delay);
-    if (Number.isFinite(minutes)) assert.notEqual(deadline(status, interval, 'another'), checked + delay);
-    assert.equal(deadline({...status,state:'error'},interval), checked + Math.max(2,minutes) * 60000);
+    if (Number.isFinite(minutes)) {
+      assert.notEqual(deadline(status, interval, 'another'), checked + delay);
+      const errWait = Math.max(2, minutes) * 60000;
+      const errDelay = deadline({ ...status, state: 'error' }, interval) - checked;
+      assert.ok(errDelay >= errWait && errDelay <= Math.round(errWait * 1.15));
+      assert.notEqual(deadline({ ...status, state: 'error' }, interval, 'another'), checked + errDelay);
+    } else {
+      assert.equal(deadline({ ...status, state: 'error' }, interval), Infinity);
+    }
     const sample = { ...status, fetchedAt: status.checkedAt };
     for (const delta of [0,1]) assert.equal(policy.stale(sample,checked+staleMinutes*60000+delta,'codex',interval),delta===1);
   }
   const reset = checked+20000;
+  status.quota = {primaryWindow:{usedPercent:25,resetsAt:reset/1000}};
+  assert.ok(deadline(status,'30m') >= checked + 30 * 60000 * 0.88, 'Non-exhausted reset must not cut short a 30m interval');
   status.quota = {primaryWindow:{usedPercent:100,resetsAt:reset/1000}};
-  assert.equal(deadline(status,'5m'),reset+10000);
+  assert.ok(deadline(status,'5m') >= checked + 30000 && deadline(status,'5m') <= reset + 25000);
   assert.equal(deadline(status,'1m'),checked+52000);
-  assert.equal(deadline(status,'30m'),reset+10000);
+  assert.ok(deadline(status,'30m') >= checked + 30000 && deadline(status,'30m') <= reset + 25000);
   assert.equal(deadline(status,'manual'),Infinity);
   assert.equal(deadline(undefined,'manual'),Infinity);
   status.checkedAt = new Date(reset+5000).toISOString();
   assert.equal(deadline(status,'5m'),reset+35000);
-  status.checkedAt = new Date(reset+10000).toISOString();
-  assert.ok(deadline(status,'5m') >= reset+10000+0.88*300000);
+  status.checkedAt = new Date(reset+26000).toISOString();
+  assert.ok(deadline(status,'5m') >= reset+26000+0.88*300000);
   status.state='error'; status.refreshFailures=1;
-  assert.equal(deadline(status,'1m'),reset+130000);
+  assert.ok(deadline(status,'1m') >= reset+26000+120000 && deadline(status,'1m') <= reset+26000+138000);
   status.refreshFailures=2;
-  assert.equal(deadline(status,'1m'),reset+310000);
+  assert.ok(deadline(status,'1m') >= reset+26000+300000 && deadline(status,'1m') <= reset+26000+345000);
   status.refreshFailures=3;
-  assert.equal(deadline(status,'1m'),reset+910000);
+  assert.ok(deadline(status,'1m') >= reset+26000+900000 && deadline(status,'1m') <= reset+26000+1035000);
   status.state='expired'; assert.equal(deadline(status,'1m'),Infinity);
   const idle60 = quotaRefreshTimes({ state:'ok', checkedAt:new Date(checked).toISOString(), spareActivity:{ activeRounds:0, unchangedRounds:3 } }, '60m', 'fixture', true, checked).refreshAt - checked;
   assert.ok(idle60 >= 60 * 60000 * 0.88, 'Custom spare intervals > 30m must not be compressed down to 30m after idle rounds');
-  for (const [interval, expectedBaseMins] of [['1m', 1], ['4m', 4], ['5m', 5], ['15m', 7.5]]) {
+  for (const [interval, expectedBaseMins] of [['1m', 1], ['4m', 4], ['5m', 5], ['15m', 15], ['30m', 30]]) {
     const normal = quotaRefreshTimes({ state:'ok', checkedAt:new Date(checked).toISOString() }, interval, 'fixture', true, checked).refreshAt - checked;
     const active = quotaRefreshTimes({ state:'ok', checkedAt:new Date(checked).toISOString(), spareActivity:{ activeRounds:2, unchangedRounds:0 } }, interval, 'fixture', true, checked).refreshAt - checked;
-    assert.ok(active <= normal, `Active spare refresh for ${interval} must never slow down beyond normal interval`);
+    assert.equal(active, normal, `Active spare refresh for ${interval} must respect configured period without halving`);
     assert.ok(active >= Math.max(expectedBaseMins === 1 ? 52000 : 30000, expectedBaseMins * 60000 * 0.88) && active <= expectedBaseMins * 60000 * 1.15);
   }
 });

@@ -805,8 +805,16 @@ test('Desktop-only Antigravity restores backups; GUI use-profile invalidates sta
     assert.deepEqual(fs.readFileSync(cliPath), big);
     assert.deepEqual(fs.readFileSync(desktopPath), big);
     clients.runningClients = async () => [];
+    const canceledFrequent = await invoke('use-profile', 'agy', 'AGY-A');
+    assert.deepEqual(canceledFrequent, { canceled: true });
+    assert.equal(confirmations.at(-1).type, 'warning');
+    assert.match(confirmations.at(-1).message, /刚刚已切换过账号/);
+    confirmationResponse = 1;
     const restored = await invoke('use-profile', 'agy', 'AGY-A');
+    confirmationResponse = 0;
     assert.equal(restored.ok, true, restored.error);
+    fs.rmSync(path.join(store.STORE_DIR, 'switch-activity.json'), { force: true });
+    const nativeAfterFrequent = confirmations.length;
     const activeItem = keychain.state.stored;
     let inventories = 0;
     // The desktop starts during the transaction, after preflight and its initial process inventory.
@@ -816,8 +824,10 @@ test('Desktop-only Antigravity restores backups; GUI use-profile invalidates sta
     assert.equal(keychain.state.stored, activeItem);
     clients.runningClients = async () => [];
     assert.equal((await invoke('use-profile', 'agy', 'AGY-TARGET', 'tray')).ok, true);
+    fs.rmSync(path.join(store.STORE_DIR, 'switch-activity.json'), { force: true });
     assert.equal((await invoke('use-profile', 'agy', 'AGY-A', 'tray')).ok, true);
-    assert.equal(confirmations.length, nativeDialogs);
+    assert.equal(confirmations.length, nativeAfterFrequent);
+    fs.rmSync(path.join(store.STORE_DIR, 'switch-activity.json'), { force: true });
 
     // Case 1: CLI holds unmanaged B when user confirms discard (response=1), then during final async sharedAntigravitySessions(), CLI changes B -> C!
     fs.mkdirSync(path.dirname(cliPath), { recursive: true });
@@ -844,6 +854,7 @@ test('Desktop-only Antigravity restores backups; GUI use-profile invalidates sta
     assert.equal(confirmations.at(-1).detail, 'CLI 登录 cli-c@example.test 尚未保存。');
     assert.equal(fs.existsSync(cliPath), false);
     assert.equal(store.listProfiles('agy').some(p => agyAgent.identity(store.profileDir('agy', p))?.email === 'cli-c@example.test'), true);
+    fs.rmSync(path.join(store.STORE_DIR, 'switch-activity.json'), { force: true });
 
     // Case 2: Desktop marker flips from expired (>1h) to active (<1h) via mtime touch ONLY during final async check!
     keychain.state.stored = 'go-keyring-base64:' + makeTok('kc-a@example.test', 1).toString('base64');
@@ -2157,6 +2168,83 @@ test('project IPC always opens the fixed project URL and obsolete actions are ab
   assert.deepEqual(openedUrls, Array(6).fill(project));
   assert.equal(channels.has('copy-project-link'), false);
   assert.equal(channels.has('ignore-app-update'), false);
+});
+
+test('restricted 403/402 accounts and <30m frequent Antigravity switches require standalone confirmation across window, tray, and CLI', { skip: process.platform !== 'darwin' }, async t => {
+  const accounts = require('../dist/accounts');
+  const clients = require('../dist/clients');
+  const native = require('../dist/antigravity-native');
+  const { antigravityAgent: agyAgent } = require('../dist/agents/antigravity');
+  const { credentialState } = require('../dist/credential-state');
+  const gemini = path.join(root, '.gemini');
+  const keychain = mockKeychainCommands({ stored: null });
+  const prevRead = native.readNativeToken, prevWrite = native.writeNativeToken, prevSessions = native.sharedAntigravitySessions;
+  const prevRunning = clients.runningClients, prevNative = agyAgent.nativeEnabled, prevSupport = agyAgent.switchSupport;
+  native.readNativeToken = realReadNative;
+  native.writeNativeToken = realWriteNative;
+  native.sharedAntigravitySessions = async () => [];
+  clients.runningClients = async () => [];
+  agyAgent.nativeEnabled = true;
+  agyAgent.switchSupport = () => undefined;
+  const makeAgy = email => Buffer.from(JSON.stringify({ auth_method: 'consumer', id_token_email: email, token: { access_token: 'at-' + email, refresh_token: 'rt-' + email } }));
+  try {
+    fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+    fs.mkdirSync(store.STORE_DIR, { recursive: true });
+    keychain.state.stored = 'go-keyring-base64:' + makeAgy('live@example.test').toString('base64');
+    for (const [name, email] of [['A', 'live@example.test'], ['B', 'restricted@example.test'], ['C', 'healthy@example.test']]) {
+      atomicWrite(path.join(store.profileDir('agy', name), agyAgent.authFiles[0]), makeAgy(email));
+    }
+    const revB = credentialState(agyAgent, store.profileDir('agy', 'B')).revision;
+    store.writeProfileMeta('agy', 'B', {
+      email: 'restricted@example.test',
+      snapshot: { available: true, state: 'error', accessRestricted: true, credentialRevision: revB, extra: '官方返回访问受限（403），已暂停自动刷新' },
+    });
+
+    // 1. CLI blocks switching into a restricted account unless --allow-restricted (allowRestricted: true) is passed.
+    await assert.rejects(accounts.useAccount(agyAgent, 'B'), /访问受限.*--allow-restricted/);
+
+    // 2. Main window shows standalone warning dialog even when desktop client is closed; default Cancel aborts safely.
+    confirmations.length = 0;
+    confirmationResponse = 0;
+    assert.deepEqual(await invoke('use-profile', 'agy', 'B'), { canceled: true });
+    assert.equal(confirmations.length, 1);
+    assert.equal(confirmations[0].type, 'warning');
+    assert.match(confirmations[0].message, /「B」当前访问受限，仍要切换？/);
+    assert.deepEqual(confirmations[0].buttons, ['取消', '仍要切换']);
+
+    // 3. Tray returns inline confirmation with restricted flag before committing.
+    const trayPrompt = (await invoke('use-profile', 'agy', 'B', 'tray')).confirmation;
+    assert.equal(trayPrompt.restricted, '访问受限');
+    assert.equal((await invoke('use-profile', 'agy', 'B', 'tray', { token: trayPrompt.token })).ok, true);
+
+    // 4. Immediate second Antigravity switch (<30m) triggers frequent-switch warning in both window and tray.
+    confirmations.length = 0;
+    confirmationResponse = 0;
+    assert.deepEqual(await invoke('use-profile', 'agy', 'C'), { canceled: true });
+    assert.equal(confirmations.length, 1);
+    assert.equal(confirmations[0].type, 'warning');
+    assert.match(confirmations[0].detail, /重开后建议新开对话/);
+    const freqTray = (await invoke('use-profile', 'agy', 'C', 'tray')).confirmation;
+    assert.equal(freqTray.frequentMinutes, 0);
+
+    // Once >= 30 minutes have elapsed, switching to a healthy account proceeds in 1 click without warning.
+    atomicWrite(path.join(store.STORE_DIR, 'switch-activity.json'), JSON.stringify({ agy: Date.now() - 31 * 60000 }));
+    confirmations.length = 0;
+    assert.equal((await invoke('use-profile', 'agy', 'C')).ok, true);
+    assert.equal(confirmations.length, 0);
+  } finally {
+    confirmationResponse = 0;
+    confirmations.length = 0;
+    keychain.restore();
+    native.readNativeToken = prevRead;
+    native.writeNativeToken = prevWrite;
+    native.sharedAntigravitySessions = prevSessions;
+    clients.runningClients = prevRunning;
+    agyAgent.nativeEnabled = prevNative;
+    agyAgent.switchSupport = prevSupport;
+    fs.rmSync(gemini, { recursive: true, force: true });
+    fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
+  }
 });
 
 test('actual quit lifecycle quits promptly during slow network lookup, but drains active writes/rotation commits, preserves drafts and rejects new writes', async () => {

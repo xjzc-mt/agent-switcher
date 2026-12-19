@@ -4,11 +4,11 @@
   <p><strong>中文</strong> · <a href="README.en.md">English</a> · <a href="https://xjzc-mt.github.io/agent-switcher/">产品主页</a></p>
   <p><strong>与 Agent 并肩，与伙伴同行，携手走向 AGI 之门。</strong></p>
   <p>
-    不管你手头攒了多个个人号与团队号，还是搭档、朋友临时借你一个 <strong>Codex</strong>、<strong>Antigravity</strong> 账号救急——<br />
+    不管你手头同时打理多个个人号、团队号与自备 API，还是冲刺关头伙伴临时授权支援一个 <strong>Codex</strong>、<strong>Antigravity</strong> 环境救急——<br />
     放进同一个桌面窗口：谁还有余量一眼看清，点一下顺手切换，既不打断心流，也不误覆盖原有主号。
   </p>
   <p>
-    <a href="docs/release-0.1.9.md"><img src="https://img.shields.io/badge/release-0.1.9-4F46E5?style=flat-square" alt="0.1.9 release" /></a>
+    <a href="docs/release-0.1.10.md"><img src="https://img.shields.io/badge/release-0.1.10-4F46E5?style=flat-square" alt="0.1.10 release" /></a>
     <img src="https://img.shields.io/badge/desktop-macOS_%C2%B7_Windows_x64-172033?style=flat-square" alt="macOS Apple Silicon, macOS Intel, Windows x64" />
     <img src="https://img.shields.io/badge/agents-Codex_%C2%B7_Antigravity-6366F1?style=flat-square" alt="Codex and Antigravity" />
     <img src="https://img.shields.io/badge/privacy-%E9%9B%B6%E8%87%AA%E5%BB%BA%E5%90%8E%E7%AB%AF_%C2%B7_AES--256--GCM-0D9488?style=flat-square" alt="零自建后端 · AES-256-GCM" />
@@ -19,7 +19,7 @@
     <a href="#界面速览">界面速览</a> ·
     <a href="#安全与支持范围">安全与支持范围</a> ·
     <a href="#快速安装">快速安装</a> ·
-    <a href="docs/release-0.1.9.md">0.1.9 版本说明</a> ·
+    <a href="docs/release-0.1.10.md">0.1.10 版本说明</a> ·
     <a href="#门后的彩蛋">✦ 门后彩蛋</a>
   </p>
 </div>
@@ -65,20 +65,20 @@
 - **零自建后端，透明可审**：无自建服务器、桌面端无统计 SDK 与遥测上报；官方登录仅放行 OpenAI 与 Google 官方域名，用户手动添加的 Codex API 零本地代理直写原生配置且仅在手动点击刷新/测速时验活查额，绝不后台轮询，也可直接从源码启动。
 - **本机强加密**：账号凭据使用 `AES-256-GCM` 加密。macOS 钥匙串或 Windows 当前用户的 DPAPI 保护主密钥，导出的 `.ags` 备份使用独立密码。
 - **不丢号、不越界**：未保存的当前登录在切换前会先弹窗提醒保护；只替换登录凭据，不动聊天记录与项目配置，也不会在后台自动切号。
-- **边界清楚**：放入他人账号须事先获持有人授权；本版仅限本机使用。详细机制见 [账号管理流程](docs/account-management.md) 与 [额度刷新](docs/refresh-behavior.md)。
+- **边界清楚**：放入协作凭据须事先获持有人授权并遵守对应平台服务条款（避免多人共用单人订阅或高频轮换规避限额）；本版仅限本机使用。详细机制见 [账号管理流程](docs/account-management.md) 与 [额度刷新](docs/refresh-behavior.md)。
 
 | 平台 | 状态 | 支持能力与使用条件 |
 | --- | :---: | --- |
 | **Codex** (`codex`) | ✅ 已支持 | 独立登录、`auth.json` 切换、`5h / 7d` 额度与 Credits，以及 **Codex API 直连管理**（原生配置零代理切换、主流官方与中转余额查询、本机吞吐/缓存/参考价值统计、可见模型勾选、手动验活与配置异常一键恢复；官方账号需 Codex CLI，Keychain-only 未适配） |
 | **Antigravity** (`agy`) | ✅ 已支持 | 仅装 Antigravity 2.x 桌面即可保存、导入和手动切换个人 Google 账号；查看模型组额度与独立浏览器登录需安装官方 `agy` 1.5.9+ CLI（企业认证暂未验证） |
 
-**0.1.9 跨平台状态**：macOS（Apple Silicon / Intel）与 Windows x64 均已通过安装、启动与自动化回归验证，覆盖多协议 API 余额探测、工作台手势交互与 Codex 用户配置恢复原子回滚；Windows 真机 API 实连与商店版冷启动、Mac 独立干净用户双真号往返待后续补验。
+**0.1.10 跨平台状态**：macOS（Apple Silicon / Intel）与 Windows x64 均已通过安装、启动与自动化回归验证，覆盖受限账号自动断路与错峰保护、macOS 小菜单悬浮顶卡与分组表头、以及全端异常提示收敛；Windows 真机 API 实连与商店版冷启动、Mac 独立干净用户双真号往返待后续补验。
 
 ---
 
 ## 快速安装
 
-已安装 `0.1.0` ~ `0.1.8` 的用户可直接在应用内 **「设置 → 应用与更新 → 立即安装并重启」** 一键升级（`0.1.5` 起自动拉取约 `600 KB` 增量包）。首次安装（或从早期 `1.0.x` 测试包无损切换至 `0.1.9`）推荐使用一行命令自动识别架构、核对签名清单并完成安装：
+已安装 `0.1.0` ~ `0.1.9` 的用户可直接在应用内 **「设置 → 应用与更新 → 立即安装并重启」** 一键升级（`0.1.5` 起自动拉取约 `600 KB` 增量包）。首次安装（或从早期 `1.0.x` 测试包无损切换至 `0.1.10`）推荐使用一行命令自动识别架构、核对签名清单并完成安装：
 
 ```bash
 # macOS（需 macOS 13+，自动识别 Apple Silicon / Intel 并安装至 /Applications）
@@ -90,15 +90,15 @@ curl -fsSL https://xjzc-mt.github.io/agent-switcher/install.sh | bash
 irm https://xjzc-mt.github.io/agent-switcher/install.ps1 | iex
 ```
 
-也可直接下载 `0.1.9` 安装包：
-[macOS · Apple Silicon（DMG）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.9/AgentSwitcher-0.1.9-arm64.dmg) · [macOS · Intel（DMG）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.9/AgentSwitcher-0.1.9-x64.dmg) · [Windows · x64（EXE）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.9/AgentSwitcher-Setup-0.1.9-x64.exe)
+也可直接下载 `0.1.10` 安装包：
+[macOS · Apple Silicon（DMG）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.10/AgentSwitcher-0.1.10-arm64.dmg) · [macOS · Intel（DMG）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.10/AgentSwitcher-0.1.10-x64.dmg) · [Windows · x64（EXE）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.10/AgentSwitcher-Setup-0.1.10-x64.exe)
 
 - **macOS** 打开 DMG，将 AGS 拖入「应用程序」。切换前先结束官方客户端中的任务，确认后 AGS 会退出并重开原先运行的桌面客户端。使用 Antigravity 时，请先关闭共用登录的 `agy` 或 IDE 会话。
 - **Windows** 运行 EXE 安装。切换前请先结束共用登录的 CLI 或 IDE 会话；若 Codex 或 Antigravity 桌面正在运行，确认后 AGS 会关闭并在切换完成后按原方式重开。
 
 ```bash
 shasum -a 256 AgentSwitcher-*.dmg   # macOS。将结果与同版 SHA256SUMS 对照。
-# Windows PowerShell: Get-FileHash .\AgentSwitcher-Setup-0.1.9-x64.exe
+# Windows PowerShell: Get-FileHash .\AgentSwitcher-Setup-0.1.10-x64.exe
 ```
 
 > [!IMPORTANT]

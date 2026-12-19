@@ -8,7 +8,7 @@ import { ParsedBackup, emptyCredentialBackup, appendCredentialEntry, installBack
 import { profileNameError, profileNameKey, profileDir, withStoreLock, writeProfileMeta } from './store';
 import { parseCredentialDocument } from './credential-document';
 const { parseRefreshTokenInput, isStructuredPaste, INVALID_HINT } = require('../renderer/token-import.js') as {
-  parseRefreshTokenInput: (raw: string) => {
+  parseRefreshTokenInput: (raw: string, options?: { relayTabVisible?: boolean }) => {
     tokens: Array<{ label?: string; email?: string; fromEmail?: boolean; token: string; platform: 'codex' | 'agy'; sourceIndex: number }>;
     errors: Array<{ sourceIndex: number; error: string }>;
   } | null;
@@ -189,7 +189,7 @@ export async function importRefreshTokens(text: unknown, id: string, profile?: s
   const agent = resolveAgent(id);
   if (typeof text !== 'string' || Buffer.byteLength(text) > 256 * 1024) throw new Error('请输入有效的登录 Token');
   if (id !== 'codex' && id !== 'agy') throw new Error('此平台暂不支持 Token 导入');
-  const parsed = parseRefreshTokenInput(text);
+  const parsed = parseRefreshTokenInput(text, { relayTabVisible: id === 'codex' && !profile });
   if (!parsed || (!parsed.tokens.length && !parsed.errors.length)) {
     throw new Error(isStructuredPaste(text) ? '凭据 JSON 语法不完整或分隔方式无法识别，请检查括号、引号及对象之间的内容' : INVALID_HINT);
   }
@@ -206,6 +206,7 @@ export async function importRefreshTokens(text: unknown, id: string, profile?: s
     skipped: [] as ImportResult['skipped'], warnings: [] as string[], failed: [...parsed.errors] };
   const seen = new Set<string>();
   const authFile = agent.authFiles[0];
+  let cliExchanges = 0;
   // Check that the pool can accept an official replacement before sending a one-use renewal.
   assertCredentialWriteReady(path.join(profileDir(agent.id, 'backup-' + Date.now()), authFile));
   for (const { label, email, fromEmail, token, platform, sourceIndex } of parsed.tokens) {
@@ -235,6 +236,10 @@ export async function importRefreshTokens(text: unknown, id: string, profile?: s
           if (!liveCopies) throw new Error('无法核对本机登录。请先退出 Codex 客户端或导入完整凭据。');
           throw new Error('此 Token 正由客户端使用。请先退出客户端，或导入完整凭据。');
         }
+        if (cliExchanges > 0) {
+          await new Promise(resolve => setTimeout(resolve, 800 + Math.floor(Math.random() * 701)));
+        }
+        cliExchanges++;
         directory = createTemporaryCredentials(id === 'agy' ? 'agy-quota' : 'quota');
         const file = id === 'agy' ? cliTokenPath(directory) : path.join(directory, 'auth.json');
         await withStoreLock(async () => markTemporaryCredentialsPending(directory!, 'import:' + id, token));

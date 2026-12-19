@@ -10,7 +10,7 @@ module.exports = suite(
     const context=selector=>run(`document.querySelector(${JSON.stringify(selector)}).dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,button:2}))`);
     const close=()=>run(`{const d=document.querySelector('dialog[open]');d.querySelector('[data-close-dialog]').click();d.dismissAccountDialog();}`);
 
-    const setIntervals=async(live,spare)=>{
+    const setIntervals=async(live,spare,shortChoice='keep')=>{
       await run(`selectTab('codex')`);
       if (await run(`!refreshPopoverOpen`)) await run(`$('btnRefreshClock').click()`);
       assert.equal(await run(`!$('refreshPopover').hidden`),true);
@@ -25,7 +25,12 @@ module.exports = suite(
       }
       await run(`document.body.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}))`);
       assert.equal(await run(`$('refreshPopover').hidden`),true);
-      await until(`settings.liveRefreshInterval==='${live}'&&settings.spareRefreshInterval==='${spare}'`);
+      if (await run(`!!document.querySelector('dialog[data-short-refresh-dialog][open]')`)) {
+        await run(`document.querySelector('dialog[data-short-refresh-dialog] [data-short-refresh="${shortChoice}"]').click()`);
+      }
+      if (shortChoice !== 'cancel') {
+        await until(`settings.liveRefreshInterval==='${live}'&&settings.spareRefreshInterval==='${spare}'`);
+      }
     };
     await load();await idle();
     assert.equal(await run(`$('refreshClockSummary').textContent`),'手动');
@@ -33,7 +38,7 @@ module.exports = suite(
     assert.deepEqual(await run(`[
       $('refresh-live-input').value, $('refresh-live-switch').getAttribute('aria-checked'),
       $('refresh-spare-input').value, $('refresh-spare-switch').getAttribute('aria-checked'),
-    ]`), ['1', 'false', '5', 'false'], 'First-time manual default pre-fills 1m and 5m while keeping both switches off');
+    ]`), ['30', 'false', '30', 'false'], 'First-time manual default pre-fills 30m and 30m while keeping both switches off');
     await run(`$('btnRefreshClock').click()`);
     await run(`selectTab('settings')`);
     assert.equal(await run(`document.querySelectorAll('[name="liveRefreshInterval"],[name="spareRefreshInterval"]').length`),0,'Refresh frequency controls moved from settings to workbench popover');
@@ -51,8 +56,39 @@ module.exports = suite(
     const beforeManualAll=(await calls()).length;
     await run(`document.querySelector('#btnRefresh').click()`);await idle();
     assert.equal((await calls()).length-beforeManualAll,4,'Manual mode keeps the explicit full refresh available');
+    // Setting live or spare < 30m triggers compact 2-button dialog without initial button focus halo; real mouseDown+mouseUp at center must not ghost-dismiss it, and editing/confirming pauses auto-refresh.
+    await setIntervals('30m','30m');
+    await run(`window.refreshTestApi.expireAll();loadStatus()`);
+    const beforeOperateCalls=(await calls()).length;
+    await run(`$('btnRefreshClock').click()`);
+    await run(`{const inp=$('refresh-live-input');inp.focus();inp.value='15';inp.dispatchEvent(new Event('input',{bubbles:true}));inp.blur();}`);
+    window.webContents.send('quota-open','codex');
+    await pause(80);
+    assert.equal((await calls()).length,beforeOperateCalls,'Editing inside refresh popover must neither save prematurely nor allow background auto-refresh');
+    // Real mouseDown + mouseUp right where the centered confirm button renders must NOT ghost-click the newly opened dialog.
+    window.webContents.sendInputEvent({type:'mouseDown',x:590,y:405,button:'left',clickCount:1});
+    window.webContents.sendInputEvent({type:'mouseUp',x:590,y:405,button:'left',clickCount:1});
+    await pause(60);
+    assert.equal(await run(`!!document.querySelector('dialog[data-short-refresh-dialog][open]')`),true,'Trailing mouseUp from closing the popover must not swallow the confirmation dialog');
+    assert.match(await run(`document.querySelector('dialog[data-short-refresh-dialog]').textContent`),/当前使用每 15 分钟自动刷新/);
+    assert.equal((await calls()).length,beforeOperateCalls,'Open confirmation dialog must also hold off background auto-refresh');
+    await run(`document.querySelector('dialog[data-short-refresh-dialog] [data-short-refresh="cancel"]').click()`);
+    assert.equal(await run(`settings.liveRefreshInterval`),'30m');
+    await run(`refreshAll(true)`);await idle();
     await setIntervals('5m','30m');
     assert.equal(await run(`$('refreshClockSummary').textContent`),'5m/30m');
+    await setIntervals('5m','10m','cancel');
+    assert.equal(await run(`settings.spareRefreshInterval`),'30m');
+    assert.equal(await run(`$('refreshClockSummary').textContent`),'5m/30m');
+    // Pressing Enter inside the input submits & triggers < 30m confirmation; modifying an existing < 30m (e.g. 12m -> 15m) also confirms.
+    await run(`$('btnRefreshClock').click()`);
+    await run(`{const inp=$('refresh-spare-input');inp.focus();inp.value='12';inp.dispatchEvent(new Event('input',{bubbles:true}));inp.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));}`);
+    assert.equal(await run(`$('refreshPopover').hidden`),true);
+    assert.deepEqual(await run(`(()=>{const d=document.querySelector('dialog[data-short-refresh-dialog][open]'),bs=[...d.querySelectorAll('button')].map(b=>b.getBoundingClientRect().width);return [!!d,document.activeElement===d,getComputedStyle(d).outlineStyle,bs.length,Math.abs(bs[0]-bs[1])<1];})()`),[true,true,'none',2,true]);
+    await run(`document.querySelector('dialog[data-short-refresh-dialog] [data-short-refresh="keep"]').click()`);
+    await until(`settings.spareRefreshInterval==='12m'`);
+    await setIntervals('5m','15m','cancel');
+    assert.equal(await run(`settings.spareRefreshInterval`),'12m');
     await setIntervals('390m','manual');
     assert.equal(await run(`$('refreshClockSummary').textContent`),'主6.5h');
     await setIntervals('manual','300m');
@@ -155,6 +191,8 @@ module.exports = suite(
     await run(`window.refreshTestApi.expireAll();loadStatus()`);
     await run(`window.refreshTestApi.blockAll();void refreshAll(false)`);await pause(30);
     assert.equal((await calls()).length,beforeBatch+3,'Only three accounts may query while their results are pending');
+    assert.equal(await run(`document.querySelector('#refreshLabel').textContent`),'刷新中 0/4','Automatic batch refresh must display completed/total progress');
+    assert.equal(await run(`document.querySelector('#btnRefresh').disabled`),false,'Automatic batch refresh keeps manual upgrade clickable');
     const queued = await run(`[...refreshQueue.jobs.values()].find(job=>job.state==='queued').payload.profile`);
     await context(`[data-profile="${queued}"].account-card`);
     assert.equal(await run(`document.querySelector('dialog [data-refresh-account]').disabled`),false);
@@ -209,6 +247,7 @@ module.exports = suite(
     await idle();
     assert.deepEqual((await calls()).slice(beforeDeferred),[{method:'refresh',id:'agy',name:'Google A',force:true}]);
     const detailNote=await run(`document.querySelector('dialog .detail-status-note').innerText`);
+    assert.equal(antigravityRenewalHint,'等待 Antigravity 更新登录状态，请稍后刷新');
     assert.equal(detailNote,antigravityRenewalHint);
     assert.ok(!(await run(`document.querySelector('.active-session-card').innerText`)).includes(detailNote));
     assert.equal(await run(`document.querySelector('#toastBox').textContent`),detailNote);
@@ -222,6 +261,14 @@ module.exports = suite(
     assert.notEqual(await run(`document.querySelector('dialog .detail-status-note')?.innerText`),antigravityRenewalHint);
     assert.match(await run(`document.querySelector('#toastBox').textContent`),/账号额度已刷新/);
     await close();
+    // Batch refresh & card empty states distinguish client-renewal, sources-unknown, and ordinary unverified authoritatively.
+    await run(`window.refreshTestApi.deferNext(${JSON.stringify(antigravityRenewalHint)},'client-renewal');refreshAll(true,'agy','manual')`);await idle();
+    assert.match(await run(`document.querySelector('#toastBox').textContent`),/1 个未取得新额度（等待 Antigravity 更新登录状态，请稍后刷新）/);
+    assert.deepEqual(await run(`[
+      quotaCells({available:true,state:'unverified'},'agy'),
+      quotaCells({available:true,state:'unverified',unverifiedReason:'client-renewal',extra:${JSON.stringify(antigravityRenewalHint)}},'agy'),
+      quotaCells({available:true,state:'unverified',unverifiedReason:'sources-unknown',extra:'无法确认全部来源'},'agy'),
+    ].map(h=>{const d=document.createElement('div');d.innerHTML=h;return d.textContent.trim();})`),['尚未查询','待客户端续期','来源待确认']);
 
     const activeCalls={method:'refresh',id:'codex',name:'个人主力',force:false};
     const beforeCandidate=(await calls()).length;
@@ -250,11 +297,14 @@ module.exports = suite(
     }
     await setIntervals('manual','30m');
     await run(`for(const name of ['候选甲','候选乙','凭据失效']) window.accountTestApi.alias('工作账号',name);
-      window.loginTestApi.expire('凭据失效');window.refreshTestApi.ageSnapshots();loadStatus()`);
+      window.loginTestApi.expire('凭据失效');window.refreshTestApi.ageSnapshots(600000);loadStatus()`);
     const front = await run(`sortedProfiles(agentsData[0]).filter(p=>p.name!=='凭据失效').slice(0,4).map(p=>p.name)`);
     const beforeOpen=(await calls()).length;
+    window.webContents.send('quota-open','codex');await pause(120);
+    assert.equal((await calls()).length,beforeOpen,'Opening must not prematurely query 10m-old spares when spare interval is 30m');
+    await run(`window.refreshTestApi.ageSnapshots(2100000);loadStatus()`);
     window.webContents.send('quota-open','codex');await until(`window.testApi.calls().filter(c=>c.method==='refresh').length===${beforeOpen+4}`);await idle();
-    assert.deepEqual((await calls()).slice(beforeOpen).map(c=>c.name),front,'Opening refreshes only the four leading eligible spares with the current account in manual mode');
+    assert.deepEqual((await calls()).slice(beforeOpen).map(c=>c.name),front,'Opening refreshes only the four leading overdue spares with the current account in manual mode');
     await run(`resumeQuotaRefresh('codex')`);await idle();
     assert.equal((await calls()).length,beforeOpen+4,'Recent checks occupy their existing Top-4 slots without refilling from further down the list');
   },

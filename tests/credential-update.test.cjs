@@ -209,6 +209,10 @@ test('running live client defers live sync on active replacement while updating 
     snapshot: { state: 'expired', authExpired: true, available: true },
   });
   expired('spare-card', 'WS-SPARE', 'rt-spare-old');
+  await assert.rejects(
+    backup.previewCredentialUpdate(Buffer.from(JSON.stringify({ OPENAI_API_KEY: 'sk-proj-syntheticApiKey1234567890' })), 'codex', 'spare-card'),
+    /不能用于更新登录凭据.*Codex → \+ 添加 → API/,
+  );
 
   const prevClients = clients.runningClients;
   try {
@@ -216,7 +220,7 @@ test('running live client defers live sync on active replacement while updating 
     // Active card update while Codex is running: updates pool, warns to switch, never touches live auth.json.
     const upd = await backup.previewCredentialUpdate(liveNew, 'codex', 'active-live');
     const res = await backup.installCredentialUpdate(upd.parsed, upd.target);
-    assert.match(res.warning || '', /账号池凭据已更新.*切换/);
+    assert.match(res.warning || '', /新凭据已保存.*切换到此账号/);
     assert.deepEqual(readCredentialFile(file('active-live')), liveNew);
     assert.deepEqual(readCredentialFile(path.join(agent.homeDir, 'auth.json')), liveOld);
     assert.equal(accounts.dashboard()[0].active, undefined);

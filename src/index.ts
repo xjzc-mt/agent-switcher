@@ -57,11 +57,12 @@ program
   .option('--discard-current', 'Switch without saving an unmanaged current account')
   .option('--restore-config', 'Restore user Codex provider settings before switching')
   .option('--allow-file-storage', 'Allow Antigravity to use its two private OAuth files and retire its previous system credential for a long login')
+  .option('--allow-restricted', 'Allow switching into an account currently flagged with 403/402 access or subscription restrictions')
   .addHelpText('after', `\n  Example: ags use codex work\n           ags use agy  personal`)
   .action(async (agentId: string, profileName: string, options) => {
     if (options.saveCurrent && options.discardCurrent) throw new Error('只能选择一种当前账号处理方式');
     await runUse(resolveAgent(agentId), profileName, { saveUnmanaged: options.saveCurrent ? true : options.discardCurrent ? false : undefined,
-      restoreConfig: !!options.restoreConfig, allowFileMigration: !!options.allowFileStorage });
+      restoreConfig: !!options.restoreConfig, allowFileMigration: !!options.allowFileStorage, allowRestricted: !!options.allowRestricted });
   });
 
 // ── list ──────────────────────────────────────────────────────────────────────

@@ -138,7 +138,9 @@ test('missing template never emits a partial catalog and a manual provider can b
   await assert.rejects(accounts.saveCurrentRelay('stale'));
   const savedProfile = await accounts.saveCurrentRelay(rev);
   await accounts.renameAccount(agent, savedProfile.profile, 'External');
-  await use('Official');
+  const switchedOfficial = await use('Official');
+  assert.deepEqual(switchedOfficial.warnings, []);
+  assert.match(switchedOfficial.notes?.[0] || '', /已更新本地凭据/);
   assert.equal(fs.readFileSync(live('config.toml'),'utf8'),custom);
   await add({ starred_models:['custom'] });
   await use('Alpha');
@@ -300,7 +302,7 @@ experimental_bearer_token="${draft.api_key}"
 `);
   const before = allFiles();
   const result = await accounts.editRelayAccount('Alpha',{revision:snapshot('Alpha').relay.revision,starred_models:['team']});
-  assert.match(result.warning,/尚未同步/);
+  assert.match(result.warning,/仍在使用旧登录.*应用新凭据/);
   assert.equal(result.notice,undefined);
   assert.deepEqual(saved('Alpha').starred_models,['team']);
   assert.deepEqual(allFiles(),before);
@@ -648,6 +650,7 @@ test('bounded probe rejects redirects, oversized replies, timeouts and distingui
       assert.equal(req.url,'/'+route+'/responses');
       posts++;
       if (route==='405') return res.writeHead(302,{location:sink}).end();
+      if (route==='both404') return res.writeHead(404).end();
       return res.writeHead(422).end();
     }
     if (route==='302') return res.writeHead(302,{location:sink}).end();
@@ -659,14 +662,15 @@ test('bounded probe rejects redirects, oversized replies, timeouts and distingui
       inFlight--;
       return res.end(JSON.stringify({data:[{id:'x'},' ',{id:'x'},'a'.repeat(121),...Array.from({length:220},(_,i)=>'id-'+i)]}));
     }
+    if (route==='both404') return res.writeHead(404).end();
     res.writeHead(Number(route)).end('fixture error');
   });
   const probe = route => relay.probeCodexRelay(url+'/'+route,draft.api_key);
-  for (const [code,expected] of [[302,'地址异常'],[403,'密钥无效'],[429,'接口限流'],[503,'服务异常'],['large','服务异常'],[405,'地址异常']]) {
+  for (const [code,expected] of [[302,'地址异常'],[401,'密钥无效'],[402,'余额不足'],[403,'访问被拒'],[418,'请求异常'],[429,'接口限流'],[503,'服务异常'],['large','服务异常'],[405,'地址异常'],['both404','地址异常']]) {
     assert.equal((await probe(code)).probeError,expected);
   }
   assert.equal((await probe(404)).ok,true);
-  assert.equal(posts,2);
+  assert.equal(posts,3);
   assert.equal(redirects,0);
   const results = await Promise.all(Array.from({length:9},()=>probe('models')));
   assert.equal(peak,4);
@@ -968,7 +972,7 @@ test('profile changes invalidate consent and malformed active profile alone gets
   const preview=await accounts.previewTraySwitch(agent,'Official');
   assert.ok(preview.state.recovery);
   fs.writeFileSync(file,'broken = [');
-  assert.throws(preview.recheck,/更新/);
+  assert.throws(preview.recheck,/已变化/);
   await assert.rejects(accounts.useAccount(agent,'Official',{restoreConfig:true,expectedCurrentRevision:preview.state.currentRevision}),/变化/);
   await accounts.useAccount(agent,'Official',{restoreConfig:true});
   assert.equal(fs.readFileSync(file+'.bak','utf8'),'broken = [');

@@ -88,6 +88,7 @@ rl.on('line',line=>{
  if(msg.method!=='authenticate')return;
  if(mode==='lost-auth-reply')process.exit(19);
  if(mode==='invalid')return send({id:msg.id,error:{message:'invalid_grant'}});
+ if(mode==='acp-restricted')return send({id:msg.id,error:{code:403,message:'PERMISSION_DENIED: Your access to Antigravity has been temporarily suspended due to violating the Terms of Service'}});
  if(mode==='unchanged-usage-failure')return send({id:msg.id,result:{}});
  if(mode==='access-plan')return send({id:msg.id,result:{_meta:{antigravity:{tier:{name:'Google AI Ultra',id:'g1-ultra-tier'}}}}});
  if(fs.existsSync(file)&&mode!=='login-after-authenticate') {
@@ -642,4 +643,35 @@ test('read-only ACP plan query omits refresh tokens, strips overrides and cleans
   assert.equal(plan, 'Google AI Ultra 20×');
   assert.equal(made.mock.callCount(), 1);
   assert.equal(fs.existsSync(made.mock.calls[0].result), false);
+});
+
+test('403 PERMISSION_DENIED and ToS suspensions mark accessRestricted without escalating renewal or misclassifying HTML proxy 403', { skip: process.platform !== 'darwin' }, async t => {
+  const validCred = Buffer.from(JSON.stringify({
+    auth_method: 'consumer', id_token_email: 'tos@example.test',
+    token: { access_token: 'fixture-bearer', refresh_token: 'fixture-rt', expiry: new Date(Date.now() + 3600_000).toISOString() },
+  }));
+  const shared = t.mock.method(cli, 'querySharedUsage', () => assert.fail('403 restriction must not escalate to shared renewal'));
+  for (const reason of [
+    '403 PERMISSION_DENIED: Gemini has been disabled in this account for violation of Terms of Service',
+    'Your access to Antigravity has been temporarily suspended due to violating the Terms of Service',
+  ]) {
+    fs.writeFileSync(behaviorFile, 'usage-error-' + reason);
+    const { status } = await agent.queryCredential(validCred, { allowRefresh: false, withSharedRenewal: work => work() });
+    assert.equal(status.state, 'error');
+    assert.equal(status.accessRestricted, true);
+    assert.ok(!status.authExpired);
+    assert.match(status.extra, /访问受限（403）/);
+  }
+  assert.equal(shared.mock.callCount(), 0);
+
+  fs.writeFileSync(behaviorFile, 'usage-error-403 Forbidden <html><body>corporate proxy access denied</body></html>');
+  const proxyErr = await agent.queryCredential(validCred, { allowRefresh: false });
+  assert.equal(proxyErr.status.state, 'error');
+  assert.equal(proxyErr.status.accessRestricted, undefined);
+
+  fs.writeFileSync(behaviorFile, 'acp-restricted');
+  const isolated = await agent.queryCredential(validCred, { allowRefresh: true });
+  assert.equal(isolated.status.state, 'error');
+  assert.equal(isolated.status.accessRestricted, true);
+  assert.equal(isolated.status.authExpired, false);
 });

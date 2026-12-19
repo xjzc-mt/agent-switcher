@@ -15,7 +15,7 @@ import { readRegularFile, replacePrivateFile } from './private-files';
 import { runningClients } from './clients';
 import { logoutSupport, assertLogoutReady, clearClientCredentials } from './client-logout';
 import { discardSupersededQuota, PendingQuotaConflict, ConsumedCodexRotation, recordCodexQuotaOutput, createTemporaryCredentials, releaseTemporaryCredentials, removeTemporaryCredentials } from './temporary-credentials';
-import { MIN_REFRESH_INTERVAL_MS, manualRefreshCooldownMs, refreshPeriodMs, quotaRefreshTimes, spareQuotaActivity } from './quota-refresh';
+import { MIN_REFRESH_INTERVAL_MS, manualRefreshCooldownMs, refreshPeriodMs, quotaRefreshTimes, spareQuotaActivity, isAccessRestricted } from './quota-refresh';
 import { readRefreshIntervals } from './settings';
 import { credentialState, credentialStateFromFiles, credentialOrder, snapshotForCredentials, CredentialChangedError, QuotaBearerRejected, LiveWriteDeferred } from './credential-state';
 import { assertCredentialWriteReady, withCredentialWriteScope } from './credential-vault';
@@ -365,6 +365,47 @@ function inspectSwitchTarget(agent: BaseAgent, name: string, expectedCurrentRevi
   });
 }
 
+const SWITCH_ACTIVITY_FILE = path.join(STORE_DIR, 'switch-activity.json');
+export const FREQUENT_SWITCH_WINDOW_MS = 30 * 60 * 1000;
+
+export function targetAccessRestriction(agent: BaseAgent, name: string, targetRevision?: string): '访问受限' | '订阅受限' | undefined {
+  if (!profileExists(agent.id, name)) return undefined;
+  const rev = targetRevision ?? (() => {
+    try { return credentialState(agent, profileDir(agent.id, name)).revision; } catch { return undefined; }
+  })();
+  const snap = snapshotForCredentials(readProfileMeta(agent.id, name).snapshot, rev);
+  if (!isAccessRestricted(snap)) return undefined;
+  return agent.id === 'agy' ? '访问受限' : '订阅受限';
+}
+
+export function frequentSwitchMinutes(agent: BaseAgent, now = Date.now()): number | undefined {
+  if (agent.id !== 'agy') return undefined;
+  try {
+    const raw = readRegularFile(SWITCH_ACTIVITY_FILE);
+    if (!raw) return undefined;
+    const data = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+    const last = data?.[agent.id];
+    if (typeof last !== 'number' || !Number.isFinite(last)) return undefined;
+    const elapsed = now - last;
+    if (elapsed >= 0 && elapsed < FREQUENT_SWITCH_WINDOW_MS) return Math.floor(elapsed / 60000);
+  } catch { /* Non-blocking guardrail metadata. */ }
+  return undefined;
+}
+
+function recordSwitchActivity(agentId: string, now = Date.now()): void {
+  if (agentId !== 'agy') return;
+  try {
+    let current: Record<string, number> = {};
+    const raw = readRegularFile(SWITCH_ACTIVITY_FILE);
+    if (raw) {
+      const parsed = JSON.parse(raw.toString('utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) current = parsed as Record<string, number>;
+    }
+    current[agentId] = now;
+    replacePrivateFile(SWITCH_ACTIVITY_FILE, JSON.stringify(current));
+  } catch { /* Never fail a completed credential switch on activity timestamp recording. */ }
+}
+
 /** Observe switch consent without applying quota recovery, updating aliases or selecting a profile. */
 export async function previewTraySwitch(agent: BaseAgent, name: string) {
   const assertStableNames = () => {
@@ -372,6 +413,7 @@ export async function previewTraySwitch(agent: BaseAgent, name: string) {
   };
   assertStableNames();
   const dir = profileDir(agent.id, name), identity = agent.identity(dir)?.id;
+  const observedAt = Date.now();
   const observe = () => withNativeReadSnapshot(() => {
     assertStableNames();
     const currentRevision = clientSwitchRevision(agent);
@@ -381,9 +423,20 @@ export async function previewTraySwitch(agent: BaseAgent, name: string) {
     const prepared = interrupted ? undefined : inspectSwitchTarget(agent, name, undefined, true);
     const target = prepared?.target ?? agent.credentials(dir);
     const targetRevision = credentialStateFromFiles(agent.id, Object.entries(target)).revision;
-    const alreadySelected = !!agent.sharedQuotaLogin && prepared?.alreadySelected === true;
+    const liveLogin = interrupted ? undefined : agent.readSwitchableCredentials();
+    const liveIdentity = !liveLogin || liveLogin.corrupted ? undefined : agent.identityFromBytes(liveLogin.files[agent.authFiles[0]]);
+    const liveRevision = !liveLogin || liveLogin.corrupted ? undefined : credentialStateFromFiles(agent.id, Object.entries(liveLogin.files)).revision;
+    const targetIdentity = agent.identity(dir, target);
+    const alreadySelected = (!!agent.sharedQuotaLogin && prepared?.alreadySelected === true) ||
+      (!interrupted && !liveLogin?.corrupted && !liveIdentity?.id.startsWith('relay:') && isSameIdentity(liveIdentity, targetIdentity) && !agent.sharedQuotaLogin);
+    const applying = !interrupted && !!liveRevision && readProfileMeta(agent.id, name).pendingLiveRevision === liveRevision && isSameIdentity(liveIdentity, targetIdentity);
     const migration = !interrupted && !alreadySelected && agent.needsFileMigration?.(target[agent.authFiles[0]]) === true;
-    return { currentRevision, targetRevision, interrupted, unsaved, migration, alreadySelected, recovery: agent.configRecovery?.() };
+    const restricted = !interrupted && !alreadySelected && !applying ? targetAccessRestriction(agent, name, targetRevision) : undefined;
+    const frequentMinutes = !interrupted && !alreadySelected && !applying ? frequentSwitchMinutes(agent, observedAt) : undefined;
+    return {
+      currentRevision, targetRevision, interrupted, unsaved, migration, alreadySelected, recovery: agent.configRecovery?.(),
+      ...(restricted && { restricted }), ...(frequentMinutes !== undefined && { frequentMinutes }),
+    };
   });
   // A live quota writer can leave a temporarily incomplete recovery file. Wait for its identity lock.
   const state = await withStoreLock(async () => {
@@ -650,7 +703,7 @@ export function switchBackupNotice(agent: BaseAgent, name: string) {
   return notes.length ? { detail: notes.join('\n'), saveByDefault } : undefined;
 }
 
-export async function useAccount(agent: BaseAgent, name: string, options: { restoreConfig?: boolean; saveUnmanaged?: boolean; expectedCurrentRevision?: string; allowFileMigration?: boolean; expectedBackupNotice?: ReturnType<typeof switchBackupNotice>; recheckConfirmation?: () => void } = {}) {
+export async function useAccount(agent: BaseAgent, name: string, options: { restoreConfig?: boolean; saveUnmanaged?: boolean; expectedCurrentRevision?: string; allowFileMigration?: boolean; allowRestricted?: boolean; expectedBackupNotice?: ReturnType<typeof switchBackupNotice>; recheckConfirmation?: () => void } = {}) {
   return withProfileCredentialLocks([{ agent, profile: name }, { agent }], async lockedIds => {
     const unsupported = agent.switchSupport();
     if (unsupported) throw new Error(unsupported);
@@ -706,6 +759,10 @@ export async function useAccount(agent: BaseAgent, name: string, options: { rest
     if (clientSwitchRevision(agent) !== initialSwitchRev) throw new CredentialChangedError();
     const expectedTargetRevision = syncedAuxiliary.has(name) ? syncedAuxiliary.get(name) : targetRevision;
     if (!alreadySelected && credentialState(agent, target).revision !== expectedTargetRevision) throw new CredentialChangedError();
+    if (!alreadySelected && !acceptingUpdate && !options.allowRestricted) {
+      const restricted = targetAccessRestriction(agent, name, expectedTargetRevision);
+      if (restricted) throw new Error(`「${name}」当前${restricted}，建议确认恢复后再切换（CLI 仍要切换请加 --allow-restricted）`);
+    }
     if (alreadySelected && !acceptingUpdate) {
       const order = poolCopyOrder(agent, agent.readCredentials(target), agent.readCredentials());
       if (order === 'unknown') throw new Error('当前登录与账号池凭据版本不同，无法确认新旧，已取消覆盖');
@@ -734,6 +791,7 @@ export async function useAccount(agent: BaseAgent, name: string, options: { rest
       }
       clearLiveCache(agent.id);
       clearPendingLiveRevision(agent, name, result.warnings);
+      if (!alreadySelected && !acceptingUpdate) recordSwitchActivity(agent.id);
       try { journal.finish?.(); }
       catch { result.warnings.push('账号已切换，下次切换时将核对并清理恢复记录'); }
       return result;
@@ -1027,7 +1085,7 @@ export async function replaceAccountCredentialsLocked(
   const hasPlan = Boolean(originalSnapshot?.plan || originalSnapshot?.quota?.plan);
   const snapshot: StatusResult = {
     ...originalSnapshot, available: true, account: incoming.email || meta.email,
-    state: 'unverified', authExpired: false, extra: undefined, checkedAt: undefined,
+    state: 'unverified', authExpired: false, accessRestricted: undefined, unverifiedReason: undefined, extra: undefined, checkedAt: undefined,
     refreshFailures: undefined, creditActivity: undefined, spareActivity: undefined,
     ...(newRevision !== current.revision && hasPlan ? { planUnconfirmed: true } : {}),
     credentialRevision: newRevision, authFailure: undefined,
@@ -1090,7 +1148,7 @@ export async function replaceAccountCredentialsLocked(
   return { result: { ok: true, agent: agent.id, profile: target.profile, warning }, rollback };
 }
 
-const pendingClientSync = '账号池凭据已更新，客户端登录尚未同步。请切换到此账号以应用新凭据。';
+const pendingClientSync = '新凭据已保存，客户端当前仍在使用旧登录；请点击「应用新凭据」或切换到此账号使其生效。';
 async function applyVerifiedLiveCredential(agent: BaseAgent, files: CredentialFiles, expected?: string, profile?: string) {
   if (!expected || credentialState(agent).revision !== expected) return pendingClientSync;
   if (agent.writeRenewedCredentials) await agent.writeRenewedCredentials(files, expected);
@@ -1154,7 +1212,7 @@ export async function addRelayAccount(input: RelayInput, expectedLive?: string) 
 
 function savedRelay(profile: string) {
   const auth = readRelay(codexAgent.credentials(profileDir('codex', profile))['auth.json']);
-  if (!auth) throw new CredentialChangedError();
+  if (!auth) throw new Error('未找到该 API 配置，请刷新后重试');
   return auth;
 }
 
@@ -1675,11 +1733,15 @@ function refreshQuota(agent: BaseAgent, requested: string, name: string | undefi
         }
         const waiting = query.waitingForClient && !snapshot.recoveryReadOnly && sharesLogin !== 'unknown';
         if (query.waitingForClient && snapshot.recoveryReadOnly) {
-          query.status = { ...query.status, state: 'error', authFailure: 'quota-recovery-required', extra: new PendingQuotaConflict().message };
-        } else if (query.waitingForClient && sharesLogin === 'unknown') query.status.extra = nativeSourcesUnknown;
+          query.status = { ...query.status, state: 'error', unverifiedReason: undefined, authFailure: 'quota-recovery-required', extra: new PendingQuotaConflict().message };
+        } else if (query.waitingForClient && sharesLogin === 'unknown') {
+          query.status = { ...query.status, unverifiedReason: 'sources-unknown', extra: nativeSourcesUnknown };
+        } else if (waiting) {
+          query.status = { ...query.status, unverifiedReason: 'client-renewal' };
+        }
         if (waiting) resultDiagnostic('waiting', cached?.fetchedAt);
-        if (snapshot.separateLogin && (waiting || query.status.extra?.includes('客户端正在运行'))) {
-          query.status.extra = '当前登录与保存的凭据版本不同，已保留两份凭据；请在官方客户端续期后刷新额度';
+        if (snapshot.separateLogin && (waiting || query.status.unverifiedReason === 'client-renewal')) {
+          query.status = { ...query.status, unverifiedReason: 'client-renewal', extra: '当前登录与保存的凭据版本不同，已保留两份凭据；请在官方客户端更新登录状态后刷新额度' };
         }
         try {
           const nextRefreshToken = extractRefreshToken(query.rotated ?? null);
@@ -1715,7 +1777,7 @@ function refreshQuota(agent: BaseAgent, requested: string, name: string | undefi
                   const meta = readProfileMeta(agent.id, profile);
                   writeProfileMeta(agent.id, profile, { ...meta, pendingLiveRevision: revision });
                   return recordRefresh(agent, savedDir, profile, false, identity, identity, revision, cached,
-                    { ...status, state: 'unverified', extra: error.message }, persistedFreshRotation);
+                    { ...status, state: 'unverified', unverifiedReason: 'pending-apply', extra: error.message }, persistedFreshRotation);
                 }
                 status = { ...query.status, credentialRevision: credentialStateFromFiles(agent.id, [[file, query.rotated]]).revision };
               } else status = agent.commitQuery(dir, revision, { ...query, temporaryDirectory: undefined });
@@ -1742,6 +1804,9 @@ function refreshQuota(agent: BaseAgent, requested: string, name: string | undefi
           // Retry once only for a newer generation of the originally requested account.
           if (!(error instanceof CredentialChangedError) || attempt || !identity ||
               identityAt(dir)?.id !== identity.id || revisionAt(dir) === revision) {
+            if (error instanceof CredentialChangedError && error.message === '当前凭据状态已变化，请重试') {
+              error.message = '查询期间登录凭据已更新，请重试';
+            }
             if (query.temporaryDirectory && fs.existsSync(query.temporaryDirectory) && error instanceof Error && !error.message.includes(query.temporaryDirectory)) {
               error.message = appendRecoveryNotice(error.message, [query.temporaryDirectory]);
             }
@@ -1757,6 +1822,9 @@ function refreshQuota(agent: BaseAgent, requested: string, name: string | undefi
         }
       }
     } catch (error) {
+      if (error instanceof CredentialChangedError && error.message === '当前凭据状态已变化，请重试') {
+        error.message = '查询期间登录凭据已更新，请重试';
+      }
       if (supersededEntries.length && error instanceof Error) {
         error.message = appendRecoveryNotice(error.message, supersededEntries.map(entry => entry.dir));
       }
@@ -1785,7 +1853,11 @@ async function recordRefresh(
   observedRevision?: () => string | undefined,
 ) {
   if (status.state === 'error' || status.state === 'expired' || status.state === 'unverified') {
-    status = { ...status, ...reportedQuotaHistory(cached) };
+    const keepRestricted = (status.state === 'error' || (status.state === 'unverified' && !status.quota)) &&
+      !status.authExpired && !status.authFailure && isAccessRestricted(cached);
+    const extra = keepRestricted && !isAccessRestricted(status) && status.extra
+      ? `${status.extra}（尚未确认限制解除，仍暂停自动刷新）` : status.extra;
+    status = { ...status, ...(keepRestricted ? { accessRestricted: true, extra } : {}), ...reportedQuotaHistory(cached) };
   }
   const paidAt = agent.id === 'codex' ? latestPaidAt(cached, status) : undefined;
   if (paidAt && paidAt !== status.paidAt) status = { ...status, paidAt };

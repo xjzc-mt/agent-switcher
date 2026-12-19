@@ -2,12 +2,12 @@ import { app, BrowserWindow, ipcMain, dialog, Tray, Menu, nativeImage, clipboard
 import path from 'path';
 import fs from 'fs';
 import { pathToFileURL } from 'url';
-import { saveCurrentRelay, addRelayAccount, editRelayAccount, probeRelayDraft, ALL_AGENTS, resolveAgent, dashboard, saveAccount, useAccount, prepareSwitchTarget, previewTraySwitch, removeAccount, previewRemoveAccount, switchBackupNotice, clientSwitchRevision, setCriticalCommitTracker, renameAccount, setAccountSubscription, refreshAccount, prepareLogin, loginStatus, cancelLogin, RemovalPreview } from './accounts';
+import { saveCurrentRelay, addRelayAccount, editRelayAccount, probeRelayDraft, ALL_AGENTS, resolveAgent, dashboard, saveAccount, useAccount, prepareSwitchTarget, previewTraySwitch, removeAccount, previewRemoveAccount, switchBackupNotice, clientSwitchRevision, targetAccessRestriction, frequentSwitchMinutes, setCriticalCommitTracker, renameAccount, setAccountSubscription, refreshAccount, prepareLogin, loginStatus, cancelLogin, RemovalPreview } from './accounts';
 import { antigravityLogin } from './antigravity-login';
 import { antigravityCliGuide } from './antigravity-cli';
 import { antigravityAgent } from './agents/antigravity';
 import { withDashboardNativeSnapshot, withNativeReadSnapshot } from './antigravity-native';
-import { readProfileMeta, withStoreLock } from './store';
+import { profileDir, readProfileMeta, withStoreLock } from './store';
 import { credentialState } from './credential-state';
 import { codexLogin } from './codex-login';
 import { runningClients, quitClients, openClients } from './clients';
@@ -357,6 +357,12 @@ const accountOperations = new Set([
   'export-profiles', 'import-refresh-tokens', 'commit-import', 'commit-credential-update', 'launch-login',
   'save-settings', 'restart-client', 'add-relay', 'edit-relay', 'save-current-relay',
 ]);
+function formatClientError(message: string): string {
+  return message
+    .replace(/\s*请使用 --restore-config 确认恢复配置。?/, ' 请重新确认并恢复默认配置。')
+    .replace(/（CLI[^）]*--[a-z-]+[^）]*）/g, '')
+    .trim();
+}
 function handle(channel: string, callback: (...args: any[]) => unknown) {
   ipcMain.handle(channel, async (event, ...args) => {
     if (event.senderFrame?.url !== pathToFileURL(rendererFile).href) throw new Error('非法调用来源');
@@ -380,7 +386,7 @@ function handle(channel: string, callback: (...args: any[]) => unknown) {
         default: return await execute();
       }
     }
-    catch (error) { return { ok: false, error: (error as Error).message }; }
+    catch (error) { return { ok: false, error: formatClientError((error as Error).message) }; }
   });
 }
 if (process.platform === 'darwin') {
@@ -566,9 +572,13 @@ handle('use-profile', async (id: string, name: string, source?: string, decision
     for (;;) {
       const { state, recheck } = await previewTraySwitch(agent, name);
       const clients = state.alreadySelected ? [] : await runningClients(id, { failClosed: native });
-      const { interrupted, unsaved, migration, recovery } = state;
-      if (interrupted || unsaved || migration || recovery || clients.length) {
-        const risks = { clients: [...new Set([...clients, ...closed])].sort(), unsaved, migration, interrupted, ...(recovery && { recovery }) };
+      const { interrupted, unsaved, migration, recovery, restricted, frequentMinutes } = state;
+      if (interrupted || unsaved || migration || recovery || restricted || frequentMinutes !== undefined || clients.length) {
+        const risks = {
+          clients: [...new Set([...clients, ...closed])].sort(), unsaved, migration, interrupted,
+          ...(recovery && { recovery }), ...(restricted && { restricted }),
+          ...(frequentMinutes !== undefined && { frequentMinutes }),
+        };
         const signature = JSON.stringify([id, name, state, risks]);
         if (!decision || !previous || previous.token !== decision.token || previous.signature !== signature ||
             (unsaved && typeof decision.saveUnmanaged !== 'boolean')) {
@@ -586,7 +596,7 @@ handle('use-profile', async (id: string, name: string, source?: string, decision
       }
       if (!interrupted) return useAccount(agent, name, {
         expectedCurrentRevision: state.currentRevision, expectedBackupNotice: unsaved, saveUnmanaged: unsaved ? decision?.saveUnmanaged : undefined,
-        allowFileMigration: migration, restoreConfig: !!recovery, recheckConfirmation: recheck,
+        allowFileMigration: migration, allowRestricted: true, restoreConfig: !!recovery, recheckConfirmation: recheck,
       });
       await recoverSwitch(recheck);
       if (agent.hasInterruptedSwitch?.()) throw new Error('上次切换的恢复尚未完成，请重新核对');
@@ -611,24 +621,36 @@ handle('use-profile', async (id: string, name: string, source?: string, decision
     if (agent.configRecovery?.()) {
       const { state, recheck } = await previewTraySwitch(agent, name);
       const clients = await runningClients(id, { failClosed: true });
-      const { unsaved, recovery } = state;
+      const { unsaved, recovery, restricted } = state;
       if (!recovery) throw new Error('配置已变化，请重新选择账号');
       const { response } = await confirmSwitch({
-        type: 'question', defaultId: 0, cancelId: 0,
+        type: restricted ? 'warning' : 'question', defaultId: 0, cancelId: 0,
         buttons: unsaved ? ['取消', '不保存，恢复并切换', '保存、恢复并切换'] : ['取消', '恢复并切换'],
         message: `恢复 Codex 配置并切换到「${name}」？`,
-        detail: [recovery, unsaved?.detail, clients.length && '请先结束当前任务。将退出 Codex，切换后重新打开。'].filter(Boolean).join('\n'),
+        detail: [
+          restricted && `该账号当前在官方侧处于${restricted}状态（一般不影响主账号其他服务），建议在官方端确认恢复后再切换。`,
+          recovery, unsaved?.detail, clients.length && '请先结束当前任务。将退出 Codex，切换后重新打开。',
+        ].filter(Boolean).join('\n'),
       });
       if (!response) return { canceled: true };
       recheck();
       if (clients.length) await closeForSwitch(clients);
-      return useAccount(agent, name, { restoreConfig: true, expectedCurrentRevision: state.currentRevision,
+      return useAccount(agent, name, { restoreConfig: true, allowRestricted: true, expectedCurrentRevision: state.currentRevision,
         expectedBackupNotice: unsaved, saveUnmanaged: unsaved ? response === 2 : undefined, recheckConfirmation: recheck });
     }
-    const { expectedCurrentRevision, notice, applying } = withNativeReadSnapshot(() => {
+    const { expectedCurrentRevision, notice, applying, restricted, frequentMinutes } = withNativeReadSnapshot(() => {
       const pending = readProfileMeta(agent.id, name).pendingLiveRevision;
-      return { expectedCurrentRevision: clientSwitchRevision(agent), notice: switchBackupNotice(agent, name),
-        applying: !!pending && pending === credentialState(agent).revision };
+      const isApplying = !!pending && pending === credentialState(agent).revision;
+      const currentLogin = agent.readSwitchableCredentials();
+      const liveId = currentLogin.corrupted ? undefined : agent.identityFromBytes(currentLogin.files[agent.authFiles[0]]);
+      const sameNonNative = !native && !currentLogin.corrupted && !liveId?.id.startsWith('relay:') &&
+        !!liveId && liveId.id === agent.identity(profileDir(agent.id, name))?.id;
+      const skipRiskPrompt = isApplying || sameNonNative;
+      return {
+        expectedCurrentRevision: clientSwitchRevision(agent), notice: switchBackupNotice(agent, name), applying: isApplying,
+        restricted: skipRiskPrompt ? undefined : targetAccessRestriction(agent, name),
+        frequentMinutes: skipRiskPrompt ? undefined : frequentSwitchMinutes(agent),
+      };
     });
     let saveUnmanaged: boolean | undefined;
     if (notice) {
@@ -643,21 +665,28 @@ handle('use-profile', async (id: string, name: string, source?: string, decision
     if (prepared?.alreadySelected) return { ok: true, files: [], warnings: prepared.warnings };
     const clients = await runningClients(id, { failClosed: native });
     const allowFileMigration = !!prepared && agent.needsFileMigration?.(prepared.target[agent.authFiles[0]]) === true;
-    if (clients.length || allowFileMigration) {
+    if (clients.length || allowFileMigration || restricted || frequentMinutes !== undefined) {
       const details = [];
+      if (restricted) details.push('该账号当前在官方侧处于受限状态（一般不影响主账号其他服务）；继续切入可能无法正常对话，建议在官方端确认恢复后再切换。');
+      if (frequentMinutes !== undefined) details.push('短时间频繁换号或在同一对话连续接力，较易触发官方风控限制；客户端重开后建议新开对话。');
       if (clients.length) details.push('请先完成或停止正在运行的任务。切换完成后会重新打开客户端。');
       if (allowFileMigration) details.push(process.platform === 'win32'
         ? '完整凭据将保存到 Antigravity 桌面和 CLI 的两个私有登录文件。两份文件核对成功后，AGS 才会移除 Windows 凭据管理器中该客户端原有的登录项。'
         : '完整凭据将保存到 Antigravity 桌面和 CLI 的两个本机认证文件（权限 0600）。两份文件核对成功后，AGS 才会移除该平台原有的个人登录钥匙串项。');
+      const actionLabel = clients.length ? (applying ? '退出并应用' : '退出并切换')
+        : allowFileMigration ? '使用文件并切换' : restricted ? '仍要切换' : '继续切换';
+      const message = restricted ? `「${name}」当前${restricted}，仍要切换？`
+        : frequentMinutes !== undefined
+          ? (frequentMinutes < 1 ? `刚刚已切换过账号，继续切换到「${name}」？` : `距上次切换仅 ${frequentMinutes} 分钟，继续切换到「${name}」？`)
+          : clients.length ? `需要退出 ${clients.join('、')} ${applying ? '以应用新凭据' : '才能切换账号'}` : '使用官方文件保存长凭据并切换账号？';
       const { response } = await confirmSwitch({
-        type: 'question', buttons: ['取消', clients.length ? (applying ? '退出并应用' : '退出并切换') : '使用文件并切换'], defaultId: 0, cancelId: 0,
-        message: clients.length ? `需要退出 ${clients.join('、')} ${applying ? '以应用新凭据' : '才能切换账号'}` : '使用官方文件保存长凭据并切换账号？',
-        detail: details.join('\n'),
+        type: restricted || frequentMinutes !== undefined ? 'warning' : 'question',
+        buttons: ['取消', actionLabel], defaultId: 0, cancelId: 0, message, detail: details.join('\n'),
       });
       if (response !== 1) return { canceled: true };
       if (clients.length) await closeForSwitch(clients);
     }
-    return useAccount(agent, name, { saveUnmanaged, expectedBackupNotice: notice, expectedCurrentRevision, allowFileMigration });
+    return useAccount(agent, name, { saveUnmanaged, expectedBackupNotice: notice, expectedCurrentRevision, allowFileMigration, allowRestricted: true });
   }
   let result;
   try { result = fromTray ? await switchFromTray() : await switchFromWindow(); }

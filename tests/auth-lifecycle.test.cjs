@@ -31,7 +31,7 @@ test('an email conflict backs off on both the dashboard and backend until regist
   const first = await accounts.refreshAccount(agent, name);
   assert.equal(first.state, 'error');
   assert.equal(queries, 0);
-  assert.equal(view().refreshAt, Date.now() + 120000);
+  assert.ok(view().refreshAt >= Date.now() + 120000 && view().refreshAt <= Date.now() + 138000);
   assert.equal(view().profiles.find(p => p.name === name).refreshAt, view().refreshAt);
   t.mock.timers.tick(2000);
   assert.equal((await accounts.refreshAccount(agent, name)).checkedAt, first.checkedAt);

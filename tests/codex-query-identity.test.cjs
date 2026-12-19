@@ -60,7 +60,7 @@ test('only rejection of a real renewal expires the Codex login', async t => {
     assert.deepEqual(requests, scenario === 'quota-401' ? [0,3,2] : [0,force ? 3 : 1]);
     assert.equal(status.authExpired,expired); assert.equal(status.state,expired ? 'expired' : 'error');
     assert.equal(require('../renderer/account-policy.js').needsCredentialUpdate(status),expired || scenario === 'held');
-    if (expired) assert.equal(status.extra,'登录凭据已失效，请点击「更新凭据」重新登录');
+    if (expired) assert.equal(status.extra,'登录凭据已失效，请更新凭据重新登录');
     if (scenario === 'held') assert.equal(status.authFailure,'authentication-rejected');
   }
 });
@@ -153,6 +153,7 @@ test('Windows file login honors effective storage and keeps unidentified live cr
   fs.writeFileSync(userConfig,'cli_auth_credentials_store="file');
   assert.equal(agent.switchSupport(),undefined);
   assert.match(agent.configRecovery(),/TOML/);
+  assert.match(agent.management().notice,/切换.*恢复官方配置/);
   fs.writeFileSync(userConfig,'cli_auth_credentials_store="keyring"');
   const bytes = signed('windows-unchanged'), file = path.join(agent.homeDir,'auth.json'), saved = profile('windows-backup');
   atomicWrite(file,bytes); atomicWrite(saved,bytes);

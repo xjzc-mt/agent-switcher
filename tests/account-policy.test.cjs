@@ -264,11 +264,68 @@ test('errorLabel derives four-character categories without misclassifying unknow
     ['官方接口请求过于频繁（429），无需重新登录', '接口限流'],
     ['Antigravity 暂时限制了额度查询，请稍后重试', '接口限流'],
     ['Antigravity 额度服务暂不可用，请稍后重试', '服务暂忙'],
+    ['官方服务暂不可用（HTTP 503），无需重新登录，请稍后刷新重试', '服务暂忙'],
+    ['官方返回访问受限（403），已暂停自动刷新；请在官方客户端确认状态或申诉，恢复后手动刷新', '访问受限'],
     ['账号暂无可用订阅或工作区受限，请在网页端确认订阅状态或重新登录', '订阅受限'],
+    ['账号暂无可用订阅或工作区受限，已暂停自动刷新；请在网页端确认恢复后在详情中单独刷新或重新登录', '订阅受限'],
     ['Codex 凭据与登记身份或工作区冲突，已保留原凭据', '身份冲突'],
     ['额度查询未完成（RPC -32603），多为网络或服务瞬断，请稍后刷新重试', '查询失败'],
     [undefined, '查询失败'],
   ]) {
     assert.equal(policy.errorLabel({ state: 'error', extra }), expected, String(extra));
   }
+  assert.equal(policy.isAccessRestricted({ state: 'error', accessRestricted: true }), true);
+  assert.equal(policy.errorLabel({ state: 'error', accessRestricted: true, extra: '网络连接异常（尚未确认限制解除）' }, 'agy'), '访问受限');
+  assert.equal(policy.errorLabel({ state: 'error', accessRestricted: true, extra: '网络连接异常（尚未确认限制解除）' }, 'codex'), '订阅受限');
+  assert.equal(policy.isAccessRestricted({ state: 'error', extra: '官方返回访问受限（403）' }), true);
+  assert.equal(policy.isAccessRestricted({ state: 'error', extra: '账号暂无可用订阅或工作区受限' }), true);
+  assert.equal(policy.isAccessRestricted({ state: 'error', extra: '官方接口请求过于频繁（429）' }), false);
+  assert.equal(policy.unverifiedLabel({ state: 'unverified', extra: '含续期字样的其他文本' }), '');
+  assert.equal(policy.unverifiedLabel({ state: 'unverified', unverifiedReason: 'client-renewal' }), '待客户端续期');
+  assert.equal(policy.unverifiedLabel({ state: 'unverified', unverifiedReason: 'sources-unknown' }), '来源待确认');
+  assert.equal(policy.unverifiedLabel({ state: 'unverified', unverifiedReason: 'pending-apply' }), '待应用新凭据');
+});
+
+test('AccountRefreshQueue dispatches the first job and detail jobs immediately while staggering consecutive batch jobs', async () => {
+  const AccountRefreshQueue = require('../renderer/refresh-queue.js');
+  const starts = [];
+  const queue = new AccountRefreshQueue({
+    concurrency: 3,
+    staggerMs: job => (job.automatic ? 90 : 40),
+    run: async payload => {
+      starts.push({ key: payload.profile, at: Date.now() });
+      await new Promise(resolve => setTimeout(resolve, 15));
+      return { state: 'ok' };
+    },
+  });
+  const t0 = Date.now();
+  const p1 = queue.request('k1', { id: 'codex', profile: 'A', source: 'manual' }, { force: true, automatic: false });
+  const p2 = queue.request('k2', { id: 'codex', profile: 'B', source: 'manual' }, { force: true, automatic: false });
+  const p3 = queue.request('k3', { id: 'codex', profile: 'C', source: 'detail' }, { force: true, priority: 4, automatic: false });
+  await Promise.all([p1, p2, p3]);
+  const byKey = Object.fromEntries(starts.map(s => [s.key, s.at - t0]));
+  assert.ok(byKey.C < 25, `detail refresh should bypass stagger (${byKey.C}ms)`);
+  assert.ok(byKey.A < 25, `first batch dispatch should start immediately (${byKey.A}ms)`);
+  assert.ok(byKey.B >= 32, `second batch dispatch should stagger by ~40ms (${byKey.B}ms)`);
+
+  // Local cache reuse rolls back stagger, while drained automatic jobs keep spacing without blocking manual requests.
+  const events = [];
+  const q2 = new AccountRefreshQueue({
+    concurrency: 3,
+    staggerMs: job => (job.automatic ? 120 : 30),
+    run: async payload => {
+      events.push({ key: payload.profile, at: Date.now() });
+      return payload.cached ? { state: 'ok', reusedCache: true } : { state: 'ok' };
+    },
+  });
+  const base = Date.now();
+  await Promise.all([
+    q2.request('c1', { id: 'codex', profile: 'Cached', cached: true, source: 'automatic' }, { automatic: true }),
+    q2.request('c2', { id: 'codex', profile: 'Auto1', source: 'automatic' }, { automatic: true }),
+  ]);
+  assert.ok(events[1].at - base < 30, 'Cache-hit job must release stagger immediately for the next real query');
+  await q2.request('c3', { id: 'codex', profile: 'ManualFast', source: 'manual' }, { force: true, automatic: false });
+  assert.ok(events[2].at - events[1].at < 40, 'Manual request must not wait behind a long automatic stagger window');
+  await q2.request('c4', { id: 'codex', profile: 'Auto2', source: 'automatic' }, { automatic: true });
+  assert.ok(events[3].at - events[1].at >= 100, 'Automatic job after queue drain still respects the automatic stagger gap');
 });

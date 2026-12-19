@@ -4,7 +4,7 @@ import { profileDir } from '../store';
 import { credentialState, credentialStateFromFiles, CredentialChangedError } from '../credential-state';
 import { releaseTemporaryCredentials } from '../temporary-credentials';
 
-export interface SaveResult { ok: boolean; files: string[]; warnings: string[] }
+export interface SaveResult { ok: boolean; files: string[]; warnings: string[]; notes?: string[] }
 export type UseResult = SaveResult;
 export interface QuotaWindow { usedPercent: number; windowMins?: number; resetsAt?: number }
 export interface ResetCredit {
@@ -40,6 +40,8 @@ export interface StatusResult {
   creditActivity?: { lastDecreaseAt: string; previousBalance: string; currentBalance: string };
   credentialRevision?: string;
   planUnconfirmed?: boolean;
+  accessRestricted?: boolean;
+  unverifiedReason?: 'client-renewal' | 'sources-unknown' | 'pending-apply';
   authFailure?: 'refresh-revoked' | 'refresh-reused' | 'refresh-expired' | 'refresh-invalid' | 'authentication-rejected' | 'account-unavailable' | 'quota-recovery-required';
 }
 export interface Identity { id: string; email?: string }
@@ -110,7 +112,7 @@ export abstract class BaseAgent {
   queryCredential?(original: Buffer | null, options?: QueryOptions): Promise<CredentialQuery>;
   // The caller holds the store lock; adapters own file/Keychain writes.
   commitQuery(dir: string, revision: string | undefined, query: CredentialQuery): StatusResult {
-    if (credentialState(this, dir).revision !== revision) throw new CredentialChangedError();
+    if (credentialState(this, dir).revision !== revision) throw new CredentialChangedError('查询期间登录凭据已更新，请重试');
     if (query.rotated) {
       const file = this.authFiles[0];
       this.writeCredentials(dir, { [file]: query.rotated });
@@ -217,8 +219,8 @@ export abstract class BaseAgent {
     options.journal?.beginWrite?.(credentialStateFromFiles(this.id, Object.entries(files)).revision);
     const detail = write();
     options.journal?.markWriteCompleted?.();
-    const warnings = ['已更新本地凭据；已打开的终端会话需要重新启动。'];
-    if (detail) warnings.push(detail);
-    return { ok: true, files: Object.keys(files).filter(file => files[file]), warnings };
+    const notes = ['已更新本地凭据；已打开的终端会话需要重新启动。'];
+    if (detail) notes.push(detail);
+    return { ok: true, files: Object.keys(files).filter(file => files[file]), warnings: [], notes };
   }
 }

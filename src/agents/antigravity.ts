@@ -2,7 +2,7 @@ import { hasPendingAntigravitySwitch } from '../antigravity-switch-recovery';
 import { recoverAntigravityQuota } from '../antigravity-quota-recovery';
 import { agentMetadata } from './metadata';
 import os from 'os';
-import { matchesQuotaIdentity, queryAccessTokenPlan, queryAccessTokenUsage, queryIsolatedUsage, querySharedUsage, AntigravityAccessRejected, AntigravityLoginRequired, antigravityCliGuide, antigravityCliStatus, resolveAntigravityCli, warmAntigravityCliStatus } from '../antigravity-cli';
+import { matchesQuotaIdentity, queryAccessTokenPlan, queryAccessTokenUsage, queryIsolatedUsage, querySharedUsage, AntigravityAccessRejected, AntigravityAccessRestricted, AntigravityLoginRequired, antigravityCliGuide, antigravityCliStatus, resolveAntigravityCli, warmAntigravityCliStatus } from '../antigravity-cli';
 import { runningClients } from '../clients';
 import { windowsAntigravityVersion } from '../windows-desktop';
 import { hasWindowsAntigravityCredential } from '../antigravity-windows';
@@ -33,7 +33,7 @@ interface TokenPayload {
 
 export { LiveWriteDeferred as DeferredNativeRenewal } from '../credential-state';
 
-export const antigravityRenewalHint = 'Antigravity 更新登录状态后，额度会自动刷新。';
+export const antigravityRenewalHint = '等待 Antigravity 更新登录状态，请稍后刷新';
 
 export type AntigravityRuntime = 'legacy' | 'unified' | 'unknown';
 /** A known desktop generation takes precedence over a CLI or credentials left by another version. */
@@ -253,11 +253,13 @@ export class AntigravityAgent extends BaseAgent {
     if (snapshot?.state === 'unverified' && snapshot.extra) {
       const extra = snapshot.extra;
       const oldHint = [
+        'Antigravity 更新登录状态后，额度会自动刷新。',
         '本次额度未更新。可以继续使用 Antigravity。客户端更新登录信息后，AGS 会在下次刷新时重新查询额度。',
         'Antigravity 客户端正在运行，暂时没有可用于只读查询的有效访问令牌；客户端续期或关闭后可重试',
         '额度暂未更新。可等 Antigravity 自动续期，或保存工作后按 ⌘Q 退出 Antigravity。如有正在使用该账号的 agy 终端或 Antigravity IDE 会话，也请结束。30 秒后再刷新额度。',
       ].find(hint => extra.startsWith(hint));
-      if (oldHint) return { ...snapshot, extra: antigravityRenewalHint + extra.slice(oldHint.length) };
+      if (oldHint) return { ...snapshot, unverifiedReason: snapshot.unverifiedReason ?? 'client-renewal', extra: antigravityRenewalHint + extra.slice(oldHint.length) };
+      if (extra.startsWith(antigravityRenewalHint) && !snapshot.unverifiedReason) return { ...snapshot, unverifiedReason: 'client-renewal' };
     }
     return snapshot;
   }
@@ -325,7 +327,10 @@ export class AntigravityAgent extends BaseAgent {
       const status = (error?: Error): CredentialQuery => ({
         waitingForClient: !error,
         status: { available: true, account: identity.email, credentialRevision,
-          state: error ? 'error' : 'unverified', extra: error?.message ?? antigravityRenewalHint },
+          state: error ? 'error' : 'unverified',
+          ...(error ? {} : { unverifiedReason: 'client-renewal' as const }),
+          ...(error instanceof AntigravityAccessRestricted ? { accessRestricted: true } : {}),
+          extra: error?.message ?? antigravityRenewalHint },
       });
       const readPlan = (current?: { accessToken: string; expiry?: string }) => options.includePlan && current
         ? queryAccessTokenPlan(identity.email, current.accessToken, current.expiry).then(
@@ -394,8 +399,9 @@ export class AntigravityAgent extends BaseAgent {
       status = { ...quotaFromUsage(result.data || {}, email), plan: result.plan, planCheckedAt: new Date().toISOString() };
     } catch (error) {
       const expired = error instanceof AntigravityLoginRequired;
+      const restricted = error instanceof AntigravityAccessRestricted;
       status = { available: true, account: identity.email, state: expired ? 'expired' : 'error',
-        authExpired: expired, extra: (error as Error).message };
+        authExpired: expired, ...(restricted ? { accessRestricted: true } : {}), extra: (error as Error).message };
     }
     return { status, rotated: original.equals(result.rotated) ? undefined : result.rotated, temporaryDirectory: result.temporaryDirectory };
   }

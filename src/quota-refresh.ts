@@ -6,8 +6,14 @@ export const MIN_REFRESH_INTERVAL_MS = 30000;
 export const MANUAL_RETRY_INTERVAL_MS = 2000;
 export type RefreshInterval = LiveRefreshInterval | SpareRefreshInterval;
 
+export function isAccessRestricted(status?: StatusResult): boolean {
+  return Boolean(status?.accessRestricted) ||
+    (status?.state === 'error' && /(?:访问受限|账号暂无可用订阅或工作区受限)/.test(status.extra || ''));
+}
+
 export function manualRefreshCooldownMs(status?: StatusResult): number {
   if ((status?.state === 'error' || status?.state === 'unverified') &&
+      !isAccessRestricted(status) &&
       !/429|请求过(?:于)?频繁|限制了额度查询/.test(status.extra || '')) {
     return MANUAL_RETRY_INTERVAL_MS;
   }
@@ -57,7 +63,7 @@ export function spareQuotaActivity(previous: StatusResult | undefined, current: 
 
 /** The timer, panel-open hint and query cache use the same identity and observation. */
 export function quotaRefreshTimes(status: StatusResult | undefined, interval: RefreshInterval, identity: string, spare: boolean, now = Date.now()) {
-  if (interval === 'manual' || (spare && status?.relay) || status?.available === false || ['expired', 'unsupported', 'signed-out'].includes(status?.state || '')) {
+  if (interval === 'manual' || (spare && status?.relay) || status?.available === false || isAccessRestricted(status) || ['expired', 'unsupported', 'signed-out'].includes(status?.state || '')) {
     return { refreshAt: Infinity, hotRefreshAt: Infinity };
   }
   const checked = Date.parse(status?.checkedAt || '');
@@ -66,30 +72,27 @@ export function quotaRefreshTimes(status: StatusResult | undefined, interval: Re
   const fraction = createHash('sha256').update(JSON.stringify([identity, checked])).digest().readUInt32BE(0) / 0xffffffff;
   const windows = [...quotaWindows(status).values()];
   const floor = checked + (period <= 60000 ? 52000 : MIN_REFRESH_INTERVAL_MS);
-  const exhausted = spare && (status.state === 'ok' || status.state === 'error')
-    ? windows.filter(w => w.usedPercent >= 100 && (w.resetsAt || 0) * 1000 > checked) : [];
-  const reset = Math.min(...exhausted.map(w => w.resetsAt! * 1000));
-  const wake = Number.isFinite(reset) ? Math.max(floor, reset + 8000 + Math.round(17000 * fraction)) : 0;
+  const exhausted = (status.state === 'ok' || status.state === 'error')
+    ? windows.filter(w => w.usedPercent >= 100 && (w.resetsAt || 0) > 0) : [];
+  const futureReset = Math.min(...exhausted.filter(w => w.resetsAt! * 1000 > checked).map(w => w.resetsAt! * 1000));
+  const wake = spare && Number.isFinite(futureReset) ? Math.max(floor, futureReset + 8000 + Math.round(17000 * fraction)) : 0;
+  const latestExhaustedReset = Math.max(0, ...exhausted.map(w => w.resetsAt! * 1000));
+  const afterReset = latestExhaustedReset ? latestExhaustedReset + 8000 + Math.round(17000 * fraction) : 0;
   if (status.state === 'error' || wake) {
     const backoff = [120000, 300000, 900000];
-    const retry = status.state === 'error' ? checked + Math.max(period, backoff[Math.min(Math.max((status.refreshFailures || 1) - 1, 0), 2)]) : 0;
+    const retryWait = status.state === 'error' ? Math.max(period, backoff[Math.min(Math.max((status.refreshFailures || 1) - 1, 0), 2)]) : 0;
+    const retry = retryWait ? checked + Math.round(retryWait * (1 + 0.15 * fraction)) : 0;
     const refreshAt = Math.max(retry, wake);
     return { refreshAt, hotRefreshAt: now < wake ? Infinity : refreshAt };
   }
   const activity = spare && status.state === 'ok' ? status.spareActivity : undefined;
   let base = period, ceiling = Infinity;
-  if (activity?.activeRounds) base = Math.min(period, Math.max(300000, period / 2));
-  else if (activity && activity.unchangedRounds >= 3) {
+  if (activity && !activity.activeRounds && activity.unchangedRounds >= 3) {
     ceiling = Math.max(period, 1800000);
     base = Math.min(ceiling, period * 2);
   }
   let refreshAt = checked + Math.min(ceiling, Math.round(base * (0.88 + 0.27 * fraction)));
-  for (const window of windows) {
-    const afterReset = (window.resetsAt || 0) * 1000 + 10000;
-    if (window.resetsAt && afterReset > checked) refreshAt = Math.min(refreshAt, afterReset);
-  }
+  if (afterReset > checked) refreshAt = Math.min(refreshAt, afterReset);
   refreshAt = Math.max(floor, refreshAt);
-  const lastSuccess = Date.parse(status.fetchedAt || '') || checked;
-  const hotRefreshAt = status.state === 'ok' ? Math.max(floor, lastSuccess + Math.min(period, 120000) + 1) : refreshAt;
-  return { refreshAt, hotRefreshAt };
+  return { refreshAt, hotRefreshAt: refreshAt };
 }

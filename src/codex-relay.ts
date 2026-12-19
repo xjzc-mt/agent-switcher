@@ -310,8 +310,13 @@ export async function probeCodexRelay(baseUrl: string, apiKey: string, probeOpts
     if (!ok || fallback) await response.body?.cancel();
     if (!ok) {
       if (status >= 300 && status < 400) return failure('地址异常', '接口返回重定向，请填写最终直达 API 地址');
-      if (status === 401 || status === 403) return failure('密钥无效', `接口拒绝了当前密钥（HTTP ${status}），请点击密钥旁编辑图标核对更新`);
-      return failure(status === 429 ? '接口限流' : status >= 500 ? '服务异常' : '连接失败');
+      if (status === 401) return failure('密钥无效', '接口拒绝了当前密钥（HTTP 401），请核对或更新 API Key');
+      if (status === 403) return failure('访问被拒', '接口拒绝访问（HTTP 403），请检查密钥权限、代理或上游限制');
+      if (status === 402) return failure('余额不足', '接口返回余额不足（HTTP 402），请充值或更换密钥');
+      if (status === 404 || status === 405) return failure('地址异常', `未找到可用接口（HTTP ${status}），请检查地址是否包含 /v1`);
+      if (status === 429) return failure('接口限流', '接口请求过于频繁（HTTP 429），请稍后重试');
+      if (status >= 500) return failure('服务异常', `上游服务暂不可用（HTTP ${status}），请稍后重试`);
+      return failure('请求异常', `接口返回异常响应（HTTP ${status}），请核对地址与配置`);
     }
     const html = /text\/html|application\/xhtml\+xml/i.test(response.headers.get('content-type') || '');
     const webPage = '接口返回了网页而非 JSON，请检查地址末尾是否漏填 /v1';

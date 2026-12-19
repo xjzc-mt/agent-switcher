@@ -28,7 +28,13 @@ function relaySpeed(r, narrow = false) {
   const rate = narrow ? (r.throughputTight || r.throughputCompact) : r.throughputCompact;
   const text = narrow && r.probeError === '连接超时' ? '超时' : r.probeError || rate;
   const tone = r.probeError ? 'error relay-failed' : r.tpsTone;
-  return element(narrow ? 'span' : 'b', (narrow ? 'chip relay-chip ' : '') + 'relay-' + tone, text);
+  return element(narrow ? 'span' : 'strong', (narrow ? 'chip relay-chip ' : 'amount ') + 'relay-' + tone, text);
+}
+
+function relayCell(label, note, valueNode) {
+  const cell = element('div', 'period');
+  cell.append(element('span', 'period-label', label), element('span', 'period-reset', note), valueNode);
+  return cell;
 }
 
 function fitPanel() {
@@ -47,28 +53,26 @@ function quotaView(slot) {
 function renderChoices(data) {
   const accounts = data?.alternates || [], hasQuota = !!data?.canRefresh;
   $('content').classList.toggle('no-quota', !hasQuota);
-  $('choiceHeading').hidden = choices.hidden = !accounts.length;
+  choices.hidden = !accounts.length;
   const runs = [];
-  for (let i = 0; i < accounts.length; i++) {
-    const account = accounts[i], title = account.group || account.plan || '其他';
-    const last = runs.at(-1);
-    if (last && last.title === title) { last.count++; last.free &&= !!account.free; }
-    else runs.push({ start: i, key: runs.length + ':' + title, title, count: 1, free: !!account.free, known: !!account.plan });
+  if (hasQuota) {
+    for (let i = 0; i < accounts.length; i++) {
+      const account = accounts[i], isRelay = !!account.relay, title = account.group || account.plan || '其他';
+      const last = runs.at(-1);
+      if (last && last.title === title && last.isRelay === isRelay) { last.count++; last.free &&= !!account.free; }
+      else runs.push({ start: i, key: runs.length + ':' + title, title, count: 1, free: !!account.free, isRelay });
+    }
   }
-  const showGroups = hasQuota && runs.length > 1;
-  const singlePlan = hasQuota && runs.length === 1 && runs[0].known ? ' · ' + runs[0].title : '';
-  const pureRelay = accounts.length && accounts.every(a => a.relay);
   const anyRelayBalance = accounts.some(a => a.relay?.hasBalance);
-  $('choiceHeading').children[1].textContent = pureRelay ? '吞吐' : '5h';
-  $('choiceHeading').children[2].textContent = pureRelay ? (anyRelayBalance ? '余额' : '缓存') : '7d';
-  $('choiceCount').textContent = `点选切换${singlePlan} (${accounts.length})`;
   $('add').hidden = !data || !!data.total;
   $('add').disabled = !!snapshot.switching;
-  $('empty').hidden = !data?.total || !!accounts.length;
+  const empty = $('empty');
+  empty.hidden = !data?.total || !!accounts.length;
+  if (!empty.hidden) empty.textContent = data?.switchUnsupported ? '当前配置暂不支持切换' : '暂无可切换备用项，请在主窗口更新凭据';
   const rows = new Map([...choices.querySelectorAll('.alternative')].map(row => [row.accountName, row]));
   const headers = new Map([...choices.querySelectorAll('.plan-group')].map(el => [el.dataset.groupKey, el]));
   const focused = document.activeElement, scroll = choices.scrollTop;
-  const runStarts = showGroups ? new Map(runs.map(run => [run.start, run])) : null;
+  const runStarts = hasQuota ? new Map(runs.map(run => [run.start, run])) : null;
   let cursor = 0;
   const place = node => {
     if (choices.children[cursor] !== node) choices.insertBefore(node, choices.children[cursor] || null);
@@ -85,8 +89,13 @@ function renderChoices(data) {
       }
       headers.delete(run.key);
       head.toggleAttribute('data-free', run.free);
-      head.replaceChildren(element('span', 'plan-group-name', run.title), element('span', 'plan-group-count', String(run.count)));
-      if (account.relay) head.append(element('span', 'relay-col', '吞吐'), element('span', 'relay-col', anyRelayBalance ? '余额' : '缓存'));
+      const cols = run.isRelay ? ['吞吐', anyRelayBalance ? '余额' : '缓存'] : ['5h', '7d'];
+      head.replaceChildren(
+        element('span', 'plan-group-name', run.title),
+        element('span', 'plan-group-count', String(run.count)),
+        element('span', 'group-col', cols[0]),
+        element('span', 'group-col', cols[1]),
+      );
       place(head);
     }
     let row = rows.get(account.name);
@@ -178,36 +187,54 @@ function renderHome(content, data) {
   const slots = account?.windows.map(quotaView) || [];
   if (account) {
     const identity = element('div', 'identity');
+    if (account.expired || account.relay?.probeError) identity.dataset.state = 'expired';
+    else if (account.errorLabel) identity.dataset.state = 'error';
     const name = element('strong', 'nickname', account.label);
     name.title = account.label;
     identity.append(name);
-    if (account.plan) identity.append(element('span', 'plan', account.weeklyPro ? 'PRO' : account.plan));
+    if (account.plan) identity.append(element('span', account.relay ? 'plan plan-api' : 'plan', account.weeklyPro ? 'PRO' : account.plan));
     if (account.expiry) {
       const exp = element('span', 'expiry', account.expiry.text);
       exp.dataset.expiry = account.expiry.level;
       identity.append(exp);
     }
-    if (slots.length && (account.errorLabel || account.cached || slots.some(w => w.invalidated))) identity.append(element('span', 'cached', account.errorLabel || '上次记录'));
+    if (account.expired) {
+      const tag = element('span', 'cached is-expired', '凭据失效');
+      if (account.errorDetail) tag.title = account.errorDetail;
+      identity.append(tag);
+    } else if (slots.length && (account.errorLabel || account.cached || slots.some(w => w.invalidated))) {
+      const tag = element('span', 'cached', account.errorLabel || '上次记录');
+      if (account.errorDetail) tag.title = account.errorDetail;
+      identity.append(tag);
+    }
+    if (account.relay) {
+      const r = account.relay;
+      if (r.probeError || r.latencyMs) {
+        const lat = element('span', r.probeError ? 'tray-latency relay-error' : 'tray-latency note', r.probeError || r.latencyMs + 'ms');
+        if (r.probeError && r.detail && !r.detail.includes('@')) lat.title = r.detail;
+        identity.append(lat);
+      }
+    }
+    if (data.unmanaged) {
+      const save = element('button', 'save-inline', '保存');
+      save.onclick = () => dispatch('save');
+      identity.append(save);
+    }
     content.append(identity);
     if (account.relay) {
       const r = account.relay;
-      if (r.probeError || r.latencyMs) identity.append(element('span',r.probeError ? 'tray-latency relay-error' : 'tray-latency note',r.probeError || r.latencyMs + 'ms'));
-      const values = element('div','relay-values');
-      values.title = relayTitle(account);
+      const quotas = element('div', 'quotas relay-quotas');
+      quotas.title = relayTitle(account);
       if (r.hasBalance) {
-        const bal = element('span','','余额 '), speed = element('span','','吞吐 ');
-        bal.append(element('b','relay-' + r.balanceTone,r.balanceText));
-        speed.append(relaySpeed(r));
-        values.append(bal,speed);
+        const balNote = r.totalTokens ? '已用 ' + r.used : (r.balanceCached ? '上次记录' : r.host);
+        const balVal = element('strong', 'amount relay-' + r.balanceTone, r.balanceCompact || r.balanceText);
+        quotas.append(relayCell('剩余余额', balNote, balVal), relayCell('吞吐速率', '缓存 ' + r.cache, relaySpeed(r)));
       } else {
-        const speed = element('span','','吞吐 '), cache = element('span','','缓存 ');
-        speed.append(relaySpeed(r));
-        cache.append(element('b','relay-' + r.cacheTone,r.cache));
-        values.append(speed,cache);
+        const speedNote = r.totalTokens ? (r.value === '—' ? '' : '约 ' + r.value) : r.host;
+        const cacheNote = r.totalTokens ? '已用 ' + r.used : '';
+        quotas.append(relayCell('吞吐速率', speedNote, relaySpeed(r)), relayCell('缓存命中', cacheNote, element('strong', 'amount relay-' + r.cacheTone, r.cache)));
       }
-      const usageSummary = r.totalTokens ? `已用 ${r.used}（入 ${r.input} · 出 ${r.output}）${r.value === '—' ? '' : ' · 约 ' + r.value}` : r.host;
-      const summary = r.hasBalance ? `缓存 ${r.cache} · ${r.totalTokens ? `已用 ${r.used}` : r.host}` : usageSummary;
-      content.append(values, element('div','relay-summary',summary));
+      content.append(quotas);
       return;
     }
   }
@@ -218,7 +245,11 @@ function renderHome(content, data) {
     return;
   }
   if (!slots.length) {
-    if (data.canRefresh) content.append(element('span', 'note', '暂无额度数据'));
+    if (data.canRefresh) {
+      const note = element('span', 'note', account.errorLabel || '暂无额度数据');
+      if (account.errorDetail) note.title = account.errorDetail;
+      content.append(note);
+    }
     return;
   }
   const quotas = element('div', slots.length > 2 ? 'quotas multiple' : 'quotas');
@@ -240,7 +271,7 @@ function renderHome(content, data) {
   updateResetTimes();
 }
 function updateResetTimes() {
-  for (const reset of document.querySelectorAll('.period-reset')) {
+  for (const reset of document.querySelectorAll('.period-reset[data-at]')) {
     const text = AccountPolicy.resetText(Number(reset.dataset.at), snapshot.countdown);
     reset.textContent = '↻ ' + text;
     reset.title = text === '—' ? '未提供重置时间' : '重置时间：' + text;
@@ -255,6 +286,8 @@ function renderSwitch() {
   $('switchName').textContent = '切换到 ' + label;
   $('switchName').title = label;
   $('switchDetail').textContent = busy ? '正在切换…' : message || [
+    confirmation.restricted && `该账号当前在官方侧${confirmation.restricted}（一般不影响主账号），建议确认恢复后再切换。`,
+    confirmation.frequentMinutes !== undefined && `距上次切换${confirmation.frequentMinutes < 1 ? '不足 1' : '仅 ' + confirmation.frequentMinutes} 分钟。频繁换号接力同一对话较易触发官方限制，重开后建议新开对话。`,
     confirmation.clients.length && `将退出 ${confirmation.clients.join('、')}，切换后重新打开。请先结束正在进行的任务。`,
     confirmation.interrupted && '将先核对上次中断的切换。',
     confirmation.recovery,
@@ -266,7 +299,7 @@ function renderSwitch() {
   $('skipSave').hidden = busy || !confirmation?.unsaved;
   $('skipSave').textContent = confirmation?.recovery ? '不保存并切换' : '直接切换';
   $('confirmSwitch').hidden = busy || !confirmation;
-  if (confirmation) $('confirmSwitch').textContent = confirmation.recovery ? (confirmation.unsaved ? '保存并切换' : '恢复并切换') : confirmation.unsaved ? '保存并切换' : confirmation.clients.length ? '退出并切换' : '确认切换';
+  if (confirmation) $('confirmSwitch').textContent = confirmation.recovery ? (confirmation.unsaved ? '保存并切换' : '恢复并切换') : confirmation.unsaved ? '保存并切换' : confirmation.clients.length ? '退出并切换' : confirmation.restricted ? '仍要切换' : '确认切换';
 }
 async function switchAccount(row, saveUnmanaged) {
   if (switching?.busy || (!row && !switching?.confirmation)) return;
@@ -287,7 +320,8 @@ async function switchAccount(row, saveUnmanaged) {
     return panel.close();
   }
   render();
-  $(draft.confirmation && draft.confirmation.unsaved?.saveByDefault !== false ? 'confirmSwitch' : 'cancelSwitch').focus();
+  const focusConfirm = draft.confirmation && !draft.confirmation.restricted && draft.confirmation.frequentMinutes === undefined && draft.confirmation.unsaved?.saveByDefault !== false;
+  $(focusConfirm ? 'confirmSwitch' : 'cancelSwitch').focus();
 }
 function cancelSwitch() {
   const name = switching?.name;
@@ -304,10 +338,10 @@ function render() {
     tab.tabIndex = agent === tab.id ? 0 : -1;
   }
   $('content').setAttribute('aria-labelledby', agent);
-  const restoreRecovery = document.activeElement.matches('#current .recovery');
+  const restoreAction = document.activeElement.matches('#current .recovery, #current .save-inline');
   current.replaceChildren();
   renderHome(current, data);
-  if (restoreRecovery) (current.querySelector('.recovery') || $(agent)).focus({ preventScroll:true });
+  if (restoreAction) (current.querySelector('.recovery, .save-inline') || $(agent)).focus({ preventScroll:true });
   renderChoices(data);
   renderSwitch();
   $('refresh').hidden = data?.canRefresh === false;

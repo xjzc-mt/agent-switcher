@@ -67,7 +67,7 @@
   const english = {
     'meta.title': 'AgentSwitcher · AGS — Multi-Account & Quota Manager for AI Coding Agents',
     'meta.desc':
-      'Manage personal, team, Codex API, and borrowed Codex & Antigravity accounts in one desktop window on macOS and Windows. Compare quotas, balances, and throughput at a glance and switch safely — zero backend, local AES-256-GCM encryption.',
+      'Manage personal accounts, team seats, Codex API keys, and teammate-authorized standby Codex & Antigravity environments in one desktop window on macOS and Windows. Compare quotas, balances, and throughput at a glance and switch safely — zero backend, local AES-256-GCM encryption.',
     'nav.workflows': 'Workflows',
     'nav.security': 'Security & Support',
     'nav.install': 'Install',
@@ -80,7 +80,7 @@
     'hero.compat': 'macOS 13+ & Windows x64 · Codex & Antigravity',
     'hero.title': 'See remaining AI agent quotas at a glance, switch in one click',
     'hero.lead':
-      'Stop logging in and out to guess which account still has room. Keep personal, team, Codex API, and teammate-shared Codex and Antigravity accounts in one desktop window — compare quotas, balances, and throughput clearly, marquee-select or drag to reorder groups, and switch without losing chat history or overwriting an unsaved login.',
+      'Stop logging in and out to guess which account still has room. Keep personal accounts, team seats, Codex API keys, and teammate-authorized standby Codex and Antigravity environments in one desktop window — compare quotas, balances, and throughput clearly, marquee-select or drag to reorder groups, and switch without losing chat history or overwriting an unsaved login.',
     'hero.dockHintMac': 'Auto-detects Apple Silicon / Intel, verifies the signed manifest, and enables silent updates',
     'hero.dockHintWin': 'Verifies the signed manifest, installs silently, and enables silent background updates',
     'hero.copyCmd': 'Copy install command',
@@ -120,7 +120,7 @@
     'w1.tab2': 'Antigravity Hierarchy',
     'w1.cap1': 'Tightly aligned single-row table built for comparing many accounts across 5h / 7d windows and reset timers.',
     'w1.cap2': 'Gemini and Claude / GPT quotas stay independent; rate limits or network blips show clear reasons and keep last values.',
-    'w2.pain': '"Adding another account or borrowing a teammate’s login — worried about knocking out your main session?"',
+    'w2.pain': '"Adding a work account or importing an authorized backup — worried about knocking out your main session?"',
     'w2.title': 'Add accounts without signing out, or drop files & tokens right in',
     'w2.desc':
       'Add accounts back-to-back via isolated official browser authorization while your current client stays logged in; for Codex, you can also store encrypted API endpoints in the API tab, pick visible models, and manually check connectivity and balance. Drop `.ags` backups or `.zip` / `.json` files anywhere in the main window, or paste one or many official Refresh Tokens to preview, rename, and deduplicate by identity.',
@@ -151,7 +151,7 @@
       'Unsaved active logins trigger a protection prompt before switching. Switching swaps login credentials only — never touching chat history, project settings, or switching accounts behind your back.',
     'security.p4Title': 'MIT open source & redacted diagnostics',
     'security.p4Desc':
-      'Only store accounts you own or have permission to use. Export redacted diagnostic reports from Settings when troubleshooting, or run straight from source to audit every line.',
+      'Only store credentials you own or have authorization to use under each platform’s Terms of Service. Export redacted diagnostic reports from Settings when troubleshooting, or run straight from source to audit every line.',
     'support.title': 'Supported platforms & requirements',
     'support.colPlatform': 'Platform',
     'support.colStatus': 'OS Support',

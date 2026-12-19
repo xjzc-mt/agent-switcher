@@ -102,13 +102,15 @@
     return false;
   }
 
-  function shortLivedTokenError(text) {
+  function shortLivedTokenError(text, options) {
     if (typeof text !== 'string' || !text) return '';
     if (/(?<![A-Za-z0-9_])ya29\.[A-Za-z0-9._~+/=-]{12,}/.test(text)) {
       return '检测到 Google 短期 Access Token（ya29... 约 1 小时即失效），无法持久登录或切换账号；请粘贴 1// 开头的 refresh_token 或完整凭据 JSON。';
     }
     if (/\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{16,}\b/.test(text)) {
-      return '检测到 API Key（sk-...），不支持订阅额度与多账号切换；请粘贴 OAuth 凭据 JSON 或 refresh_token。';
+      return options?.relayTabVisible
+        ? '检测到 API Key（sk-...），请切换到上方「API」标签页填写地址与密钥保存。'
+        : '检测到 API Key（sk-...），不能用于导入或更新登录凭据；如需接入 API，请前往「Codex → + 添加 → API」。';
     }
     if (/\b(?:v1\.)?eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/.test(text) || /["']?access[_-]?token["']?\s*[:=]/i.test(text)) {
       return '检测到短期 Access Token（无法持久保存或自动续期），请粘贴 refresh_token（Codex 为 rt_ / rt. / rt-，Antigravity 为 1//）或完整凭据 JSON。';
@@ -293,7 +295,7 @@
   const hasKnownTokenField = obj => isObj(obj) && ['access_token', 'accessToken', 'refresh_token', 'refreshToken', 'rt']
     .some(k => Object.prototype.hasOwnProperty.call(obj, k) && obj[k] != null && obj[k] !== '');
 
-  function inspectJsonValues(values, internal = false) {
+  function inspectJsonValues(values, internal = false, options) {
     const tokens = [], errors = [];
     let hasFull = false, duplicateError = '', idx = 0;
     const visit = (node, inheritedLabel) => {
@@ -315,7 +317,7 @@
         const label = email ? email.split('@')[0] : inheritedLabel;
         if (RT_EXACT.test(s)) tokens.push({ label, ...(email ? { email, fromEmail: true } : {}), token: s, platform: tokenPlatform(s), sourceIndex: idx });
         else {
-          const err = shortLivedTokenError(rawStr);
+          const err = shortLivedTokenError(rawStr, options);
           if (err) errors.push({ sourceIndex: idx, error: err });
         }
         return;
@@ -374,7 +376,7 @@
               continue;
             }
             if (nestedParsed.duplicateError) { duplicateError = nestedParsed.duplicateError; return; }
-            const sub = inspectJsonValues(nestedParsed.values, true);
+            const sub = inspectJsonValues(nestedParsed.values, true, options);
             if (sub.duplicateError) { duplicateError = sub.duplicateError; return; }
             if (sub.hasFull) { hasFull = true; return; }
             if (sub.errors.length || sub.tokens.some(t => t.token !== rt)) {
@@ -383,7 +385,7 @@
             continue;
           }
           if (!(Array.isArray(cv) || isObj(cv) || (typeof cv === 'string' && isEncodedContainerString(cv)))) continue;
-          const sub = inspectJsonValues([cv], true);
+          const sub = inspectJsonValues([cv], true, options);
           if (sub.duplicateError) { duplicateError = sub.duplicateError; return; }
           if (sub.hasFull) { hasFull = true; return; }
           if (sub.errors.length || sub.tokens.some(t => t.token !== rt)) {
@@ -393,17 +395,17 @@
         idx++;
         if (RT_EXACT.test(rt)) {
           tokens.push({ label: meta.label, ...(meta.email ? { email: meta.email, fromEmail: meta.fromEmail } : {}), token: rt, platform: tokenPlatform(rt), sourceIndex: idx });
-        } else errors.push({ sourceIndex: idx, error: shortLivedTokenError(refresh) || INVALID_HINT });
+        } else errors.push({ sourceIndex: idx, error: shortLivedTokenError(refresh, options) || INVALID_HINT });
         return;
       }
       if (typeof access === 'string' && access) {
         idx++;
-        errors.push({ sourceIndex: idx, error: shortLivedTokenError(access) || shortLivedTokenError('access_token:') });
+        errors.push({ sourceIndex: idx, error: shortLivedTokenError(access, options) || shortLivedTokenError('access_token:', options) });
         return;
       }
       const entries = Object.entries(node).filter(([k]) => !IGNORED_JSON_KEY.test(k));
       if (!nested && typeof node.token === 'string' && !entries.some(([, v]) => Array.isArray(v) || isObj(v) || isSerializedContainer(v))) {
-        const err = shortLivedTokenError(node.token);
+        const err = shortLivedTokenError(node.token, options);
         if (err) { idx++; errors.push({ sourceIndex: idx, error: err }); return; }
       }
       const directRts = entries.filter(([k, v]) => !METADATA_STRING_KEY.test(k) && typeof v === 'string' && !isSerializedContainer(v) && RT_EXACT.test(unwrapJsonRt(v)));
@@ -540,7 +542,7 @@
     return hasStructuralJsonLine(active);
   }
 
-  function parseRefreshTokenInput(raw) {
+  function parseRefreshTokenInput(raw, options) {
     if (typeof raw !== 'string') return null;
     const text = stripCodeFences(raw);
     if (!text || isEncodedJsonPayload(text) || /^(?:`{3,}|~{3,})/.test(text)) return null;
@@ -550,7 +552,7 @@
       const parsedJson = parseJsonValues(text);
       if (parsedJson) {
         if (parsedJson.duplicateError) return { tokens: [], errors: [{ sourceIndex: 1, error: parsedJson.duplicateError }] };
-        return inspectJsonValues(parsedJson.values);
+        return inspectJsonValues(parsedJson.values, false, options);
       }
       if (lead.body[0] === '{' || !isPlainBracketRemarkList(text, lead.body)) return null;
     }
@@ -593,7 +595,7 @@
       RT_GLOBAL.lastIndex = 0;
       const matches = [...normalized.matchAll(RT_GLOBAL)];
       if (!matches.length) {
-        const slErr = shortLivedTokenError(cleanLine);
+        const slErr = shortLivedTokenError(cleanLine, options);
         if (slErr) sawCandidate = true;
         errors.push({ sourceIndex: idx + 1, error: slErr || INVALID_HINT });
         continue;
@@ -622,7 +624,7 @@
         tokens.push({ label: remark, token, platform, sourceIndex: idx + 1 });
         const tail = after.replace(/["'`,;；\s}\]]+/g, '');
         if (tail && !(platform === 'agy' && /^ya29\./.test(tail))) {
-          errors.push({ sourceIndex: idx + 1, error: shortLivedTokenError(tail) || INVALID_HINT });
+          errors.push({ sourceIndex: idx + 1, error: shortLivedTokenError(tail, options) || INVALID_HINT });
         }
         continue;
       }
@@ -641,14 +643,14 @@
         prevEnd = m.index + token.length;
       }
       const tail = normalized.slice(prevEnd).replace(/["'`,;；\s}\]]+/g, '');
-      if (tail) errors.push({ sourceIndex: idx + 1, error: shortLivedTokenError(tail) || INVALID_HINT });
+      if (tail) errors.push({ sourceIndex: idx + 1, error: shortLivedTokenError(tail, options) || INVALID_HINT });
     }
     if (!sawCandidate) return null;
     return tokens.length || errors.length ? { tokens, errors } : null;
   }
 
-  function countRefreshTokens(raw) {
-    const parsed = parseRefreshTokenInput(raw);
+  function countRefreshTokens(raw, options) {
+    const parsed = parseRefreshTokenInput(raw, options);
     return parsed ? new Set(parsed.tokens.map(item => item.token)).size : 0;
   }
 

@@ -102,14 +102,27 @@
     return !!status?.authExpired || status?.state === 'expired' ||
       (status?.state === 'error' && ['authentication-rejected','account-unavailable','quota-recovery-required'].includes(status.authFailure));
   }
-  function errorLabel(status) {
+  function isAccessRestricted(status) {
+    return !!status?.accessRestricted ||
+      (status?.state === 'error' && /(?:访问受限|账号暂无可用订阅或工作区受限)/.test(status.extra || ''));
+  }
+  function unverifiedLabel(status) {
+    if (status?.state !== 'unverified') return '';
+    if (status.unverifiedReason === 'client-renewal') return '待客户端续期';
+    if (status.unverifiedReason === 'sources-unknown') return '来源待确认';
+    if (status.unverifiedReason === 'pending-apply') return '待应用新凭据';
+    return '';
+  }
+  function errorLabel(status, agent = 'codex') {
     if (status?.state !== 'error') return '';
     const extra = typeof status.extra === 'string' ? status.extra : '';
+    if (/访问受限/.test(extra)) return '访问受限';
+    if (/订阅|工作区受限/.test(extra)) return '订阅受限';
+    if (status?.accessRestricted) return agent === 'agy' ? '访问受限' : '订阅受限';
     if (/^额度查询未完成/.test(extra)) return '查询失败';
     if (/429|请求过(?:于)?频繁|限制了额度查询/.test(extra)) return '接口限流';
     if (/网络|代理|连接|超时/.test(extra)) return '网络异常';
     if (/暂不可用|服务暂忙/.test(extra)) return '服务暂忙';
-    if (/订阅|工作区受限/.test(extra)) return '订阅受限';
     if (/身份.*(?:冲突|不一致|不符)/.test(extra)) return '身份冲突';
     return '查询失败';
   }
@@ -233,7 +246,7 @@
     return { mode: manualDate ? 'date' : 'auto', days, detailDate: effDate, detailTag: tag, cardBadge: days <= 7 ? tag : undefined,
       defaultExpiresAt, hasManual: !!manualDate };
   }
-  const policy = { windows, resetText, modelBucket, plan, planInfo, defaultPlanRank, isFreePlan, isPaidCodexPlan, confirmedPaidAt, latestPaidAt, columns, quotaSlots, queryInvalidated, quotaWindowView, invalidated, stale, resetExpiryDays, validCalendarDate, savedAtTime, subscriptionInfo, needsCredentialUpdate, errorLabel, quotaConfirmed, compare };
+  const policy = { windows, resetText, modelBucket, plan, planInfo, defaultPlanRank, isFreePlan, isPaidCodexPlan, confirmedPaidAt, latestPaidAt, columns, quotaSlots, queryInvalidated, quotaWindowView, invalidated, stale, resetExpiryDays, validCalendarDate, savedAtTime, subscriptionInfo, needsCredentialUpdate, isAccessRestricted, unverifiedLabel, errorLabel, quotaConfirmed, compare };
   if (typeof module !== 'undefined' && module.exports) module.exports = policy;
   else root.AccountPolicy = policy;
 })(typeof globalThis === 'undefined' ? this : globalThis);

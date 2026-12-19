@@ -129,11 +129,16 @@ module.exports = suite(
     }
     window.setSize(880,620);await pause(60);
     await run(`window.appUpdateTestApi.setState({status:'available',release:{version:'1.1.0',downloadable:true,notes:'更新说明\\n'.repeat(40)}});selectTab('settings')`);
+    assert.equal(await run(`$('policyGuideBody').hidden && $('btnTogglePolicyGuide').getAttribute('aria-expanded')==='false'`),true);
+    await click('#btnTogglePolicyGuide');
+    await until(`!$('policyGuideBody').hidden && $('btnTogglePolicyGuide').getAttribute('aria-expanded')==='true'`);
     await until(`!!document.querySelector('[data-update-action="notes"]:not([hidden])')`);
     await click('[data-update-action="notes"]');
     await until(`!$('appUpdateNotes').hidden`);
     await run(`$('workspaceContent').scrollTop=100000`);await checkDrag();
     assert.ok(await run(`$('workspaceContent').scrollTop>0`),'Expanded update notes must exercise settings scrolling');
+    await run(`selectTab('codex');selectTab('settings')`);
+    assert.equal(await run(`$('policyGuideBody').hidden`),true,'Leaving and re-entering settings collapses the policy guide');
     await run(`agentsData=window.beforeScrollAgents;delete window.beforeScrollAgents;selectTab('codex')`);
     await run(`openSaveModal('codex');selectAddTab('session')`);await checkDrag(false);
     await run(`closeSaveModal()`);await checkDrag();

@@ -56,20 +56,26 @@ export function snapshotForCredentials(status: StatusResult | undefined, revisio
   if (!status) return undefined;
   if (revision && status.credentialRevision === revision) {
     // Older official re-login snapshots copied the previous login's flag onto an unverified replacement.
-    if (status.refreshConsumed && status.state !== 'expired') {
-      return { ...status, refreshConsumed: undefined, consumedRefreshFingerprint: undefined };
+    const staleConsumed = Boolean(status.refreshConsumed && status.state !== 'expired');
+    const staleRestricted = Boolean(status.accessRestricted && status.state === 'unverified' && !status.checkedAt);
+    if (staleConsumed || staleRestricted) {
+      return {
+        ...status,
+        ...(staleConsumed ? { refreshConsumed: undefined, consumedRefreshFingerprint: undefined } : {}),
+        ...(staleRestricted ? { accessRestricted: undefined } : {}),
+      };
     }
     return status;
   }
   // Keep useful quota history and its colors, but recheck this credential version.
   const hasPlan = Boolean(status.plan || status.quota?.plan);
-  return { ...status, state: status.state === 'ok' ? 'ok' : 'unverified', authExpired: false,
+  return { ...status, state: status.state === 'ok' ? 'ok' : 'unverified', authExpired: false, accessRestricted: undefined, unverifiedReason: undefined,
     checkedAt: undefined, planCheckedAt: undefined, extra: undefined, authFailure: undefined, refreshConsumed: undefined, consumedRefreshFingerprint: undefined, refreshFailures: undefined,
     creditActivity: undefined, spareActivity: undefined, ...(hasPlan ? { planUnconfirmed: true } : {}), credentialRevision: revision };
 }
 
 export class CredentialChangedError extends Error {
-  constructor() { super('查询期间登录凭据已更新，请重试'); }
+  constructor(message = '当前凭据状态已变化，请重试') { super(message); }
 }
 
 export class QuotaBearerRejected extends Error {}

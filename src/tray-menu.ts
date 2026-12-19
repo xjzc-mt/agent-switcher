@@ -14,10 +14,12 @@ export interface TrayAccount {
   free?: boolean;
   weeklyPro: boolean;
   relay?: Pick<import('./codex-relay').RelayStatus, 'used' | 'input' | 'output' | 'cache' | 'cacheTone' | 'value' | 'host' | 'totalTokens'
-    | 'throughput' | 'throughputCompact' | 'tpsTone' | 'latencyMs' | 'probeError' | 'detail'>;
+    | 'throughput' | 'throughputCompact' | 'throughputTight' | 'tpsTone' | 'latencyMs' | 'probeError' | 'detail'
+    | 'hasBalance' | 'balanceText' | 'balanceCompact' | 'balanceTight' | 'balanceTone' | 'balanceCached'>;
   windows: { label: string; usedPercent?: number; invalidated: boolean; resetsAt?: number }[];
   cached?: boolean;
   errorLabel?: string;
+  errorDetail?: string;
   expired: boolean;
   expiry?: { text: string; level: 'soon' | 'urgent' | 'expired' };
 }
@@ -30,6 +32,7 @@ export interface TrayGroup {
   refreshing?: boolean;
   bulkRefreshing?: boolean;
   unavailable?: string;
+  switchUnsupported?: boolean;
   alternates: TrayAccount[];
   total: number;
 }

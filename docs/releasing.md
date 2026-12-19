@@ -1,6 +1,6 @@
 # 构建与发布
 
-[0.1.9](release-0.1.9.md) 分发 macOS Apple Silicon、Intel 两种 DMG 及 Windows x64 安装程序（并附带同内核轻量增量更新包），在官网托管 `install.sh` / `install.ps1` 一键安装脚本。历史版本资料保留在 [0.1.8](release-0.1.8.md)、[0.1.7](release-0.1.7.md)、[0.1.6](release-0.1.6.md)、[0.1.5](release-0.1.5.md)、[0.1.4](release-0.1.4.md)、[0.1.3](release-0.1.3.md)、[0.1.2](release-0.1.2.md)、[0.1.1](release-0.1.1.md)、[0.1.0](release-0.1.0.md)、[1.0.1](release-1.0.1.md) 与 [1.0.0](release-1.0.0.md)。
+[0.1.10](release-0.1.10.md) 分发 macOS Apple Silicon、Intel 两种 DMG 及 Windows x64 安装程序（并附带同内核轻量增量更新包），在官网托管 `install.sh` / `install.ps1` 一键安装脚本。历史版本资料保留在 [0.1.9](release-0.1.9.md)、[0.1.8](release-0.1.8.md)、[0.1.7](release-0.1.7.md)、[0.1.6](release-0.1.6.md)、[0.1.5](release-0.1.5.md)、[0.1.4](release-0.1.4.md)、[0.1.3](release-0.1.3.md)、[0.1.2](release-0.1.2.md)、[0.1.1](release-0.1.1.md)、[0.1.0](release-0.1.0.md)、[1.0.1](release-1.0.1.md) 与 [1.0.0](release-1.0.0.md)。
 
 ## 版本与提交
 
@@ -18,7 +18,7 @@
 ```bash
 npm ci
 npm run verify:release
-npm run release:sign -- --sign-key /path/to/offline-private.pem --github-release v0.1.9 --publish
+npm run release:sign -- --sign-key /path/to/offline-private.pem --github-release v0.1.10 --publish
 ```
 
 （若已在本机环境配置 `AGS_RELEASE_SIGN_KEY`，可省略 `--sign-key`；若需对本地离线安装包文件计算哈希并签名，仍可使用 `npm run release:checksums -- --sign-key /path/to/offline-private.pem release/*.dmg release/*.exe`。）

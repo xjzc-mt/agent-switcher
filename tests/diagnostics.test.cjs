@@ -30,7 +30,8 @@ test('Codex failures preserve the RPC stage and disclosed status across restart,
     { id:1, message:'error sending request for url (https://chatgpt.com/backend-api/' + secret + ')', guidance:/网络或代理/ },
     { id:1, message:'unclassified internal failure ' + secret, guidance:/额度查询未完成（RPC -32603）/ },
     { id:2, message:'failed to fetch codex rate limits: GET https://example.test/' + secret + ' failed: 429 Too Many Requests; body=token_revoked ' + secret, guidance:/请求过于频繁/ },
-    { id:2, status:403, message:'unauthorized: ' + secret, guidance:/确认订阅状态/ },
+    { id:2, status:403, message:'unauthorized: ' + secret, guidance:/暂停自动刷新.*确认恢复/ },
+    { id:2, status:503, message:'upstream overloaded: ' + secret, guidance:/官方服务暂不可用（HTTP 503）/ },
     { id:2, message:'getaddrinfo ENOTFOUND ' + secret, guidance:/网络或代理/ },
   ]) {
     await assert.rejects(runDiagnostic('refresh','codex','manual',secret,() => agent.queryLiveRpc(dir, false)), error => {
@@ -49,7 +50,7 @@ test('Codex failures preserve the RPC stage and disclosed status across restart,
   assert.deepEqual(errors.map(s => [s.step,s.httpStatus,s.reason]).sort(),
     [['rpc-account-read',undefined,undefined],['rpc-account-read',undefined,undefined],
       ['rpc-account-read',undefined,'workspace-routing'],['rpc-rate-limits',undefined,undefined],
-      ['rpc-rate-limits',403,undefined],['rpc-rate-limits',429,undefined]]);
+      ['rpc-rate-limits',403,undefined],['rpc-rate-limits',429,undefined],['rpc-rate-limits',503,undefined]]);
 });
 
 test('concurrent traces export only approved fields, merging a repeated wait without swallowing the actual exception', async t => {

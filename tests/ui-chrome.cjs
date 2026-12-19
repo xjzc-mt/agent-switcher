@@ -127,16 +127,18 @@ module.exports = suite(
     await openPanel();
     const geometry = await panelRun(`(() => {
       const box = selector=>document.querySelector(selector).getBoundingClientRect();
-      const rows=[...document.querySelectorAll('.alternative')], headers=[...document.querySelectorAll('.choice-heading span')].slice(1);
+      const rows=[...document.querySelectorAll('.alternative')], headers=[...document.querySelector('.plan-group').querySelectorAll('.group-col')];
       const pro=rows.find(row=>row.querySelector('.unlimited')), name=rows.find(el=>el.textContent.includes('团队联合测试账号')).querySelector('.alt-name');
       const chips=[...document.querySelectorAll('.chip[data-tone]')];
       return {count:rows.length,width:document.documentElement.scrollWidth,height:innerHeight,visibleRows:box('#choices').height/box('.alternative').height,
-        aligned:rows.every(row=>[...row.querySelectorAll('.chip')].every((chip,i)=>chip.offsetLeft===headers[i].offsetLeft)),
+        aligned:rows.filter(r=>!r.querySelector('.unusual')).every(row=>[...row.querySelectorAll('.chip')].every((chip,i)=>chip.offsetLeft===headers[i].offsetLeft)),
         sharpRows:rows.every(row=>getComputedStyle(row).borderRadius==='0px'),
+        cradleCard:getComputedStyle(document.querySelector('#current')).borderRadius==='7px' && getComputedStyle(document.querySelector('.current-cradle')).backgroundColor==='rgb(239, 243, 249)',
         chipSize:chips.every(chip=>chip.offsetWidth===46&&chip.offsetHeight===20), tones:[...new Set(chips.map(chip=>chip.dataset.tone))].sort(),
         nameClipped:name.scrollWidth>name.clientWidth, pro:[pro.querySelector('.alt-identity .plan').textContent,pro.children[1].textContent,pro.children[2].textContent],
         limit:[box('.unlimited').width,box('.unlimited').height,getComputedStyle(pro.children[1]).borderStyle],
-        missing:rows.some(row=>row.lastChild.textContent==='—'), groups:[...document.querySelectorAll('.plan-group')].map(g=>g.textContent),
+        missing:rows.some(row=>row.lastChild.textContent==='—'),
+        groups:[...document.querySelectorAll('.plan-group')].map(g=>[...g.children].map(c=>c.textContent)),
         unusual:document.querySelector('.unusual').textContent,
         freeUnboxed:getComputedStyle(document.querySelector('.alternative[data-free] .unusual > span')).backgroundColor==='rgba(0, 0, 0, 0)' && !document.querySelector('.alternative[data-free] .plan'),
         paidBoxed:getComputedStyle(document.querySelector('.alternative:not([data-free]) .chip[data-tone]')).backgroundColor!=='rgba(0, 0, 0, 0)',
@@ -144,11 +146,11 @@ module.exports = suite(
         hero:box('#current').height, amount:getComputedStyle(document.querySelector('.amount')).fontSize, meter:box('.meter').height,
         reset:document.querySelector('.period-reset').textContent};
     })()`);
-    assert.equal(geometry.count,20);assert.equal(geometry.height,443);assert.equal(geometry.width,272);assert.equal(geometry.visibleRows,8.5);
-    assert.ok(geometry.aligned && geometry.sharpRows && geometry.chipSize && geometry.freeUnboxed && geometry.paidBoxed && geometry.nameClipped && geometry.private);
+    assert.equal(geometry.count,20);assert.equal(geometry.height,426);assert.equal(geometry.width,272);assert.equal(geometry.visibleRows,8.5);
+    assert.ok(geometry.aligned && geometry.sharpRows && geometry.cradleCard && geometry.chipSize && geometry.freeUnboxed && geometry.paidBoxed && geometry.nameClipped && geometry.private);
     assert.deepEqual(geometry.tones,['ample','cached','low','normal','zero']);
     assert.deepEqual(geometry.pro,['PRO','不限','9%']);assert.deepEqual(geometry.limit,[46,20,'dashed']);
-    assert.ok(geometry.missing);assert.deepEqual(geometry.groups,['Pro1','Plus18','Free1']);assert.match(geometry.unusual,/30d 40%/);
+    assert.ok(geometry.missing);assert.deepEqual(geometry.groups,[['Pro','1','5h','7d'],['Plus','18','5h','7d'],['Free','1','5h','7d']]);assert.match(geometry.unusual,/30d 40%/);
     assert.equal(geometry.hero,76);assert.equal(geometry.amount,'17.5px');assert.equal(geometry.meter,4);assert.match(geometry.reset,/天/);
     const trayQuotas = () => panelRun(`Object.fromEntries([...document.querySelectorAll('.alternative')].filter(row => !row.querySelector('.unusual')).map(row =>
       [row.accountName, [...row.querySelectorAll('.chip:not(.unlimited)')].map(chip => [chip.textContent, chip.dataset.tone, getComputedStyle(chip).color])]))`);
@@ -183,7 +185,7 @@ module.exports = suite(
     await panelRun("document.querySelector('#codex').focus()");key('End');
     await panelUntil("document.querySelector('#agy').getAttribute('aria-selected')==='true' && document.querySelectorAll('.period').length===2");
     assert.equal(await panelRun("choices.clientHeight===choices.scrollHeight"),true);
-    assert.deepEqual(await panelRun("[$('choiceCount').textContent,document.querySelectorAll('.plan-group').length]"),['点选切换 · Pro (1)',0]);
+    assert.deepEqual(await panelRun("[...document.querySelectorAll('.plan-group')].map(g=>[...g.children].map(c=>c.textContent))"),[['Pro','1','5h','7d']]);
     assert.equal(await panelRun("document.querySelector('#current').offsetHeight"),geometry.hero);
     key('Home');await panelUntil("document.querySelector('#codex').getAttribute('aria-selected')==='true'");
     key('Escape');
@@ -286,7 +288,7 @@ module.exports = suite(
     assert.ok(snapshot.groups.find(g=>g.id==='agy').alternates.every(p=>!p.cached));
     await run("accountTestApi.trayConfirmation(undefined);providerTestApi.native();providerTestApi.cli('missing');loadStatus()");
     await openPanel();await panelRun("$('agy').click()");
-    assert.deepEqual(await panelRun("[$('refresh').hidden,!!choices.querySelector('.chip'),choices.firstElementChild.textContent]"),[true,false,'Google BPro']);
+    assert.deepEqual(await panelRun("[$('refresh').hidden,!!choices.querySelector('.chip'),choices.firstElementChild.textContent,$('current').offsetHeight<50]"),[true,false,'Google BPro',true]);
     await panelRun("choices.firstElementChild.click()");
     await until("!switchingAccount && agentsData[1].active==='Google B'");
     host.hide();
@@ -295,32 +297,92 @@ module.exports = suite(
         latencyMs:138,throughput:'94 tok/s',throughputCompact:'94 t/s',tpsTone:'',cacheTone:'' };
       const item = { name:'Station',label:'Station',group:'API',plan:'API',windows:[],relay };
       const codex = { id:'codex',total:2,canRefresh:true,current:item,alternates:[{...item,name:'Standby'}] };
-      snapshot={groups:[codex]}; agent='codex'; render();
+      snapshot={groups:[codex],countdown:true}; agent='codex'; render();
+      updateQuotaClock();
+      const cells = () => [...document.querySelectorAll('#current .period')].map(c=>[
+        c.querySelector('.period-label').textContent, c.querySelector('.period-reset').textContent, c.querySelector('.amount').textContent]);
+      const groups = () => [...choices.querySelectorAll('.plan-group')].map(g=>[...g.children].map(c=>c.textContent));
       const result = [
-        innerWidth, $('current').offsetHeight, document.querySelector('.relay-summary').innerText,
-        document.querySelector('.tray-latency.note').textContent,
-        [...document.querySelectorAll('.relay-values b')].map(node=>node.textContent),
-        [...$('choiceHeading').children].map(node=>node.textContent),
+        innerWidth, $('current').offsetHeight, !!document.querySelector('#current .plan.plan-api'),
+        document.querySelector('.tray-latency.note').textContent, cells(), groups(),
         choices.querySelector('.alternative').offsetHeight,choices.querySelector('.alternative').title,
         [...choices.querySelectorAll('.relay-chip')].map(node=>[node.offsetWidth,node.offsetHeight,node.textContent])
       ];
-      codex.alternates.unshift({ name:'Plus',label:'Plus',group:'Plus',plan:'Plus',windows:[] });
+      Object.assign(relay,{hasBalance:true,balanceText:'$1,284.50',balanceCompact:'$1.28K',balanceTight:'$1.3K',balanceTone:'ample'});
+      codex.alternates.push({ name:'Plus',label:'Plus',group:'Plus',plan:'Plus',windows:[] },{ name:'Free',label:'Free',group:'Free',plan:'Free',free:true,windows:[] });
       render();
-      result.push(choices.querySelectorAll('.plan-group').length, choices.querySelector('.relay-col').parentNode.offsetHeight,
-        [...choices.querySelectorAll('.relay-col')].map(node=>node.textContent));
-      Object.assign(relay,{probeError:'连接超时',detail:'超时详情',latencyMs:undefined});
+      result.push($('current').offsetHeight, cells(), choices.querySelector('.plan-group').offsetHeight, groups());
+      Object.assign(relay,{hasBalance:false,probeError:'连接超时',detail:'超时详情',latencyMs:undefined});
       render();
       result.push($('current').offsetHeight,document.querySelector('.tray-latency.relay-error').innerText,
-        document.querySelector('.relay-values .relay-failed').textContent,choices.querySelector('.relay-failed').innerText,
+        document.querySelector('#current .relay-failed').textContent,choices.querySelector('.relay-failed').innerText,
         choices.querySelector('.relay-chip').parentNode.title);
       Object.assign(relay,{probeError:undefined,totalTokens:0,host:'local.test/v1',throughputCompact:'—'});
       render();
-      return [...result,$('current').offsetHeight,!!document.querySelector('.tray-latency'),document.querySelector('.relay-summary').innerText];
+      return [...result,$('current').offsetHeight,!!document.querySelector('.tray-latency'),cells()];
     })()`);
     const title='Station · API · 吞吐 94 tok/s · 缓存 78% · 已用 18.4M';
-    assert.deepEqual(relayLayout,[272,76,'已用 18.4M（入 15.2M · 出 3.2M） · 约 $14.60','138ms',['94 t/s','78%'],
-      ['点选切换 · API (1)','吞吐','缓存'],32,title+' · 上次连通测速 138ms',[[46,20,'94 t/s'],[46,20,'78%']],
-      2,19,['吞吐','缓存'],76,'连接超时','连接超时','超时',title+' · 连接超时 · 超时详情',76,false,'local.test/v1']);
-    await run(`localStorage.clear()`);
+    assert.deepEqual(relayLayout,[272,76,true,'138ms',[['吞吐速率','约 $14.60','94 t/s'],['缓存命中','已用 18.4M','78%']],
+      [['API','1','吞吐','缓存']],32,title+' · 上次连通测速 138ms',[[46,20,'94 t/s'],[46,20,'78%']],
+      76,[['剩余余额','已用 18.4M','$1.28K'],['吞吐速率','缓存 78%','94 t/s']],20,
+      [['API','1','吞吐','余额'],['Plus','1','5h','7d'],['Free','1','5h','7d']],
+      76,'连接超时','连接超时','超时',title+' · 连接超时 · 超时详情',76,false,
+      [['吞吐速率','local.test/v1','—'],['缓存命中','','78%']]]);
+
+    // Unsaved official login (pre-fetch and post-fetch), pendingSyncProfile masking, and unsaved external API
+    await run(`{
+      const original=agentsData[0], a=agentsData[0]=structuredClone(original);
+      a.profiles.forEach(p=>p.isActive=false); delete a.active;
+      a.profiles[0].name='local@example.test'; delete a.profiles[0].meta.label; a.profiles[0].meta.email='local@example.test';
+      a.pendingSyncProfile='local@example.test';
+      a.status={state:'ok',available:true,account:'local@example.test'};
+      syncTray(true); agentsData[0]=original;
+    }`);
+    await openPanel();
+    await panelUntil("$('current').innerText.includes('账号 1（待应用新凭据）')");
+    assert.equal(await panelRun("!$(\"panel\").innerText.includes('@')"), true);
+    await run(`{
+      const original=agentsData[0], a=agentsData[0]=structuredClone(original);
+      a.profiles.forEach((p,i)=>{p.isActive=i===0; if(i>0)p.meta.snapshot={state:'expired',authExpired:true,available:true};});
+      a.active=a.profiles[0].name;
+      a.status={...original.status,state:'error',available:true,extra:'官方服务暂不可用（HTTP 503），无需重新登录，请稍后刷新重试'};
+      syncTray(true); agentsData[0]=original;
+    }`);
+    await panelUntil("document.querySelector('#current .identity')?.dataset.state==='error' && !$('empty').hidden");
+    assert.deepEqual(await panelRun("[document.querySelector('#current .cached')?.textContent, document.querySelector('#current .cached')?.title.includes('503'), $('empty').textContent, !$('panel').innerHTML.includes('@')]"),
+      ['服务暂忙', true, '暂无可切换备用项，请在主窗口更新凭据', true]);
+    await run(`{
+      const original=agentsData[0], a=agentsData[0]=structuredClone(original);
+      a.profiles.forEach(p=>p.isActive=false); delete a.active;
+      a.status={state:'unverified',available:true,account:'unsaved@example.test',plan:'Plus'};
+      a.management={...a.management,canSaveCurrent:true,notice:undefined};
+      syncTray(true); agentsData[0]=original;
+    }`);
+    await panelUntil("$('current').querySelector('.nickname')?.textContent==='当前登录' && $('current').innerText.includes('暂无额度数据')");
+    assert.deepEqual(await panelRun("[$('current').offsetHeight, !$('panel').innerText.includes('@'), document.querySelectorAll('#current .meter').length]"), [76, true, 0]);
+    await run(`{
+      const original=agentsData[0], a=agentsData[0]=structuredClone(original);
+      a.profiles.forEach(p=>p.isActive=false); delete a.active;
+      a.status={...original.status,state:'ok',available:true,account:'unsaved@example.test',plan:'Plus'};
+      a.management={...a.management,canSaveCurrent:true,notice:undefined};
+      syncTray(true); agentsData[0]=original;
+    }`);
+    await panelUntil("document.querySelectorAll('#current .meter').length===2");
+    assert.deepEqual(await panelRun("[$('current').offsetHeight, !$('panel').innerText.includes('@'), document.querySelectorAll('#current .meter').length]"), [76, true, 2]);
+    await run(`{
+      const a=agentsData[0];
+      a.profiles.forEach(p=>p.isActive=false); delete a.active;
+      a.status={state:'ok',available:true,relay:{name:'user@ext-relay.test',baseUrl:'https://ext-relay.test/v1',host:'ext-relay.test/v1',
+        needsKey:true,hasBalance:true,balanceText:'$18.04',balanceCompact:'$18.04',balanceTone:'ample',
+        throughput:'88 tok/s',throughputCompact:'88 t/s',tpsTone:'',cache:'91%',cacheTone:'',used:'2.1M',totalTokens:2100000}};
+      a.management={...a.management,canSaveCurrent:true,notice:undefined};
+      syncTray(true);
+    }`);
+    await panelUntil("!!$('current').querySelector('.plan-api') && !!$('current').querySelector('.save-inline')");
+    assert.deepEqual(await panelRun("[$('current').offsetHeight, !$('panel').innerText.includes('@'), [...document.querySelectorAll('#current .amount')].map(n=>n.textContent)]"),
+      [76, true, ['$18.04', '88 t/s']]);
+    await panelRun("$('current').querySelector('.save-inline').click()");
+    await until("!!document.querySelector('#saveModalOverlay[open]') && activeDialog?.tab==='relay' && $('addPanel-relay').querySelector('.relay-url').value==='https://ext-relay.test/v1'");
+    await run("closeSaveModal(); loadStatus(); localStorage.clear()");
   },
 );

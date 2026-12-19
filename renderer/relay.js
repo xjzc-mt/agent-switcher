@@ -338,7 +338,7 @@ const relayActions = {
   },
   async saveCurrentRelay(_id, _name, target) {
     const r = detailAccount('codex').status.relay;
-    await target.closest('dialog')?.dismissAccountDialog(false);
+    await target?.closest('dialog')?.dismissAccountDialog(false);
     if (r.needsKey) {
       openSaveModal('codex');
       await selectAddTab('relay');

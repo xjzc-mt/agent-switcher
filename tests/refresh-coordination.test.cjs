@@ -91,17 +91,28 @@ test('spare opens and regular queries share activity, reset and manual gates wit
   };
   await open();
   used = 35;
-  t.mock.timers.tick(120000);
+  t.mock.timers.tick(120001);
   await open();
-  assert.equal(queries, 1);
-  for (const [round, base] of [7.5, 7.5, 15, 30].entries()) {
-    t.mock.timers.tick(round ? 120001 : 1);
+  assert.equal(queries, 1, 'Panel open must not override a 15m spare period down to 2 minutes');
+  for (const [round, base] of [15, 15, 15, 30].entries()) {
+    const wait = card().refreshAt - Date.now();
+    if (wait > 0) t.mock.timers.tick(wait);
+    assert.equal(card().hotRefreshAt, card().refreshAt);
     await open();
     assert.equal(queries, round + 2);
     const delta = card().refreshAt - Date.now();
     assert.ok(delta >= base * 60000 * 0.88 && delta <= Math.min(30, base * 1.15) * 60000);
     assert.equal(card().refreshAt, Date.now() + delta);
   }
+  // Non-exhausted windows with an upcoming resetsAt must never cut short a user's long interval (e.g. 60m -> 5m+10s).
+  await setInterval('60m');
+  used = 25;
+  resetsAt = Math.floor(Date.now() / 1000) + 300;
+  t.mock.timers.tick(30000);
+  await accounts.refreshAccount(agent, 'A', true, 'automatic');
+  assert.ok(card().refreshAt - Date.now() >= 60 * 60000 * 0.88, 'Non-exhausted reset time must not override 60m interval');
+  await setInterval('15m');
+  queries = 5;
   used = 100;
   resetsAt = Math.floor(Date.now() / 1000) + 2700;
   t.mock.timers.tick(30000);
@@ -154,11 +165,12 @@ test('failed queries retain quota history and back off; manual recovery clears f
   const settings = require('../dist/settings');
   await settings.saveSettings({ ...settings.readSettings(), spareRefreshInterval: '30m' });
   const account = accounts.dashboard()[0].profiles.find(p => p.name === 'A');
-  assert.equal(account.refreshAt, Date.parse(account.meta.snapshot.checkedAt) + 1800000);
+  const checkedMs = Date.parse(account.meta.snapshot.checkedAt);
+  assert.ok(account.refreshAt >= checkedMs + 1800000 && account.refreshAt <= checkedMs + 2070000);
   assert.equal(account.hotRefreshAt, account.refreshAt);
   t.mock.timers.tick(300000);
   assert.equal((await accounts.refreshAccount(agent, 'A', true, 'on-open')).refreshFailures, 2);
-  t.mock.timers.tick(1500000);
+  t.mock.timers.tick(account.refreshAt - Date.now());
   assert.equal((await accounts.refreshAccount(agent, 'A')).refreshFailures, 3);
   t.mock.timers.tick(30000);
   agent.queryLiveRpc = async () => success();
@@ -485,4 +497,111 @@ test('detail refresh queries read-only ACP tier and persists live plan across to
     require('node:assert/strict').equal(accounts.dashboard()[0].status.plan, 'Google AI Ultra 5×');
   `;
   execFileSync(process.execPath, ['-e', script, root, live.toString()], { cwd: path.join(__dirname, '..'), stdio: 'pipe' });
+});
+
+test('restricted 403/402 accounts circuit-break automatic and on-open refresh uniformly on Codex and Antigravity until manual recovery', async t => {
+  const { AntigravityAccessRestricted } = require('../dist/antigravity-cli');
+  const { AntigravityAgent } = require('../dist/agents/antigravity');
+  put('RestrictedCodex');
+  let codexCalls = 0;
+  agent.queryLiveRpc = async () => {
+    codexCalls++;
+    throw new CodexQueryError('账号暂无可用订阅或工作区受限，已暂停自动刷新；请在网页端确认恢复后在详情中单独刷新或重新登录');
+  };
+  const codexRestricted = await accounts.refreshAccount(agent, 'RestrictedCodex', true);
+  assert.equal(codexRestricted.state, 'error');
+  assert.equal(codexRestricted.accessRestricted, true);
+  const codexCard = () => accounts.dashboard()[0].profiles.find(p => p.name === 'RestrictedCodex');
+  assert.equal(codexCard().refreshAt, Infinity);
+  assert.equal(codexCard().hotRefreshAt, Infinity);
+  t.mock.timers.tick(2000);
+  // Restricted accounts keep the full 30s manual guard instead of 2s transient retry.
+  await accounts.refreshAccount(agent, 'RestrictedCodex', true, 'detail');
+  assert.equal(codexCalls, 1);
+  // Same-version manual refresh hitting a transient network error must retain accessRestricted, switch warning, and auto-refresh pause.
+  t.mock.timers.tick(29000);
+  agent.queryLiveRpc = async () => { codexCalls++; throw new Error('网络连接或官方服务响应异常，无需重新登录'); };
+  const codexOffline = await accounts.refreshAccount(agent, 'RestrictedCodex', true, 'detail');
+  assert.equal(codexCalls, 2);
+  assert.equal(codexOffline.accessRestricted, true);
+  assert.equal(accounts.targetAccessRestriction(agent, 'RestrictedCodex'), '订阅受限');
+  assert.equal(codexCard().refreshAt, Infinity);
+  t.mock.timers.tick(3600_000);
+  await accounts.refreshAccount(agent, 'RestrictedCodex', false, 'automatic');
+  await accounts.refreshAccount(agent, 'RestrictedCodex', false, 'on-open');
+  assert.equal(codexCalls, 2, 'Transient offline failure on same credential must not re-enable automatic polling');
+  agent.queryLiveRpc = async () => { codexCalls++; return success(); };
+  const codexRecovered = await accounts.refreshAccount(agent, 'RestrictedCodex', true, 'detail');
+  assert.equal(codexRecovered.state, 'ok');
+  assert.equal(codexRecovered.accessRestricted, undefined);
+  assert.equal(accounts.targetAccessRestriction(agent, 'RestrictedCodex'), undefined);
+  assert.ok(Number.isFinite(codexCard().refreshAt));
+
+  // Cross-version transitions (both direct disk version change and replaceAccountCredentialsLocked) must immediately clear old accessRestricted without relying on a follow-up query.
+  t.mock.timers.tick(31000);
+  agent.queryLiveRpc = async () => { codexCalls++; throw new CodexQueryError('账号暂无可用订阅或工作区受限，请在网页端确认订阅状态或重新登录'); };
+  assert.equal((await accounts.refreshAccount(agent, 'RestrictedCodex', true, 'detail')).accessRestricted, true);
+  const codexFile = path.join(store.profileDir('codex', 'RestrictedCodex'), 'auth.json');
+  const nextBytes = variant => {
+    const parsed = JSON.parse(readCredentialFile(codexFile));
+    parsed.tokens.refresh_token = 'rt-' + variant;
+    parsed.last_refresh = new Date(Date.now() + 1000).toISOString();
+    return Buffer.from(JSON.stringify(parsed));
+  };
+  const origBytes = Buffer.from(readCredentialFile(codexFile));
+  atomicWrite(codexFile, nextBytes('disk-v2'));
+  assert.equal(codexCard().meta.snapshot.state, 'unverified');
+  assert.equal(codexCard().meta.snapshot.accessRestricted, undefined);
+  assert.ok(Number.isFinite(codexCard().refreshAt));
+  assert.equal(accounts.targetAccessRestriction(agent, 'RestrictedCodex'), undefined);
+  atomicWrite(codexFile, origBytes);
+  assert.equal(accounts.targetAccessRestriction(agent, 'RestrictedCodex'), '订阅受限');
+  await store.withStoreLock(async () => {
+    const target = accounts.credentialUpdateTarget(agent, 'RestrictedCodex', { allowHealthy: true });
+    await accounts.replaceAccountCredentialsLocked(target, { 'auth.json': nextBytes('replaced-v3') });
+  }, agent.identity(store.profileDir('codex', 'RestrictedCodex')).id);
+  assert.equal(store.readProfileMeta('codex', 'RestrictedCodex').snapshot.accessRestricted, undefined);
+  assert.equal(codexCard().meta.snapshot.state, 'unverified');
+  assert.equal(codexCard().meta.snapshot.accessRestricted, undefined);
+  assert.ok(Number.isFinite(codexCard().refreshAt));
+  assert.equal(accounts.targetAccessRestriction(agent, 'RestrictedCodex'), undefined);
+
+  const agy = new AntigravityAgent(() => 'unified', true, () => ({ state: 'ready' }));
+  t.mock.method(require('../dist/clients'), 'runningClients', async () => []);
+  t.mock.method(require('../dist/antigravity-native'), 'sharedAntigravitySessions', async () => []);
+  t.mock.method(require('../dist/antigravity-native'), 'readNativeToken', () => Buffer.from(JSON.stringify({
+    auth_method: 'consumer', id_token_email: 'live-agy@example.test', token: { access_token: 'live-at', refresh_token: 'live-rt' },
+  })));
+  const prevAgents = [...accounts.ALL_AGENTS];
+  accounts.ALL_AGENTS.splice(0, accounts.ALL_AGENTS.length, agy);
+  t.after(() => accounts.ALL_AGENTS.splice(0, accounts.ALL_AGENTS.length, ...prevAgents));
+  atomicWrite(path.join(store.profileDir('agy', 'SuspendedAgy'), agy.authFiles[0]), JSON.stringify({
+    auth_method: 'consumer', id_token_email: 'suspended@example.test',
+    token: { access_token: 'at-1', refresh_token: 'rt-1', expiry: new Date(Date.now() + 3600_000).toISOString() },
+  }));
+  let agyMode = 'restricted', agyCalls = 0;
+  t.mock.method(agy, 'queryCredential', async () => {
+    agyCalls++;
+    if (agyMode === 'restricted') return { status: { available: true, account: 'suspended@example.test', state: 'error', accessRestricted: true, extra: new AntigravityAccessRestricted().message } };
+    if (agyMode === 'offline') return { status: { available: true, account: 'suspended@example.test', state: 'error', extra: '无法连接 Antigravity 额度服务，请检查网络后重试' } };
+    return { status: { available: true, account: 'suspended@example.test', state: 'ok', plan: 'Google AI Pro', fetchedAt: new Date().toISOString(), quota: { buckets: [] } } };
+  });
+  const agyRestricted = await accounts.refreshAccount(agy, 'SuspendedAgy', true);
+  assert.equal(agyRestricted.accessRestricted, true);
+  const agyCard = () => accounts.dashboard()[0].profiles.find(p => p.name === 'SuspendedAgy');
+  assert.equal(agyCard().refreshAt, Infinity);
+  assert.equal(agyCard().hotRefreshAt, Infinity);
+  t.mock.timers.tick(31000);
+  agyMode = 'offline';
+  const agyOffline = await accounts.refreshAccount(agy, 'SuspendedAgy', true, 'detail');
+  assert.equal(agyOffline.accessRestricted, true);
+  assert.equal(accounts.targetAccessRestriction(agy, 'SuspendedAgy'), '访问受限');
+  t.mock.timers.tick(3600_000);
+  await accounts.refreshAccount(agy, 'SuspendedAgy', false, 'automatic');
+  assert.equal(agyCalls, 2);
+  agyMode = 'ok';
+  const agyRecovered = await accounts.refreshAccount(agy, 'SuspendedAgy', true, 'detail');
+  assert.equal(agyRecovered.state, 'ok');
+  assert.equal(agyRecovered.accessRestricted, undefined);
+  assert.ok(Number.isFinite(agyCard().refreshAt));
 });

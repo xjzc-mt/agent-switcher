@@ -10,7 +10,7 @@ const triggers = ['manual','automatic','tray','cli','unknown'] as const;
 const agents = [...agentIds,'none'] as const;
 export const codexRpcSteps = ['rpc-initialize','rpc-account-read','rpc-rate-limits','rpc-refresh'] as const;
 const steps = ['relay-probe','cached','cooldown','live-session','read-only','access-valid','access-expired','access-missing',
-  'query-start','query-end','query-limited','query-unavailable','query-network','query-access-rejected','query-login-prompt','credential-write','confirm','client-restart','status-read','config-recovery','storage-unavailable',
+  'query-start','query-end','query-limited','query-unavailable','query-network','query-access-rejected','query-restricted','query-login-prompt','credential-write','confirm','client-restart','status-read','config-recovery','storage-unavailable',
   'process-unknown','shared-renewal','shared-login-unchanged','rotation','recovery-found','recovery-complete','pending-commit','refresh-revoked','refresh-reused','refresh-expired',
   'recovery-writer','recovery-owner-unknown','recovery-missing','recovery-conflict','recovery-stored',
   'refresh-invalid','authentication-rejected','account-unavailable','quota-recovery-required',

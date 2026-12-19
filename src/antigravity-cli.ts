@@ -19,6 +19,16 @@ export class AntigravityLoginRequired extends Error {
 export class AntigravityAccessRejected extends QuotaBearerRejected {
   constructor() { super('Antigravity 未接受本次额度查询的访问令牌'); }
 }
+export const antigravityRestrictedHint = '官方当前返回访问受限（403），此类限制通常仅针对该开发工具本身、一般不影响 Gmail 等 Google 主账号；已暂停后台自动刷新，可在官方端核对或申诉，恢复后手动刷新';
+export class AntigravityAccessRestricted extends Error {
+  constructor() { super(antigravityRestrictedHint); }
+}
+function isAntigravityRestrictedError(raw: string): boolean {
+  const reason = raw.replace(/https?:\/\/[^\s"'<>]+/gi, '');
+  if (/<\s*(?:!doctype|html|head|body)\b/i.test(reason)) return false;
+  return /\b(?:PERMISSION_DENIED|TOS_VIOLATION|ACCOUNT_SUSPENDED|USER_DISABLED)\b/i.test(reason) ||
+    /(?:\b(?:403|forbidden)\b[\s\S]{0,160}\b(?:terms of service|tos\b|suspended|disabled|not eligible|ineligible|permission|access denied|violation)|(?:violat(?:ing|ion of) (?:the )?terms of service|access to antigravity has been (?:temporarily )?suspended|(?:service|gemini) has been disabled))/i.test(reason);
+}
 const isolatedLaunchFailed = () => new Error('Windows 未能启动隔离的 Antigravity CLI，请检查安装和目录权限后重试。');
 export const cliTokenPath = antigravityQuotaTokenPath;
 
@@ -248,11 +258,18 @@ export function startAcpLogin(directory: string, allowBrowser = true, original?:
     let message;
     try { message = JSON.parse(line); } catch { return; }
     if (message.id === 1) {
-      if (!message.result) return finish('此版本的 agy 不支持 ACP 登录，请更新官方 CLI');
+      if (!message.result) return finish('此版本的 agy 不支持浏览器登录，请运行 agy update 更新后重试');
       send({ id: 2, method: 'authenticate', params: { methodId: 'oauth-personal' } });
     } else if (message.id === 2) {
-      if (message.error) return finish(/invalid_grant|refresh token.*(?:expired|revoked|invalid)/i.test(message.error.message || '')
-        ? new AntigravityLoginRequired() : '官方 Antigravity 认证失败，请重试或更新凭据');
+      if (message.error) {
+        const errText = [message.error.code, message.error.message, typeof message.error.data === 'string' ? message.error.data : JSON.stringify(message.error.data ?? '')].join(' ');
+        if (isAntigravityRestrictedError(errText)) {
+          stepDiagnostic('query-restricted');
+          return finish(new AntigravityAccessRestricted());
+        }
+        return finish(/invalid_grant|refresh token.*(?:expired|revoked|invalid)/i.test(message.error.message || '')
+          ? new AntigravityLoginRequired() : '官方 Antigravity 认证失败，请重试或更新凭据');
+      }
       result = { plan: antigravityPlan(message.result?._meta?.antigravity?.tier) };
       finish();
     }
@@ -357,6 +374,10 @@ async function readUsage(launch: UsageLaunch, isolatedDirectory?: string): Promi
     const reason = raw.replace(/https?:\/\/[^\s"'<>]+/gi, '');
     const classified = classifyUsageError(raw) ?? (code !== 0 ? classifyUsageError(stderr) : undefined);
     if (classified) throw classified;
+    if (response?.status === 'ERROR' && isAntigravityRestrictedError(reason)) {
+      stepDiagnostic('query-restricted');
+      throw new AntigravityAccessRestricted();
+    }
     if (response?.status === 'ERROR' && /\b(?:401|unauthenticated|invalid_token)\b/i.test(reason)) {
       stepDiagnostic('query-access-rejected');
       throw new AntigravityAccessRejected();

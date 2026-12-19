@@ -9,7 +9,7 @@ import unzipper from 'unzipper';
 import { isSameIdentity, resolveAgent, renameAccountLocked, credentialUpdateTarget, availableCredentialUpdateTarget, replaceAccountCredentialsLocked, updateAccountCredentials, CredentialUpdateTarget, withProfileCredentialLocks, preparedProfileCredentials } from './accounts';
 import type { BaseAgent, Identity } from './agents/base';
 import { STORE_DIR, type ProfileMeta, listProfiles, normalizeSubscription, profileDir, profileExists, profileNameKey, readProfileMeta, writeProfileMeta, validateName, validatePoolName } from './store';
-import { atomicWrite, differentEmail, ensureDir, jwtInfo, readJsonFile } from './utils';
+import { atomicWrite, differentEmail, ensureDir, jwtInfo, parseJsonBytes, readJsonFile } from './utils';
 import { createTemporaryCredentials, pendingAntigravityQuota, removeTemporaryCredentials } from './temporary-credentials';
 import { parseCredentialDocument, type CredentialEntry } from './credential-document';
 import { parseCredentialJson } from './credential-json';
@@ -535,6 +535,9 @@ export async function previewCredentialUpdate(data: Buffer, id: string, name: st
   const existingBytes = agent.readCredentials(profileDir(id, name))[agent.authFiles[0]];
   const stored = rawStored && existingBytes ? normalizeSameGrantBytes(agent, rawStored, existingBytes) : rawStored;
   if (stored && rawStored && stored !== rawStored && group) group.set(agent.authFiles[0], stored);
+  if (id === 'codex' && stored && parseJsonBytes<{ OPENAI_API_KEY?: string }>(stored)?.OPENAI_API_KEY?.trim()) {
+    throw new Error('检测到 API Key（sk-...），不能用于更新登录凭据；如需接入 API，请前往「Codex → + 添加 → API」。');
+  }
   const identity = agent.identityFromBytes(stored);
   if (!identity) throw new Error(`${agent.label} 没有可用的认证凭据`);
   if (!isSameIdentity(target.identity, identity)) throw new Error('凭据不属于此账号或工作区，未进行更新');

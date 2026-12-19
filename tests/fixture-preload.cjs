@@ -100,14 +100,16 @@ contextBridge.exposeInMainWorld('nameTestApi',{
   blockNext:()=>{blockNextRename=true;},
   release:()=>releaseRename?.(),
 });
-let statusReads = 0, failStatusReads = false, refreshSources = [];
+let statusReads = 0, failStatusReads = false, refreshSources = [], staggerTestEnabled = false;
 contextBridge.exposeInMainWorld('refreshTestApi', {
+  staggerEnabled:()=>staggerTestEnabled,
+  setStaggerEnabled:v=>{staggerTestEnabled=!!v;},
   sources:()=>refreshSources,
   clearSources:()=>{refreshSources=[];},
   blockAll:()=>{refreshBarrier=new Promise(resolve=>{releaseRefreshBarrier=resolve;});},
   releaseAll:()=>{refreshBarrier=undefined;releaseRefreshBarrier?.();releaseRefreshBarrier=undefined;},
   reuseNext:()=>{reuseNextRefresh=true;},
-  deferNext:(note='客户端正在运行，暂不验证新凭据')=>{deferredRefreshNote=note;},
+  deferNext:(note='客户端正在运行，暂不验证新凭据',reason='client-renewal')=>{deferredRefreshNote={note,reason};},
   statusReads:()=>statusReads,
   failStatusReads:value=>{failStatusReads=value;},
   stageCurrent:(candidateAge,liveAge)=>{
@@ -120,7 +122,7 @@ contextBridge.exposeInMainWorld('refreshTestApi', {
     data[0].profiles.find(p=>p.isActive).meta.snapshot={available:false,state:'error'};
   },
   expireAll:()=>{for(const p of data[0].profiles)p.meta.snapshot.checkedAt=new Date(Date.now()-600000).toISOString();data[0].status.checkedAt=new Date(Date.now()-600000).toISOString();},
-  ageSnapshots:()=>{for(const p of data[0].profiles){p.meta.snapshot.fetchedAt=new Date(Date.now()-600000).toISOString();p.meta.snapshot.checkedAt=p.meta.snapshot.fetchedAt;}},
+  ageSnapshots:(ageMs=600000)=>{for(const p of data[0].profiles){p.meta.snapshot.fetchedAt=new Date(Date.now()-ageMs).toISOString();p.meta.snapshot.checkedAt=p.meta.snapshot.fetchedAt;}},
   failNext:()=>{failNextRefresh=true;},
   nextCredit:balance=>{nextRefreshCredit=balance;},
 });
@@ -131,12 +133,13 @@ async function fixtureDashboard(retry) {
    if(failStatusReads)throw new Error('模拟账号列表读取失败');
    const parseMins = value => value === 'manual' ? Infinity : Math.max(1, Math.min(1440, Number.parseInt(value, 10) || 5));
    const live = parseMins(settings.liveRefreshInterval), spare = parseMins(settings.spareRefreshInterval);
-   const deadlines = (s, minutes) => {
-     if (s?.available===false || !Number.isFinite(minutes)) return {refreshAt:Infinity,hotRefreshAt:Infinity};
-     return { refreshAt:Date.parse(s?.checkedAt||now)+minutes*60000, hotRefreshAt:Date.parse(s?.checkedAt||now)+Math.min(minutes,2)*60000 };
+   const deadlines = (s, minutes, spare = false) => {
+     if (s?.available===false || s?.accessRestricted || !Number.isFinite(minutes)) return {refreshAt:Infinity,hotRefreshAt:Infinity};
+     const base = Date.parse(s?.checkedAt||now)+minutes*60000;
+     return { refreshAt:base, hotRefreshAt:base };
    };
-   return data.map(a=>({...a,refreshPeriods:{live:live*60000,spare:spare*60000},...deadlines(a.status,live),
-     profiles:a.profiles.map(p=>({...p,...deadlines(p.meta.snapshot,p.isActive?live:spare)}))}));
+   return data.map(a=>({...a,refreshPeriods:{live:live*60000,spare:spare*60000},...deadlines(a.status,live,false),
+     profiles:a.profiles.map(p=>({...p,...deadlines(p.meta.snapshot,p.isActive?live:spare,!p.isActive)}))}));
 }
 contextBridge.exposeInMainWorld('api', {
  getQuotaPaused: async () => false,
@@ -200,7 +203,7 @@ contextBridge.exposeInMainWorld('api', {
    if(id.startsWith('credentials-')){
      const updated=keys.filter(key=>credentialBatch.find(x=>x.key===key)?.state==='update').map(key=>'codex/'+names[key]);
      for(const key of updated){const p=data[0].profiles.find(p=>p.name===key.slice(6));p.meta.snapshot={...p.meta.snapshot,state:'unverified',authExpired:false};}
-     const warnings=importMode==='batch-update-busy'?['账号池凭据已更新，客户端登录尚未同步。请切换到此账号以应用新凭据。']:undefined;
+     const warnings=importMode==='batch-update-busy'?['新凭据已保存，客户端当前仍在使用旧登录；请点击「应用新凭据」或切换到此账号使其生效。']:undefined;
      return {imported:keys.filter(key=>credentialBatch.find(x=>x.key===key)?.state!=='update').map(key=>'codex/'+names[key]),updated,skipped:credentialBatch.filter(x=>x.state==='duplicate').map(x=>({key:x.key,existing:x.duplicate.key})),failed:credentialBatch.filter(x=>x.state==='error'),...(warnings?{warnings}:{})};
    }
    const duplicateKeys=importMode==='duplicates'?keys:[];return {imported:keys.filter(key=>!duplicateKeys.includes(key)),skipped:duplicateKeys.map(key=>({key,existing:'codex/already-saved'}))};
@@ -217,7 +220,7 @@ contextBridge.exposeInMainWorld('api', {
    pendingCredentialUpdate=undefined;
    if(p.isActive && cancelApply) {
      p.isActive=false; a.active=undefined; a.pendingSyncProfile=name;
-     return {ok:true,agent:id,profile:name,warning:'账号池凭据已更新，客户端登录尚未同步'};
+     return {ok:true,agent:id,profile:name,warning:'新凭据已保存，客户端当前仍在使用旧登录；请点击「应用新凭据」或切换到此账号使其生效。'};
    }
    return {ok:true,agent:id,profile:name};
  },
@@ -235,11 +238,12 @@ contextBridge.exposeInMainWorld('api', {
    status.checkedAt=new Date().toISOString();
    if(deferredRefreshNote){
      status.state='unverified';
-     status.extra=deferredRefreshNote;
+     status.unverifiedReason=deferredRefreshNote.reason;
+     status.extra=deferredRefreshNote.note;
      deferredRefreshNote=undefined;
      return status;
    }
-   if(status.state==='unverified'){status.state='ok';status.authExpired=false;delete status.extra;}
+   if(status.state==='unverified'){status.state='ok';status.authExpired=false;delete status.extra;delete status.unverifiedReason;}
    status.fetchedAt=status.checkedAt;
    if(nextRefreshCredit!==undefined){status.quota.credits={balance:nextRefreshCredit};nextRefreshCredit=undefined;}
    return status;

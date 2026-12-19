@@ -40,6 +40,7 @@ function policyIssue(layer: Layer) {
 export interface CodexConfig {
   blocked?: string;
   recovery?: string;
+  idleNotice?: string;
   unknownStorage?: boolean;
   profileFile?: string;
   broken?: string;
@@ -159,9 +160,13 @@ export function inspectCodexConfig(home: string, isolated = false, system = syst
           } catch { /* Invalid routes cannot be saved as a usable relay. Keep the original file login. */ }
         }
       }
+      const reason = builtin ? '当前使用 Codex 内置模型服务' : state.broken ? '当前 Codex 配置文件（TOML）无法解析' :
+        state.drop.has('model_provider') ? '当前模型服务配置不完整或无效' :
+        state.drop.has('profile') ? '当前配置档案影响登录或服务选择' : '当前 Codex 配置需要调整';
+      state.idleNotice = `${reason}，点击下方任意项「切换」即可自动备份并恢复官方配置`;
       state.recovery = [
-        builtin ? '当前使用 Codex 内置模型服务。' : state.drop.has('model_provider') ? '当前模型服务配置不完整或无效。' :
-          state.drop.has('profile') ? '当前配置档案影响登录或服务选择。' : '当前 Codex 配置需要调整。',
+        `${builtin ? '当前使用 Codex 内置模型服务' : state.drop.has('model_provider') ? '当前模型服务配置不完整或无效' :
+          state.drop.has('profile') ? '当前配置档案影响登录或服务选择' : '当前 Codex 配置需要调整'}。`,
         '将恢复默认服务设置，再应用所选账号。',
         (state.unknownStorage || state.drop.has('cli_auth_credentials_store')) && '切换后使用文件凭据，原钥匙串登录不会删除。',
         state.broken && 'TOML 无法解析，将先备份损坏文件为 .bak，再重建配置。',
