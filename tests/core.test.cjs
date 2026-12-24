@@ -294,23 +294,24 @@ test('live quota cache is invalidated after external login changes identity', as
 
 test('preferences migrate legacy files and preserve independent options on partial writes', async () => {
   const settings = require('../dist/settings');
-  assert.deepEqual(settings.readSettings(), {showResetTimes:true,openPrivateLogin:true,liveRefreshInterval:'manual',spareRefreshInterval:'manual'});
+  assert.deepEqual(settings.readSettings(), {showResetTimes:true,openPrivateLogin:true,passwordlessExport:false,liveRefreshInterval:'manual',spareRefreshInterval:'manual'});
   fs.mkdirSync(store.STORE_DIR,{recursive:true});
   fs.writeFileSync(path.join(store.STORE_DIR,'settings.json'), JSON.stringify({showResetTimes:true,autoRefreshInterval:'5m'}));
-  assert.deepEqual(settings.readSettings(), {showResetTimes:true,openPrivateLogin:true,liveRefreshInterval:'1m',spareRefreshInterval:'5m'});
+  assert.deepEqual(settings.readSettings(), {showResetTimes:true,openPrivateLogin:true,passwordlessExport:false,liveRefreshInterval:'1m',spareRefreshInterval:'5m'});
   fs.writeFileSync(path.join(store.STORE_DIR,'settings.json'), JSON.stringify({showResetTimes:false,priorities:['reset','week','5h'],autoRefreshInterval:'15m'}));
-  assert.deepEqual(settings.readSettings(), {showResetTimes:false,openPrivateLogin:true,liveRefreshInterval:'3m',spareRefreshInterval:'15m'});
-  await settings.saveSettings({showResetTimes:false,openPrivateLogin:false,liveRefreshInterval:'1m',spareRefreshInterval:'manual'});
+  assert.deepEqual(settings.readSettings(), {showResetTimes:false,openPrivateLogin:true,passwordlessExport:false,liveRefreshInterval:'3m',spareRefreshInterval:'15m'});
+  await settings.saveSettings({showResetTimes:false,openPrivateLogin:false,passwordlessExport:true,liveRefreshInterval:'1m',spareRefreshInterval:'manual'});
   await settings.saveSettings({showResetTimes:true});
-  const value = {showResetTimes:true,openPrivateLogin:false,liveRefreshInterval:'1m',spareRefreshInterval:'manual'};
+  const value = {showResetTimes:true,openPrivateLogin:false,passwordlessExport:true,liveRefreshInterval:'1m',spareRefreshInterval:'manual'};
   assert.deepEqual(settings.readSettings(),value);
   await settings.saveSettings({showResetTimes:true,liveRefreshInterval:'390m',spareRefreshInterval:'9999m'});
-  assert.deepEqual(settings.readSettings(), {showResetTimes:true,openPrivateLogin:false,liveRefreshInterval:'390m',spareRefreshInterval:'1440m'});
+  assert.deepEqual(settings.readSettings(), {showResetTimes:true,openPrivateLogin:false,passwordlessExport:true,liveRefreshInterval:'390m',spareRefreshInterval:'1440m'});
   await settings.saveSettings({showResetTimes:true,liveRefreshInterval:'0m',spareRefreshInterval:'invalid'});
-  assert.deepEqual(settings.readSettings(), {showResetTimes:true,openPrivateLogin:false,liveRefreshInterval:'manual',spareRefreshInterval:'manual'});
+  assert.deepEqual(settings.readSettings(), {showResetTimes:true,openPrivateLogin:false,passwordlessExport:true,liveRefreshInterval:'manual',spareRefreshInterval:'manual'});
   await settings.saveSettings(value);
   await assert.rejects(settings.saveSettings({showResetTimes:'false'}), /无效/);
   await assert.rejects(settings.saveSettings({showResetTimes:true,openPrivateLogin:'false'}), /无效/);
+  await assert.rejects(settings.saveSettings({showResetTimes:true,passwordlessExport:'true'}), /无效/);
   assert.deepEqual(settings.readSettings(), value);
 });
 

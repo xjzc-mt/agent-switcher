@@ -1,6 +1,7 @@
 import { BaseAgent } from '../agents/base';
 import { readRelay, relayStatus, relaySummary } from '../codex-relay';
 import { scanRelayUsage } from '../codex-relay-usage';
+import { scanClaudeRelayUsage } from '../claude-relay-usage';
 import { listProfiles, profileDir, readProfileMeta } from '../store';
 import { activeProfile } from '../accounts';
 
@@ -38,9 +39,10 @@ export async function runList(agents: BaseAgent[], filterAgentId?: string): Prom
         const dir = profileDir(agent.id, p);
         const files = agent.readCredentials(dir);
         if (!agent.identity(dir, files)) brokenReason = '凭据不可用';
-        const auth = agent.id === 'codex' && readRelay(files['auth.json']);
+        const auth = (agent.id === 'codex' || agent.id === 'claude') && readRelay(files['auth.json']);
         if (auth) {
-          const { relay } = relayStatus(auth, scan ??= scanRelayUsage(agent.homeDir), readProfileMeta(agent.id, p).relayProbe);
+          const scanner = scan ??= (agent.id === 'claude' ? scanClaudeRelayUsage(agent.homeDir) : scanRelayUsage(agent.homeDir));
+          const { relay } = relayStatus(auth, scanner, readProfileMeta(agent.id, p).relayProbe, undefined, agent.id === 'claude' ? 'anthropic' : 'openai');
           detail = ` [API] ${relay.host} · ${relaySummary(relay)}`;
         }
       } catch (error) {

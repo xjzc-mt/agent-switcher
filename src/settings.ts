@@ -7,6 +7,7 @@ export type SpareRefreshInterval = MinuteRefreshInterval | 'manual';
 export interface Settings {
   showResetTimes: boolean;
   openPrivateLogin: boolean;
+  passwordlessExport: boolean;
   liveRefreshInterval: LiveRefreshInterval;
   spareRefreshInterval: SpareRefreshInterval;
 }
@@ -42,6 +43,7 @@ export function readSettings(): Settings {
     spareRefreshInterval: spareInterval(stored?.spareRefreshInterval, stored?.autoRefreshInterval),
     showResetTimes: typeof stored?.showResetTimes === 'boolean' ? stored.showResetTimes : true,
     openPrivateLogin: typeof stored?.openPrivateLogin === 'boolean' ? stored.openPrivateLogin : true,
+    passwordlessExport: typeof stored?.passwordlessExport === 'boolean' ? stored.passwordlessExport : false,
   };
 }
 // Keep the account list and explicit refresh available when preferences cannot be read.
@@ -54,11 +56,13 @@ export function readRefreshIntervals(): { live: LiveRefreshInterval; spare: Spar
 export async function saveSettings(settings: Settings): Promise<Settings> {
   if (typeof settings?.showResetTimes !== 'boolean') throw new Error('无效的显示设置');
   if (settings.openPrivateLogin !== undefined && typeof settings.openPrivateLogin !== 'boolean') throw new Error('无效的登录设置');
+  if (settings.passwordlessExport !== undefined && typeof settings.passwordlessExport !== 'boolean') throw new Error('无效的导出设置');
   return withStoreLock(async () => {
     const previous = readSettings();
     const clean: Settings = {
       showResetTimes: settings.showResetTimes,
       openPrivateLogin: settings.openPrivateLogin ?? previous.openPrivateLogin,
+      passwordlessExport: settings.passwordlessExport ?? previous.passwordlessExport,
       liveRefreshInterval: settings.liveRefreshInterval === undefined ? previous.liveRefreshInterval : liveInterval(settings.liveRefreshInterval),
       spareRefreshInterval: settings.spareRefreshInterval === undefined ? previous.spareRefreshInterval : spareInterval(settings.spareRefreshInterval),
     };

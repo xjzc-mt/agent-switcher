@@ -16,12 +16,19 @@ test('buildSite outputs all referenced local assets, images, analytics tag, and 
   try {
     const existing = path.join(tmpDir, 'index.html');
     fs.writeFileSync(existing, 'existing project');
+    fs.writeFileSync(path.join(tmpDir, '.DS_Store'), 'finder');
     assert.throws(() => buildSite(tmpDir), /已有文件已保留/);
     assert.equal(fs.readFileSync(existing, 'utf8'), 'existing project');
+    assert.equal(fs.existsSync(path.join(tmpDir, '.DS_Store')), true);
     fs.unlinkSync(existing);
+    buildSite(tmpDir); // Empty directory with only Finder .DS_Store builds cleanly and cleans .DS_Store.
+    assert.equal(fs.existsSync(path.join(tmpDir, '.DS_Store')), false);
+    fs.writeFileSync(path.join(tmpDir, '.DS_Store'), 'finder-root');
+    fs.writeFileSync(path.join(tmpDir, 'images', '.DS_Store'), 'finder-sub');
+    fs.writeFileSync(path.join(tmpDir, '.nojekyll'), ''); // A pre-1.0.1 build with Finder .DS_Store can be rebuilt in place.
     buildSite(tmpDir);
-    fs.writeFileSync(path.join(tmpDir, '.nojekyll'), ''); // A pre-1.0.1 build can be rebuilt in place.
-    buildSite(tmpDir);
+    assert.equal(fs.existsSync(path.join(tmpDir, '.DS_Store')), false);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'images', '.DS_Store')), false);
 
     assert.equal(fs.existsSync(path.join(tmpDir, '.nojekyll')), true);
     assert.equal(fs.existsSync(path.join(tmpDir, 'install.sh')), true);
@@ -35,6 +42,18 @@ test('buildSite outputs all referenced local assets, images, analytics tag, and 
     assert.match(html, /src="https:\/\/cloud\.umami\.is\/script\.js"/);
     assert.match(html, /data-website-id="aa7791da-6dac-4ae1-817d-4d93524607de"/);
     assert.match(html, /data-domains="xjzc-mt\.github\.io"/);
+    assert.match(html, /name="robots" content="noai, noimageai"/);
+    const robotsTxt = fs.readFileSync(path.join(tmpDir, 'robots.txt'), 'utf8');
+    assert.match(robotsTxt, /RFC 9309/);
+    assert.match(robotsTxt, /User-agent: ClaudeBot\nDisallow: \//);
+    assert.match(robotsTxt, /User-agent: anthropic-ai\nDisallow: \//);
+    const licenseTxt = fs.readFileSync(path.join(ROOT, 'LICENSE'), 'utf8');
+    assert.match(licenseTxt, /GNU GENERAL PUBLIC LICENSE\s+Version 3/);
+    assert.equal(licenseTxt.endsWith('\n') && !licenseTxt.endsWith('\n\n'), true, 'LICENSE must not have trailing blank line');
+    const noticeTxt = fs.readFileSync(path.join(ROOT, 'NOTICE'), 'utf8');
+    assert.match(noticeTxt, /ClaudeBot/);
+    assert.match(noticeTxt, /Private use and local modifications that you do not convey require no\s+source disclosure/);
+    assert.match(noticeTxt, /无需公开修改后的源码/);
 
     const pkgVersion = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
     assert.ok(html.includes(`data-release-version="${pkgVersion}"`));

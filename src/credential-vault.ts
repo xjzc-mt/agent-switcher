@@ -140,8 +140,8 @@ function poolFiles(includeStaging = false, corrupted?: string[]): string[] {
     }
   }
   const files: string[] = [];
-  // Retired ciphertext still needs the original vault key. Only inspect it when checking for key loss.
-  const names = includeStaging ? { ...credentialNames, claude: '.credentials.json' } : credentialNames;
+  // Retired dotfile ciphertext (such as legacy .credentials.json) is automatically picked up via dotfile scan when includeStaging is true.
+  const names = credentialNames;
   for (const base of roots) {
     for (const [agent, name] of Object.entries(names)) {
       const directory = path.join(base, agent);

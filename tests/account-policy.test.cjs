@@ -329,3 +329,20 @@ test('AccountRefreshQueue dispatches the first job and detail jobs immediately w
   await q2.request('c4', { id: 'codex', profile: 'Auto2', source: 'automatic' }, { automatic: true });
   assert.ok(events[3].at - events[1].at >= 100, 'Automatic job after queue drain still respects the automatic stagger gap');
 });
+
+test('Claude API entries share the API (__relay__) plan group and sort by name without falling into unknown plan', () => {
+  const relayStatus = { state: 'ok', relay: { baseUrl: 'https://api.deepseek.com/anthropic' } };
+  const modeOnlyStatus = { state: 'unverified', authMode: 'ags_relay' };
+  for (const status of [relayStatus, modeOnlyStatus]) {
+    assert.deepEqual(policy.planInfo(status, 'claude'), { key: '__relay__', label: 'API', tier: '' });
+  }
+  assert.equal(policy.defaultPlanRank(policy.planInfo(relayStatus, 'claude'), 'claude'),
+    policy.defaultPlanRank(policy.planInfo(relayStatus, 'codex'), 'codex'));
+  const items = [
+    { name: '智谱 GLM', status: relayStatus },
+    { name: 'Anthropic 官方', status: modeOnlyStatus },
+    { name: 'DeepSeek', status: relayStatus },
+  ];
+  assert.deepEqual(items.sort((a, b) => policy.compare(a, b, now, 'claude')).map(x => x.name),
+    ['智谱 GLM', 'Anthropic 官方', 'DeepSeek'].sort((a, b) => a.localeCompare(b, 'zh-CN')));
+});

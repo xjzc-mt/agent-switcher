@@ -43,10 +43,42 @@ module.exports = suite(
     assert.equal(await run(`$('saveModalOverlay').open`),true);
     await run(`closeSaveModal();delete agentsData[0].profiles[3].meta.snapshot.authFailure;renderWorkbench()`);
     assert.equal(await run(`document.querySelector('[data-profile="备用账号"] .card-actions button').dataset.action`),'handleSwitchProfile');
-    await run(`openAccountDetails('codex','团队账号')`);
-    assert.equal(await run(`document.querySelector('[data-account-details] .detail-status-note').innerText`),'请检查网络或代理后点击刷新重试');
+    await run(`agentsData[0].profiles[2].meta.snapshot.extra='官方服务暂不可用（HTTP 503），无需重新登录，请稍后刷新重试；OpenAI 官方状态页当前报告相关服务波动';renderWorkbench();openAccountDetails('codex','团队账号')`);
+    assert.equal(await run(`document.querySelector('[data-account-details] .detail-status').textContent`),'服务暂忙');
+    assert.equal(await run(`document.querySelectorAll('[data-account-details] .detail-status-note').length`),1);
+    assert.equal(await run(`document.querySelector('[data-account-details] .detail-status-note').innerText`),'官方服务暂不可用（HTTP 503），无需重新登录，请稍后刷新重试；OpenAI 官方状态页当前报告相关服务波动');
     assert.equal(await run(`document.querySelector('[data-account-details] [data-action="openCredentialUpdate"]')`),null);
-    await run(`document.querySelector('[data-account-details]').dismissAccountDialog()`);
+    const toastCheck = await run(`(async()=>{
+      const orig=requestRefresh;
+      const errResult={available:true,state:'error',extra:'官方服务暂不可用（HTTP 503），无需重新登录，请稍后刷新重试；OpenAI 官方状态页当前报告相关服务波动'};
+      try {
+        requestRefresh=async()=>errResult;
+        await refreshSelected('codex','团队账号',true);
+        const openToast=document.querySelector('#toastBox .toast-message')?.textContent;
+        requestRefresh=async()=>({relay:{probeError:'连接超时',detail:'连接超时（8000ms），请检查服务地址与网络'}});
+        await refreshSelected('codex','团队账号',true);
+        const openRelayToast=document.querySelector('#toastBox .toast-message')?.textContent;
+        let finishPending;
+        requestRefresh=()=>new Promise(resolve=>{finishPending=resolve;});
+        const dialog=document.querySelector('[data-account-details]');
+        const inflight=refreshSelected('codex','团队账号',true);
+        dialog.querySelector('[data-close-dialog]').click();
+        const duringClosing=dialog.open&&dialog.hasAttribute('data-closing');
+        finishPending(errResult);
+        await inflight;
+        const closingToast=document.querySelector('#toastBox .toast-message')?.textContent;
+        await new Promise(resolve=>{const wait=()=>document.querySelector('[data-account-details]')?setTimeout(wait,15):resolve();wait();});
+        const afterClosedToast=document.querySelector('#toastBox .toast-message')?.textContent;
+        document.querySelector('#toastBox').hidePopover();
+        return {openToast,openRelayToast,duringClosing,closingToast,afterClosedToast};
+      } finally { requestRefresh=orig; }
+    })()`);
+    assert.equal(toastCheck.openToast,'刷新失败：服务暂忙');
+    assert.equal(toastCheck.openRelayToast,'测速失败：连接超时');
+    assert.equal(toastCheck.duringClosing,true);
+    assert.equal(toastCheck.closingToast,'官方服务暂不可用（HTTP 503），无需重新登录，请稍后刷新重试；OpenAI 官方状态页当前报告相关服务波动');
+    assert.equal(toastCheck.afterClosedToast,toastCheck.closingToast);
+    await run(`agentsData[0].profiles[2].meta.snapshot.extra='请检查网络或代理后点击刷新重试'`);
     await run(`document.querySelector('[data-profile="工作账号"].account-card').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,button:2}))`);
     assert.match(await run(`document.querySelector('dialog[open] .detail-status-row').textContent`),/凭据失效.*上次额度/);
     assert.equal(await run(`document.querySelector('dialog[open] .detail-status-note').innerText`),'登录凭据已失效，请更新凭据重新登录');
@@ -181,6 +213,36 @@ module.exports = suite(
     assert.match(manualExpiredToast, /凭据失效账号已跳过批量刷新.*点击「更新」/);
     assert.equal(expiredRefreshCalls, 0);
     assert.deepEqual([unassignedTitle, hasRecheck],['配置待恢复',true]);
+    // Restricted accounts highlight paused auto-refresh in red inside the details dialog while keeping ordinary network warnings amber.
+    await run(`(async()=>{
+      const saved=structuredClone(agentsData[0]);
+      agentsData[0].status={...agentsData[0].status,state:'error',authExpired:false,accessRestricted:true,extra:'账号暂无可用订阅或工作区受限，已暂停自动刷新；请在网页端确认恢复后在详情中单独刷新或重新登录'};
+      agentsData[0].profiles[0].meta.snapshot={...agentsData[0].status};
+      renderWorkbench();
+      openAccountDetails('codex','个人主力');
+      const statusEl=document.querySelector('[data-account-details] .detail-status');
+      const noteEl=document.querySelector('[data-account-details] .detail-status-note');
+      window.__restrictedDetail=[statusEl?.className,statusEl?.textContent,noteEl?.className,getComputedStyle(statusEl).color===getComputedStyle(noteEl).color];
+      await document.querySelector('[data-account-details]').dismissAccountDialog();
+      agentsData[0].status={...saved.status,state:'error',authExpired:false,accessRestricted:false,extra:'网络异常，请检查网络或代理后重试'};
+      agentsData[0].profiles[0].meta.snapshot={...agentsData[0].status};
+      renderWorkbench();
+      openAccountDetails('codex','个人主力');
+      const warnEl=document.querySelector('[data-account-details] .detail-status');
+      const warnNoteEl=document.querySelector('[data-account-details] .detail-status-note');
+      window.__warnDetail=[warnEl?.className,warnEl?.textContent,warnNoteEl?.className];
+      await document.querySelector('[data-account-details]').dismissAccountDialog();
+      agentsData[0]=saved; renderWorkbench();
+    })()`);
+    const [rStatusCls, rStatusText, rNoteCls, sameRedColor] = await run(`window.__restrictedDetail`);
+    assert.match(rStatusCls, /is-restricted/);
+    assert.match(rStatusText, /订阅受限 · 已暂停自动刷新/);
+    assert.match(rNoteCls, /is-restricted/);
+    assert.equal(sameRedColor, true);
+    const [wStatusCls, wStatusText, wNoteCls] = await run(`window.__warnDetail`);
+    assert.match(wStatusCls, /is-warning/);
+    assert.doesNotMatch(wStatusText, /已暂停自动刷新/);
+    assert.doesNotMatch(wNoteCls, /is-restricted/);
     await run(`localStorage.clear()`);
   },
 );

@@ -16,17 +16,30 @@ module.exports = suite({ additionalArguments:['--test-relay','--test-tray-menu']
     const clients = mockIdleClients();
     const accounts = require('../dist/accounts');
     const { codexAgent } = require('../dist/agents/codex');
+    const { claudeAgent } = require('../dist/agents/claude');
     assert.equal(codexAgent.homeDir, path.join(root,'.codex'));
+    assert.equal(claudeAgent.homeDir, path.join(root,'.claude'));
     assert.ok(require('../dist/store').STORE_DIR.startsWith(root + path.sep));
     const { initializeDiagnostics, exportDiagnostics } = require('../dist/diagnostics');
     const logDir = path.join(root,'diagnostics');
     initializeDiagnostics(logDir,'0.1.7');
-    const requests = [], balanceRequests = [], refreshes = [];
+    const requests = [], balanceRequests = [], refreshes = [], restarts = [];
     let holdResponse;
     const server = require('node:http').createServer((req,res) => {
+      if (req.url === '/anthropic/v1/models') {
+        requests.push(req.url);
+        res.setHeader('Content-Type','application/json');
+        if (req.headers.authorization === 'Bearer bad' || req.headers['x-api-key'] === 'bad') res.statusCode = 401;
+        const send = () => res.end(JSON.stringify(res.statusCode === 401
+          ? { error:{ message:'invalid key' } }
+          : { data:[{id:'deepseek-chat'},{id:'deepseek-reasoner'},{id:'claude-sonnet-4-6'}] }));
+        if (holdResponse) holdResponse(send);
+        else send();
+        return;
+      }
       if (!req.url.endsWith('/models')) {
         balanceRequests.push([req.url, req.headers.authorization]);
-        if (req.url === '/v1/usage' && req.headers.authorization === 'Bearer sk-example-live') {
+        if (req.url === '/v1/usage' && ['Bearer sk-example-live','Bearer sk-example-b'].includes(req.headers.authorization)) {
           return res.end(JSON.stringify({ isValid:true, unit:'USD', remaining:48.25 }));
         }
         res.statusCode = 404;
@@ -43,7 +56,9 @@ module.exports = suite({ additionalArguments:['--test-relay','--test-tray-menu']
     const handlers = {
       getStatus:accounts.dashboard, addRelay:accounts.addRelayAccount, editRelay:accounts.editRelayAccount,
       probeRelay:accounts.probeRelayDraft, saveCurrentRelay:accounts.saveCurrentRelay,
-      previewDeleteProfile:(_id,name)=>accounts.previewRemoveAccount(codexAgent,name),
+      previewDeleteProfile:(id,name)=>accounts.previewRemoveAccount(accounts.resolveAgent(id || 'codex'),name),
+      useProfile:(id,name)=>accounts.useAccount(accounts.resolveAgent(id),name),
+      restartClient:(id)=>{ restarts.push(id); return { ok:true, message:'客户端已重启' }; },
       refreshAccount:(id,name,force,source)=>{
         refreshes.push([name,source]);
         return accounts.refreshAccount(accounts.resolveAgent(id),name,force,source);
@@ -210,6 +225,34 @@ module.exports = suite({ additionalArguments:['--test-relay','--test-tray-menu']
       assert.equal(await run("qa('.relay-usage .relay-flow-arrow,.relay-usage .relay-io').length"),0);
       assert.deepEqual(await run("qa('.relay-usage .relay-sep').map(el=>el.offsetHeight)"),[22,22,22]);
       assert.equal(await run("q('.relay-heading span').textContent"),'可见模型（未限制，使用客户端默认）');
+      assert.equal(await run("q('.relay-balance-note')"),null);
+      await run(`(() => {
+        const live = agentsData[0].profiles.find(p => p.name === 'Live').meta.snapshot.relay;
+        window.prevLiveRelay = { ...live };
+        Object.assign(live, { balanceUnlimited:true, balanceUsedText:'$17.31', balanceText:'不限额', balanceCompact:'不限额', balanceTight:'不限额' });
+        agentsData[0].status.relay = live;
+        renderWorkbench();
+        syncTray(true);
+        updateAccountDetails();
+      })()`);
+      assert.equal(await run("q('.relay-header-balance .relay-balance-val').innerText"),'不限额');
+      assert.equal(await run("q('.relay-header-balance').dataset.tooltip"),'令牌为无限额度（已用 $17.31），在网站控制台改为具体额度可显示余额');
+      assert.equal(await run("q('.relay-balance-note')?.innerText"),'令牌为无限额度（已用 $17.31），在网站控制台改为具体额度可显示余额');
+      assert.equal(await run("q('.relay-usage .relay-metrics').scrollWidth<=q('.relay-usage').clientWidth"),true);
+      assert.deepEqual(await cardSize(),liveSize);
+      assert.deepEqual(await run("[trayGroups[0].current.relay.balanceUnlimited,trayGroups[0].current.relay.balanceUsedText]"),[true,'$17.31']);
+      await run(`(() => {
+        Object.assign(agentsData[0].profiles.find(p => p.name === 'Live').meta.snapshot.relay, window.prevLiveRelay);
+        agentsData[0].status.relay = agentsData[0].profiles.find(p => p.name === 'Live').meta.snapshot.relay;
+        renderWorkbench();
+        syncTray(true);
+        updateAccountDetails();
+      })()`);
+      await click('[data-action="handleExportProfile"]');
+      await until("!!q('dialog.export-dialog[open]')");
+      await click('dialog.export-dialog[open] [data-export-tab="plain"] input');
+      assert.deepEqual(await run("({disabled:q('dialog.export-dialog[open] [data-export-format=rt]').disabled,sub:q('dialog.export-dialog[open] [data-export-format=rt]>span').textContent})"), { disabled: true, sub: '无可用 RT' });
+      await click('dialog.export-dialog[open] [data-cancel]');
       await click('[data-close-dialog]');
       await until("!q('[data-account-details]')");
       await run("handleTrayCommand({action:'refresh',agent:'codex'})");
@@ -417,7 +460,12 @@ module.exports = suite({ additionalArguments:['--test-relay','--test-tray-menu']
         await click('.relay-usage [data-star-model="'+name+'"]');
         await until(`!!q('.relay-usage [data-star-model="${name}"][aria-pressed=true]') && !!q('.toast-item.ok')`);
         assert.deepEqual(await run("qa('#toastBox .toast-message').map(el=>el.textContent)"),['可见模型已更新，重启客户端后生效']);
+        assert.equal(await run("q('#toastBox .toast-action')?.textContent"),'立即重启');
+        assert.equal(await run("q('.relay-restart-note [data-action=restartRelayClient]')?.textContent"),'立即重启');
       }
+      await click('#toastBox .toast-action');
+      await until("q('#toastBox .toast-message')?.textContent==='客户端已重启' && !q('.relay-restart-note')");
+      assert.deepEqual(restarts,['codex']);
       mockIdleClients();
       await click('[data-action=handleDeleteProfile]');
       await until("!!q('[data-delete-logout]')");
@@ -430,6 +478,112 @@ module.exports = suite({ additionalArguments:['--test-relay','--test-tray-menu']
       await until("agentsData[0].active==='127.0.0.1'");
       assert.equal(await run("!!q('[data-action=saveCurrentRelay]')"),false);
       assert.equal(requests.length,14);
+
+      // Claude Code API flow: lit-up sidebar, grayed-out official login, 2x2 four-slot model mapping, and ~/.claude/settings.json sync.
+      const claudeUrl = 'http://127.0.0.1:' + server.address().port + '/anthropic';
+      await click('#nav-claude');
+      assert.equal(await run('currentTab'),'claude');
+      assert.equal(await run("q('.platform-empty .is-disabled-action')?.getAttribute('aria-disabled')"),'true');
+      await click('.platform-empty [data-action="openSaveModal"][data-tab="relay"]');
+      assert.deepEqual(await run("[activeDialog.tab,q('#addTab-local').getAttribute('aria-disabled'),qa('#addPanel-relay [data-claude-slot]').length]"),
+        ['relay','true',4]);
+      // Verify single-layer clean input focus (no double bright purple outline on 4-slot inputs).
+      await run("q('[data-claude-slot=model]').focus()");
+      assert.equal(await run("getComputedStyle(q('[data-claude-slot=model]')).outlineStyle"),'none');
+      await run(`fill('#relayName','ClaudeDS');fill('#addPanel-relay .relay-url','${claudeUrl}');fill('#addPanel-relay .relay-key','sk-example-live')`);
+      await click('[data-action=fetchRelayModels]');
+      await until("qa('#relayPicker [data-action=pickClaudeModel]').length===3");
+      await click('#relayPicker [data-star-model="deepseek-chat"]');
+      assert.equal(await run("q('[data-claude-slot=model]').value"),'deepseek-chat');
+      await click('[data-action=syncClaudeSlots]');
+      assert.deepEqual(await run("qa('#relayPicker [data-claude-slot]').map(i=>i.value)"),
+        ['deepseek-chat','deepseek-chat','deepseek-chat','deepseek-chat']);
+      await click('#relayPicker [data-slot-cell="opus"]');
+      await click('#relayPicker [data-star-model="deepseek-reasoner"]');
+      assert.equal(await run("q('[data-claude-slot=opus]').value"),'deepseek-reasoner');
+      await click('#btnConfirmSave');
+      await until("agentsData.find(a=>a.id==='claude')?.profiles.length===1 && !$('saveModalOverlay').open");
+      await click('.relay-card [data-action="handleSwitchProfile"]');
+      await until("agentsData.find(a=>a.id==='claude')?.active==='ClaudeDS'");
+      // Claude active card must not show desktop client restart button and writes ~/.claude/settings.json on disk.
+      assert.equal(await run("!!q('.active-session-card .btn-restart-client')"),false);
+      const writtenClaudeSettings = JSON.parse(fs.readFileSync(path.join(claudeAgent.homeDir,'settings.json'),'utf8'));
+      assert.equal(writtenClaudeSettings.env.ANTHROPIC_BASE_URL, claudeUrl);
+      assert.equal(writtenClaudeSettings.env.ANTHROPIC_AUTH_TOKEN, 'sk-example-live');
+      assert.equal(writtenClaudeSettings.env.ANTHROPIC_MODEL, 'deepseek-chat');
+      assert.equal(writtenClaudeSettings.env.ANTHROPIC_DEFAULT_OPUS_MODEL, 'deepseek-reasoner');
+      // Right-click detail dialog allows live slot clearing and macOS tray exposes the claude group.
+      await run("openAccountDetails('claude','ClaudeDS')");
+      await click('dialog[open] [data-action=clearClaudeSlot][data-slot=haiku]');
+      await until("!(agentsData.find(a=>a.id==='claude').status.relay.claudeModels?.haiku)");
+      assert.equal(JSON.parse(fs.readFileSync(path.join(claudeAgent.homeDir,'settings.json'),'utf8')).env.ANTHROPIC_DEFAULT_HAIKU_MODEL, undefined);
+      assert.equal(await run("lastTrayState?.groups?.some(g=>g.id==='claude' && g.current?.label==='ClaudeDS')"), true);
+      await click('[data-close-dialog]');
+      await until("!q('[data-account-details]')");
+
+      // Spare Claude API cards must group under API (__relay__), align 3/4-col row headers, and isolate detail probe busy states per platform.
+      await accounts.addRelayAccount({ agent:'claude', name:'A', base_url:claudeUrl, api_key:'bad' });
+      await accounts.addRelayAccount({ agent:'claude', name:'B', base_url:claudeUrl, api_key:'sk-example-b' });
+      await run("loadStatus()");
+      await run("setAccountLayout('cards')");
+      assert.deepEqual(await run("qa('#accountGrid .account-plan-group').map(g=>[g.dataset.family,g.querySelector('.account-group-name')?.textContent.trim(),g.querySelector('.group-count')?.textContent.trim()])"),
+        [['__relay__','API','2']]);
+      assert.deepEqual(await run("qa('#accountGrid .relay-card').map(c=>c.dataset.profile)"), ['A','B']);
+      assert.deepEqual(await run("lastTrayState.groups.find(g=>g.id==='claude').alternates.map(a=>[a.name,a.group,a.plan])"),
+        [['A','API','API'],['B','API','API']]);
+      await run("setAccountLayout('rows')");
+      await until("q('#accountGrid .relay-card')?.offsetHeight===44");
+      assert.equal(await run("q('#accountGrid [data-family=__relay__]').classList.contains('has-relay-balance')"), false);
+      assert.deepEqual(await run("qa('#accountGrid [data-family=__relay__] .row-window-head span').map(s=>s.innerText)"), ['吞吐','缓存','已用']);
+      assert.ok(await run(`qa('#accountGrid [data-family=__relay__] .row-window-head span').every((h,i)=>{
+        const cell=qa('.relay-card[data-profile=B] .relay-compact>div')[i];
+        return Math.abs(cell.getBoundingClientRect().left-h.getBoundingClientRect().left)<1;
+      })`));
+
+      // Detail speed-test & model-sync busy states on Claude 'B' (initial fetch + catalog refresh) and cross-platform 'A' isolation + failure recovery.
+      await run("openAccountDetails('claude','B')");
+      assert.equal(await run("qa('dialog[open] [data-action=refreshRelay]').length"), 2);
+      await checkProbe('dialog[open] .relay-line '+detailButtons, 'dialog[open] '+detailButtons, 16);
+      assert.equal(await run("qa('dialog[open] [data-action=pickClaudeModel]').length"), 3);
+      await checkProbe('dialog[open] .relay-tools '+detailButtons, 'dialog[open] '+detailButtons, 17);
+      assert.equal(await run("updateAccountDetails(); document.activeElement===q('dialog[open] .relay-tools [data-action=refreshRelay]')"), true);
+      await click('[data-close-dialog]');
+      await until("!q('[data-account-details]')");
+
+      await run("openAccountDetails('claude','A')");
+      let releaseCodexA;
+      holdResponse = send => { releaseCodexA = send; };
+      await run("void requestRefresh('codex','A',true,4,'manual')");
+      try {
+        for (let i=0;i<100 && !releaseCodexA;i++) await pause(15);
+        assert.ok(releaseCodexA, 'codex A probe held');
+        assert.equal(await run("!!refreshQueue.get(requestKey('codex','A','manual'))"), true);
+        assert.equal(await run("qa('dialog[open] [data-action=refreshRelay]').every(b=>!b.disabled && b.getAttribute('aria-busy')==='false' && !b.querySelector('svg.spin'))"), true);
+      } finally {
+        holdResponse = undefined;
+        releaseCodexA?.();
+      }
+      await until("!refreshQueue.get(requestKey('codex','A','manual'))");
+      assert.equal(requests.length, 18);
+      await checkProbe('dialog[open] .relay-line '+detailButtons, 'dialog[open] '+detailButtons, 19, async () => {
+        assert.equal(await run("!!refreshQueue.get(requestKey('codex','A','manual'))"), false);
+      });
+      assert.equal(await run("q('dialog[open] .relay-latency-part .relay-failed')?.innerText"), '密钥无效');
+      await click('[data-close-dialog]');
+      await until("!q('[data-account-details]')");
+
+      // After probing 'B' (has $48.25 balance) and 'A' (401, no balance), verify 4-col row header alignment and card-view fallback.
+      assert.equal(await run("q('#accountGrid [data-family=__relay__]').classList.contains('has-relay-balance')"), true);
+      assert.deepEqual(await run("qa('#accountGrid [data-family=__relay__] .row-window-head span').map(s=>s.innerText)"), ['吞吐','缓存','已用','余额']);
+      assert.equal(await run("qa('.relay-card[data-profile=B] .relay-compact b')[3]?.innerText"), '$48.25');
+      assert.equal(await run("qa('.relay-card[data-profile=A] .relay-compact b')[3]?.innerText"), '—');
+      assert.ok(await run(`['A','B'].every(name=>qa('#accountGrid [data-family=__relay__] .row-window-head span').every((h,i)=>{
+        const cell=qa('.relay-card[data-profile='+name+'] .relay-compact>div')[i];
+        return Math.abs(cell.getBoundingClientRect().left-h.getBoundingClientRect().left)<1;
+      }))`));
+      await run("setAccountLayout('cards')");
+      assert.deepEqual(await run("qa('.relay-card[data-profile=B] small').map(s=>s.innerText)"), ['吞吐','余额']);
+      assert.deepEqual(await run("qa('.relay-card[data-profile=A] small').map(s=>s.innerText)"), ['吞吐','已用']);
     } finally {
       ipcMain.removeHandler('fixture-relay');
       server.closeAllConnections();

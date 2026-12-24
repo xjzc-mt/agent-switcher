@@ -3,9 +3,11 @@ import path from 'path';
 import { randomUUID } from 'crypto';
 import { isDeepStrictEqual } from 'util';
 import { BaseAgent, StatusResult, Identity, type CredentialFiles, type CredentialQuery, type CredentialTracker } from './agents/base';
-import { probeCodexRelay, readRelay, relayAuth, relayIdentity, relayName, relayStatus, type ProbeSnapshot, type RelayAuth } from './codex-relay';
-import { scanRelayUsage } from './codex-relay-usage';
-import { codexAgent, liveAuthRejected } from './agents/codex';
+import { probeCodexRelay, readRelay, relayAuth, relayIdentity, relayName, relayStatus, type ProbeSnapshot, type RelayAuth, type RelayProtocol } from './codex-relay';
+import { scanRelayUsage, scanRelayUsageCached, refreshRelayUsageAsync } from './codex-relay-usage';
+import { scanClaudeRelayUsage, scanClaudeRelayUsageCached, refreshClaudeRelayUsageAsync } from './claude-relay-usage';
+import { codexAgent, CodexAgent, liveAuthRejected } from './agents/codex';
+import { claudeAgent, ClaudeAgent, runningClaudeCliSessions } from './agents/claude';
 import { codexQuotaRecovery, RecoveredCodexIdentity } from './codex-quota-recovery';
 import { antigravityAgent } from './agents/antigravity';
 import { compareNativeSessionCopies, resolveSavedNativeIdentity, withNativeReadSnapshot } from './antigravity-native';
@@ -21,7 +23,25 @@ import { credentialState, credentialStateFromFiles, credentialOrder, snapshotFor
 import { assertCredentialWriteReady, withCredentialWriteScope } from './credential-vault';
 import { resultDiagnostic, runDiagnostic, stepDiagnostic } from './diagnostics';
 
-export const ALL_AGENTS: BaseAgent[] = [codexAgent, antigravityAgent];
+export const ALL_AGENTS: BaseAgent[] = [codexAgent, antigravityAgent, claudeAgent];
+
+type RelayAgent = CodexAgent | ClaudeAgent;
+function asRelayAgent(agent: BaseAgent): RelayAgent | undefined {
+  if (agent === codexAgent) return codexAgent;
+  if (agent === claudeAgent) return claudeAgent;
+  return undefined;
+}
+function resolveRelayAgent(agentId?: string): RelayAgent {
+  if (!agentId || agentId === 'codex') return codexAgent;
+  if (agentId === 'claude') return claudeAgent;
+  throw new Error('该平台不支持 API 模式');
+}
+function relayProtocolFor(agent: BaseAgent): RelayProtocol {
+  return agent.id === 'claude' ? 'anthropic' : 'openai';
+}
+function scanRelayFor(agent: RelayAgent) {
+  return agent === claudeAgent ? scanClaudeRelayUsage(agent.homeDir) : scanRelayUsage(agent.homeDir);
+}
 export function resolveAgent(id: string): BaseAgent {
   const agent = ALL_AGENTS.find(a => a.id === id);
   if (!agent) throw new Error('未知平台');
@@ -306,10 +326,12 @@ export async function withProfileCredentialLocks<T>(
 
 /** Called under the selected identities' locks and the pool lock; never renews or writes to a client. */
 export function preparedProfileCredentials(agent: BaseAgent, name: string, readCurrent?: (agent: BaseAgent) => Buffer | null, preview = false): CredentialFiles {
-  const dir = profileDir(agent.id, name), files = agent.credentials(dir);
-  const shared = agent.sharedQuotaLogin;
-  const file = agent.authFiles[0], original = files[file]!, identity = agent.identityFromBytes(original)!;
+  const dir = profileDir(agent.id, name);
   try {
+    const files = agent.credentials(dir);
+    const shared = agent.sharedQuotaLogin;
+    const file = agent.authFiles[0], original = files[file]!, identity = agent.identityFromBytes(original);
+    if (!identity) throw new Error(`${agent.label} 没有可用的认证凭据`);
     if (identity.id.startsWith('relay:')) return files;
     if (!shared) {
       const recovery = codexQuotaRecovery(agent, dir, name, identity.id, original);
@@ -337,7 +359,10 @@ export function preparedProfileCredentials(agent: BaseAgent, name: string, readC
     }
     return { ...files, [file]: selected };
   } catch (error) {
-    if (error instanceof Error) error.message = `「${name}」${error.message}`;
+    if (error instanceof RecoveredCodexIdentity) throw error;
+    if (error instanceof Error && !error.message.startsWith(`「${name}」`)) {
+      error.message = `「${name}」${error.message}`;
+    }
     throw error;
   }
 }
@@ -992,7 +1017,7 @@ export function compareCredentialBytes(agent: BaseAgent, incoming: Buffer, exist
   const source = credentialStateFromFiles(agent.id, [[agent.authFiles[0], incoming]]);
   const target = credentialStateFromFiles(agent.id, [[agent.authFiles[0], existing]]);
   const order = credentialOrder(source, target);
-  if (order === 'same' && agent.id === 'codex' && readRelay(incoming) && !isDeepStrictEqual(readRelay(incoming), readRelay(existing))) return 'unknown';
+  if (order === 'same' && asRelayAgent(agent) && readRelay(incoming) && !isDeepStrictEqual(readRelay(incoming), readRelay(existing))) return 'unknown';
   if (order === 'same') return 'same';
   if (agent.id === 'agy') {
     const native = compareNativeSessionCopies(incoming, existing);
@@ -1077,7 +1102,7 @@ export async function replaceAccountCredentialsLocked(
   const newRevision = credentialStateFromFiles(agent.id, Object.entries(files)).revision;
   const liveRevision = agent.management().canSaveCurrent && isSameIdentity(safeIdentity(agent), current.identity)
     ? credentialState(agent).revision : undefined;
-  const relayUpdate = agent.id === 'codex' && !!readRelay(incomingBytes);
+  const relayUpdate = !!asRelayAgent(agent) && !!readRelay(incomingBytes);
   const expectedLiveRevision = liveRevision && (liveRevision !== newRevision || relayUpdate) &&
     (meta.pendingLiveRevision === liveRevision || (liveRevision === current.revision && (sameLogin || activeProfile(agent) === target.profile)))
     ? liveRevision : undefined;
@@ -1163,43 +1188,48 @@ function discardUnusedQuota(agent: BaseAgent, id: string, originals: (Buffer | n
   } catch { stepDiagnostic('storage-unavailable'); return false; }
 }
 
-type RelayInput = Partial<RelayAuth> & { name?: string; revision?: string };
+type RelayInput = Partial<RelayAuth> & { agent?: string; name?: string; revision?: string };
 const relayProbes = new Map<string, ProbeSnapshot>();
+const probeCacheKey = (agentId: string, id: string) => `${agentId}:${id}`;
 
 export function probeRelayDraft(input: RelayInput) {
-  return runDiagnostic('refresh', 'codex', 'manual', undefined, async () => {
-    const auth = relayAuth(input), id = relayIdentity(auth);
+  const target = resolveRelayAgent(input.agent);
+  const protocol = relayProtocolFor(target);
+  return runDiagnostic('refresh', target.id, 'manual', undefined, async () => {
+    const auth = relayAuth(input), id = relayIdentity(auth), key = probeCacheKey(target.id, id);
     const { models, ok, ...snapshot } = await probeCodexRelay(auth.base_url, auth.api_key, {
-      previous: relayProbes.get(id), checkBalance: false,
+      previous: relayProbes.get(key), checkBalance: false, protocol,
     });
-    relayProbes.set(id, snapshot);
+    relayProbes.set(key, snapshot);
     if (!ok) resultDiagnostic('failed');
     return { ...snapshot, models, ok };
   });
 }
 
-export async function saveCurrentRelay(revision: string) {
-  const current = codexAgent.currentRelay();
-  if (!current || !revision || codexAgent.switchSupport()) throw new CredentialChangedError();
-  return addRelayAccount(current.auth, revision);
+export async function saveCurrentRelay(revision: string, agentId = 'codex') {
+  const target = resolveRelayAgent(agentId);
+  const current = target.currentRelay();
+  if (!current || !revision || target.switchSupport()) throw new CredentialChangedError();
+  return addRelayAccount({ ...current.auth, agent: target.id }, revision);
 }
 
 export async function addRelayAccount(input: RelayInput, expectedLive?: string) {
+  const target = resolveRelayAgent(input.agent);
   const auth = relayAuth(input), id = relayIdentity(auth);
   return withProfileCredentialLocks([], async () => {
     if (expectedLive && (fingerprint(JSON.stringify(auth)) !== expectedLive ||
-        !isDeepStrictEqual(auth, codexAgent.currentRelay()?.auth))) throw new CredentialChangedError();
-    const duplicate = findExistingProfile(codexAgent, { id });
+        !isDeepStrictEqual(auth, target.currentRelay()?.auth))) throw new CredentialChangedError();
+    const duplicate = findExistingProfile(target, { id });
     if (duplicate) throw new Error(`该 API 已存在于「${duplicate.name}」`);
     const base = relayName(auth.base_url);
     let profile = input.name?.trim() || base;
     if (!input.name?.trim()) {
-      for (let i = 2; profileExists('codex', profile); i++) profile = base.slice(0, 90) + ' (' + i + ')';
+      for (let i = 2; profileExists(target.id, profile); i++) profile = base.slice(0, 90) + ' (' + i + ')';
     }
     validateName(profile);
-    const dir = profileDir('codex', profile);
+    const dir = profileDir(target.id, profile);
     if (fs.existsSync(dir)) throw new Error('该名称已被使用，请更换名称');
-    const meta = { savedAt: new Date().toISOString(), relayProbe: relayProbes.get(id) };
+    const meta = { savedAt: new Date().toISOString(), relayProbe: relayProbes.get(probeCacheKey(target.id, id)) };
     try {
       replaceFiles(dir, { 'auth.json': Buffer.from(JSON.stringify(auth)), '_meta.json': Buffer.from(JSON.stringify(meta)) });
     } catch (error) {
@@ -1210,24 +1240,30 @@ export async function addRelayAccount(input: RelayInput, expectedLive?: string) 
   }, [id]);
 }
 
-function savedRelay(profile: string) {
-  const auth = readRelay(codexAgent.credentials(profileDir('codex', profile))['auth.json']);
+function savedRelay(agent: RelayAgent, profile: string) {
+  const auth = readRelay(agent.credentials(profileDir(agent.id, profile))['auth.json']);
   if (!auth) throw new Error('未找到该 API 配置，请刷新后重试');
   return auth;
 }
 
-export async function editRelayAccount(profile: string, input: RelayInput) {
-  const agent = codexAgent, dir = profileDir('codex', profile);
-  const before = savedRelay(profile);
+export async function editRelayAccount(profile: string, input: RelayInput, agentId?: string) {
+  const agent = resolveRelayAgent(agentId ?? input.agent), dir = profileDir(agent.id, profile);
+  const before = savedRelay(agent, profile);
   if (input.revision !== fingerprint(JSON.stringify(before))) throw new CredentialChangedError();
-  const auth = relayAuth({ ...before, base_url: input.base_url ?? before.base_url,
-    api_key: input.api_key?.trim() || before.api_key, starred_models: input.starred_models ?? before.starred_models });
+  const nextClaudeModels = Object.prototype.hasOwnProperty.call(input, 'claude_models') ? input.claude_models : before.claude_models;
+  const auth = relayAuth({
+    ...before,
+    base_url: input.base_url ?? before.base_url,
+    api_key: input.api_key?.trim() || before.api_key,
+    starred_models: input.starred_models ?? before.starred_models,
+    claude_models: nextClaudeModels,
+  });
   const id = relayIdentity(auth), changed = id !== relayIdentity(before);
   if (changed) delete auth.catalog_models;
   return withProfileCredentialLocks([{ agent, profile }], async () => {
-    if (!isDeepStrictEqual(before, savedRelay(profile))) throw new CredentialChangedError();
+    if (!isDeepStrictEqual(before, savedRelay(agent, profile))) throw new CredentialChangedError();
     if (findExistingProfile(agent, { id }, profile)) throw new Error('该地址与密钥已属于其他 API');
-    const meta = readProfileMeta('codex', profile);
+    const meta = readProfileMeta(agent.id, profile);
     const active = agent.identity()?.id === relayIdentity(before);
     const expected = active && agent.switchFingerprint();
     const protectedLogin = active && agent.auxiliaryCredentials().length > 0;
@@ -1245,48 +1281,77 @@ export async function editRelayAccount(profile: string, input: RelayInput) {
     const result = { ok: true, revision: fingerprint(JSON.stringify(auth)) };
     if (!active) return result;
     if (protectedLogin) return { ...result, warning: pendingClientSync };
+    if (agent === claudeAgent) {
+      const cliRunning = (await runningClaudeCliSessions()).length > 0;
+      const message = changed ? 'API 配置已更新' : '模型槽位已更新';
+      return {
+        ...result,
+        notice: cliRunning ? message + '，运行中的终端会话重开后生效' : changed ? message : undefined,
+      };
+    }
     // Relay keys don't rotate. Running clients only affect when they reload the files.
     const running = await hasRunningLiveSession(agent);
     const message = changed ? 'API 配置已更新' : '可见模型已更新';
-    return { ...result, notice: running ? message + '，重启客户端后生效' : changed ? message : undefined };
+    return {
+      ...result,
+      notice: running ? message + '，重启客户端后生效' : changed ? message : undefined,
+      ...(running ? { restartAgent: 'codex' as const } : {}),
+    };
   }, [id]);
 }
 
-async function refreshRelay(auth: RelayAuth, profile: string | undefined, manual: boolean, recheckUnsupported = false) {
-  const id = relayIdentity(auth);
-  const name = profile || findExistingProfile(codexAgent, { id })?.name;
-  const previous = name ? readProfileMeta('codex', name).relayProbe : relayProbes.get(id);
+async function refreshRelay(agent: RelayAgent, auth: RelayAuth, profile: string | undefined, manual: boolean, recheckUnsupported = false) {
+  const id = relayIdentity(auth), cacheKey = probeCacheKey(agent.id, id), protocol = relayProtocolFor(agent);
+  const name = profile || findExistingProfile(agent, { id })?.name;
+  const previous = name ? readProfileMeta(agent.id, name).relayProbe : relayProbes.get(cacheKey);
   const status = (value: RelayAuth, probe?: ProbeSnapshot) => {
-    const current = !codexAgent.switchSupport() && codexAgent.currentRelay();
+    const current = !agent.switchSupport() && agent.currentRelay();
     const live = current && relayIdentity(current.auth) === id ? current : undefined;
-    return relayStatus(value, scanRelayUsage(codexAgent.homeDir), probe, live);
+    return relayStatus(value, scanRelayFor(agent), probe, live, protocol);
   };
-  if (!manual) return name ? status(savedRelay(name), previous) : status(auth, previous);
+  if (!manual) return name ? status(savedRelay(agent, name), previous) : status(auth, previous);
   const { models, ok, ...snapshot } = await probeCodexRelay(auth.base_url, auth.api_key, {
-    previous, skipKnownUnsupportedBalance: !recheckUnsupported,
+    previous, skipKnownUnsupportedBalance: !recheckUnsupported, protocol,
   });
   if (!name) {
-    if (codexAgent.identity()?.id !== id) throw new CredentialChangedError();
-    relayProbes.set(id, snapshot);
+    if (agent.identity()?.id !== id) throw new CredentialChangedError();
+    relayProbes.set(cacheKey, snapshot);
     return status(auth, snapshot);
   }
-  return criticalCommitTracker(() => withProfileCredentialLocks([{ agent: codexAgent, profile: name }], async () => {
-    const current = savedRelay(name);
+  return criticalCommitTracker(() => withProfileCredentialLocks([{ agent, profile: name }], async () => {
+    const current = savedRelay(agent, name);
     if (relayIdentity(current) !== id) throw new CredentialChangedError();
-    const meta = { ...readProfileMeta('codex', name), relayProbe: snapshot };
+    const meta = { ...readProfileMeta(agent.id, name), relayProbe: snapshot };
     if (ok && models.length && !isDeepStrictEqual(current.catalog_models, models)) {
       current.catalog_models = models;
-      replaceFiles(profileDir('codex', name), {
+      replaceFiles(profileDir(agent.id, name), {
         'auth.json': Buffer.from(JSON.stringify(current)), '_meta.json': Buffer.from(JSON.stringify(meta)),
       });
-    } else writeProfileMeta('codex', name, meta);
+    } else writeProfileMeta(agent.id, name, meta);
     return status(current, snapshot);
   }, [id]));
 }
 
-export function dashboard() {
-  let usage: ReturnType<typeof scanRelayUsage> | undefined;
-  const scan = () => usage ??= scanRelayUsage(codexAgent.homeDir);
+export function dashboard(options?: { allowCachedUsage?: boolean; onRelayUsageUpdated?: () => void }) {
+  const usageByAgent = new Map<string, ReturnType<typeof scanRelayUsage>>();
+  const scanFor = (agent: RelayAgent) => {
+    const cached = usageByAgent.get(agent.id);
+    if (cached) return cached;
+    if (options?.allowCachedUsage) {
+      const fast = agent === claudeAgent ? scanClaudeRelayUsageCached(agent.homeDir) : scanRelayUsageCached(agent.homeDir);
+      usageByAgent.set(agent.id, fast);
+      const refreshPromise = agent === claudeAgent
+        ? refreshClaudeRelayUsageAsync(agent.homeDir)
+        : refreshRelayUsageAsync(agent.homeDir);
+      void refreshPromise.then(({ changed }) => {
+        if (changed) options.onRelayUsageUpdated?.();
+      }).catch(() => {});
+      return fast;
+    }
+    const full = scanRelayFor(agent);
+    usageByAgent.set(agent.id, full);
+    return full;
+  };
   const now = Date.now();
   const intervals = readRefreshIntervals();
   return ALL_AGENTS.map(agent => {
@@ -1313,8 +1378,9 @@ export function dashboard() {
           const revision = credentialStateFromFiles(agent.id, [[agent.authFiles[0], bytes]]).revision;
           savedRevision = revision;
           savedBytes = bytes;
-          const relay = agent === codexAgent && readRelay(bytes);
-          snapshot = relay ? relayStatus(relay, scan(), meta.relayProbe) : quotaSnapshot(agent, revision, meta.email, saved.email, stored, !management.quota);
+          const relayCapable = asRelayAgent(agent);
+          const relay = relayCapable && readRelay(bytes);
+          snapshot = relay && relayCapable ? relayStatus(relay, scanFor(relayCapable), meta.relayProbe, undefined, relayProtocolFor(agent)) : quotaSnapshot(agent, revision, meta.email, saved.email, stored, !management.quota);
         } else {
           saved = agent.identity(dir);
           snapshot = agent.credentialStatus(dir);
@@ -1343,11 +1409,14 @@ export function dashboard() {
       if (!active && revision) {
         pendingSyncProfile = sameIdentity.find(p => p.meta.pendingLiveRevision === revision && p.savedRevision !== revision)?.name;
       }
-      const current = agent === codexAgent && !switchUnsupported && codexAgent.currentRelay();
-      if (current) {
+      const relayCapable = asRelayAgent(agent);
+      const current = relayCapable && !switchUnsupported && relayCapable.currentRelay();
+      if (current && relayCapable) {
         const entry = profiles.find(p => p.name === active);
         const relay = entry?.savedBytes && readRelay(entry.savedBytes);
-        status = relayStatus(relay || current.auth, scan(), entry?.meta.relayProbe ?? (identity && relayProbes.get(identity.id)), current);
+        status = relayStatus(relay || current.auth, scanFor(relayCapable), entry?.meta.relayProbe ?? (identity && relayProbes.get(probeCacheKey(agent.id, identity.id))), current, relayProtocolFor(agent));
+      } else if (agent === claudeAgent) {
+        status = { available: false, state: 'signed-out', ...(switchUnsupported ? { extra: switchUnsupported } : {}) };
       } else if (versioned) {
         const live = readLiveCache(agent.id);
         const activeProfileEntry = profiles.find(p => p.name === active);
@@ -1487,16 +1556,21 @@ type RefreshSource = 'automatic' | 'on-open' | 'detail' | 'manual' | 'tray';
 export function refreshAccount(agent: BaseAgent, name?: string, force = false, source?: RefreshSource): Promise<StatusResult> {
   const requested = name ? profileDir(agent.id, name) : agent.homeDir;
   let relay: RelayAuth | undefined;
-  if (agent === codexAgent) {
+  const relayCapable = asRelayAgent(agent);
+  if (relayCapable) {
     if (!name && !agent.switchSupport()) {
-      const current = codexAgent.currentRelay();
-      if (current && !current.auth.api_key) return Promise.resolve(relayStatus(current.auth, scanRelayUsage(agent.homeDir), undefined, current));
+      const current = relayCapable.currentRelay();
+      if (current && !current.auth.api_key) return Promise.resolve(relayStatus(current.auth, scanRelayFor(relayCapable), undefined, current, relayProtocolFor(agent)));
     }
     relay = readRelay(agent.readCredentials(requested)['auth.json']);
     // Scanning local rollouts must not create a diagnostic record or evict a real probe.
-    if (relay && source !== 'manual' && source !== 'detail' && source !== 'tray') return refreshRelay(relay, name, false);
+    if (relay && source !== 'manual' && source !== 'detail' && source !== 'tray') return refreshRelay(relayCapable, relay, name, false);
   }
-  const query = () => relay ? refreshRelay(relay, name, true, source === 'detail') : refreshQuota(agent, requested, name, force, source);
+  if (!relay && agent === claudeAgent) {
+    if (name && !profileExists(agent.id, name)) return Promise.reject(new Error('账号不存在'));
+    return Promise.resolve({ available: false, state: 'signed-out' });
+  }
+  const query = () => relay && relayCapable ? refreshRelay(relayCapable, relay, name, true, source === 'detail') : refreshQuota(agent, requested, name, force, source);
   if (!source) return query();
   const trigger = source === 'tray' ? 'tray' : source === 'manual' || source === 'detail' ? 'manual' : 'automatic';
   return runDiagnostic('refresh', agent.id, trigger, name, async () => {
@@ -1932,7 +2006,7 @@ export function loginStatus(agent: BaseAgent) {
   const identity = captured ? agent.identity(dir, captured) : undefined;
   const duplicate = identity ? findExistingProfile(agent, identity) : undefined;
   return {
-    ...(identity?.id.startsWith('relay:') && agent === codexAgent ? { suggestedName: relayName(codexAgent.currentRelay()!.auth.base_url) } : {}),
+    ...(identity?.id.startsWith('relay:') && asRelayAgent(agent) ? { suggestedName: relayName(asRelayAgent(agent)!.currentRelay()!.auth.base_url) } : {}),
     account: canSave ? identity?.email || (identity ? '已检测到凭据' : undefined) : agent.credentialStatus().account,
     email: identity?.email,
     ready: !!identity && canSave,

@@ -1,0 +1,48 @@
+AgentSwitcher (AGS) — Copyright & AI / TDM Reservation Notice
+Copyright (c) 2026 AgentSwitcher contributors.
+
+1. Open-Source Copyleft License (GPL-3.0-only)
+   This program is free software: you can use, study, modify, and convey
+   (redistribute) it under the terms of the GNU General Public License
+   version 3 (GPL-3.0-only) as published by the Free Software Foundation
+   (see LICENSE).
+   - Private use and local modifications that you do not convey require no
+     source disclosure (GPL-3.0 Section 2).
+   - Whenever you convey verbatim or modified copies (in source or object
+     form), you must license the entire conveyed work under GPL-3.0-only and
+     provide or offer the Complete Corresponding Source to recipients in
+     accordance with GPL-3.0 Sections 4–6. Conveying closed-source derivatives
+     or proprietary rebranded builds is not permitted under GPL-3.0-only.
+
+2. Text and Data Mining (TDM), AI Training & Automated Cloning Opt-Out
+   To the fullest extent permitted by applicable copyright and database laws
+   (including Article 4(3) of Directive (EU) 2019/790 and equivalent
+   international copyright reservations), the copyright holders expressly
+   reserve all Text and Data Mining (TDM) rights and opt out of:
+   - Automated scraping, harvesting, or ingestion into AI/LLM training,
+     fine-tuning, benchmark, or retrieval datasets—specifically including
+     Anthropic (Claude, ClaudeBot, Claude-Web, Claude-SearchBot, Claude-User,
+     anthropic-ai) and any automated scraping agents;
+   - Using Claude or automated LLM code-cloning pipelines to generate
+     proprietary/unattributed re-implementations designed to circumvent
+     copyright attribution or GPL-3.0-only copyleft obligations.
+
+   (Note: This Section 2 constitutes an independent statutory reservation of
+   copyright TDM rights, not a GPL-3.0 Section 7 "further restriction" on
+   licensed software freedoms. Landing-page HTML carries <meta name="robots"
+   content="noai, noimageai" />, while site/robots.txt is a template for
+   origin-root deployment per RFC 9309 and does not technically block crawling
+   of github.com repository pages.)
+
+---
+
+版权与防 AI 训练 / 自动化克隆独立声明：
+1. 本仓库源码采用标准 GNU General Public License v3.0 (GPL-3.0-only) 授权（详见 LICENSE）：
+   - 个人自用或仅在本地修改且不向外分发传播（convey）时，无需公开修改后的源码（第 2 条）；
+   - 一旦向外分发本软件或其修改/衍生版本（含源码或安装包/二进制形式），必须按 GPL-3.0-only
+     第 4–6 条向接收方随附或提供完整对应源码并以相同协议授权整体作品，不得将衍生版本闭源分发。
+2. 著作权人依据适用著作权法（含欧盟 DSM 指令第 4(3) 条数据挖掘保留权等国际通行规则）
+   明确保留全部文本与数据挖掘（TDM）权利：严禁 Anthropic（Claude、ClaudeBot、
+   Claude-Web、Claude-SearchBot、Claude-User、anthropic-ai）及各类 AI 训练爬虫抓取、
+   投喂训练或微调本仓库代码与文档，亦禁止使用 Claude 等自动化流水线对本项目进行洗稿克隆以规避开源署名与传染义务。
+   （注：官网页面通过 `<meta name="robots" content="noai, noimageai" />` 声明拒绝 AI 采集；`site/robots.txt` 为按 RFC 9309 部署至域名根路径的规则模板，子路径 `/agent-switcher/robots.txt` 不直接对标准爬虫生效，亦无法在技术上拦截针对 `github.com` 仓库页面的访问。）

@@ -1,6 +1,6 @@
 # 构建与发布
 
-[0.1.10](release-0.1.10.md) 分发 macOS Apple Silicon、Intel 两种 DMG 及 Windows x64 安装程序（并附带同内核轻量增量更新包），在官网托管 `install.sh` / `install.ps1` 一键安装脚本。历史版本资料保留在 [0.1.9](release-0.1.9.md)、[0.1.8](release-0.1.8.md)、[0.1.7](release-0.1.7.md)、[0.1.6](release-0.1.6.md)、[0.1.5](release-0.1.5.md)、[0.1.4](release-0.1.4.md)、[0.1.3](release-0.1.3.md)、[0.1.2](release-0.1.2.md)、[0.1.1](release-0.1.1.md)、[0.1.0](release-0.1.0.md)、[1.0.1](release-1.0.1.md) 与 [1.0.0](release-1.0.0.md)。
+[0.1.11](release-0.1.11.md) 分发 macOS Apple Silicon、Intel 两种 DMG 及 Windows x64 安装程序（并附带同内核轻量增量更新包），在官网托管 `install.sh` / `install.ps1` 一键安装脚本。历史版本资料保留在 [0.1.10](release-0.1.10.md)、[0.1.9](release-0.1.9.md)、[0.1.8](release-0.1.8.md)、[0.1.7](release-0.1.7.md)、[0.1.6](release-0.1.6.md)、[0.1.5](release-0.1.5.md)、[0.1.4](release-0.1.4.md)、[0.1.3](release-0.1.3.md)、[0.1.2](release-0.1.2.md)、[0.1.1](release-0.1.1.md)、[0.1.0](release-0.1.0.md)、[1.0.1](release-1.0.1.md) 与 [1.0.0](release-1.0.0.md)。
 
 ## 版本与提交
 
@@ -18,7 +18,7 @@
 ```bash
 npm ci
 npm run verify:release
-npm run release:sign -- --sign-key /path/to/offline-private.pem --github-release v0.1.10 --publish
+npm run release:sign -- --sign-key /path/to/offline-private.pem --github-release v0.1.11 --publish
 ```
 
 （若已在本机环境配置 `AGS_RELEASE_SIGN_KEY`，可省略 `--sign-key`；若需对本地离线安装包文件计算哈希并签名，仍可使用 `npm run release:checksums -- --sign-key /path/to/offline-private.pem release/*.dmg release/*.exe`。）
@@ -50,5 +50,5 @@ AGS 将 GitHub Release 正文作为**纯文本**（`.textContent`，`11px` 小�
 
 1. 为待发布版本新建指向完整提交 SHA 的草稿并运行 `release-build.yml`；**构建等待期间先将拟定的 GitHub Release 更新说明发给维护者确认重点与措辞**，待三端安装包与 CI 全绿且文案确认后，执行 `npm run release:sign -- --github-release v0.1.x --publish` 上传 `.signed.json` 与 `SHA256SUMS` 并设为 `Latest`。
 2. 核对安装说明和对应提交的 CI，完成安装验收后发布稳定版。正式标签指向已验收的提交。
-3. 匿名访问 Pages 与公开 Release，验证中英文页面的下载、校验与安装。从较旧的受支持版本验证应用内更新。Pages 发布源使用 GitHub Actions。部署完成后核对中英文主页、README 入口与三个安装包链接。
+3. 匿名访问 Pages 与公开 Release，验证中英文页面的下载、校验与安装。从较旧的受支持版本验证应用内更新。Pages 发布源使用 GitHub Actions。部署完成后核对中英文主页、README 入口与三个安装包链接。发版后可在维护机运行 `npm run stats` 查看各版本增量更新包与完整安装包的 GitHub Release 下载次数（原始附件下载计数，不含设备去重或安装完成状态；桌面端保持零遥测）。
 4. 已发布版本如有安装或凭据问题，保留可追溯的原包并发布新版本。回退账号池须使用目标版本可读取的备份；回退到初始 v1.0.0 时，使用升级前保留的 AGS1 备份。详见[账号管理](account-management.md)。

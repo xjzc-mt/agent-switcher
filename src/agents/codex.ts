@@ -14,6 +14,7 @@ import { BaseAgent, StatusResult, QuotaDetail, QuotaWindow, Identity, Credential
 import { atomicWrite, readBuffer, readJsonFile, parseJsonBytes, jwtInfo, fingerprint, differentEmail, validCalendarDate } from '../utils';
 import { CredentialChangedError, QuotaBearerRejected } from '../credential-state';
 import { ConsumedCodexRotation, createTemporaryCredentials, markTemporaryCredentialsPending, quarantineCodexQuota, releaseTemporaryCredentials } from '../temporary-credentials';
+import { appendOpenAiOutageNote } from '../status-page';
 
 interface CodexAuth extends Partial<RelayAuth> {
   OPENAI_API_KEY?: string;
@@ -578,15 +579,18 @@ export class CodexAgent extends BaseAgent {
           if (allowRefresh && options.reportRejectedBearer && rejected) {
             throw new QuotaBearerRejected('访问令牌暂不可用，等待客户端续期后刷新');
           }
+          const extra = !backendIssue && !allowRefresh && rejected ? liveAuthRejected
+            : backendIssue || (restricted ? message : await appendOpenAiOutageNote(message));
           status = {
             available: true, account, state: 'error', authExpired: false, checkedAt,
             ...(restricted ? { accessRestricted: true } : {}),
-            ...(!backendIssue && !allowRefresh && rejected ? { authFailure, extra: liveAuthRejected } : { extra: backendIssue || message }),
+            ...(!backendIssue && !allowRefresh && rejected ? { authFailure, extra } : { extra }),
           };
         } else {
           const expired = !!authFailure?.startsWith('refresh-');
+          const extra = expired || restricted ? message : await appendOpenAiOutageNote(message);
           status = { available: true, account, state: expired ? 'expired' : 'error', authExpired: expired,
-            ...(restricted ? { accessRestricted: true } : {}), extra: message, authFailure, checkedAt };
+            ...(restricted ? { accessRestricted: true } : {}), extra, authFailure, checkedAt };
         }
       }
       if (!canRotate) return { status };

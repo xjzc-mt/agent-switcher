@@ -153,7 +153,7 @@ app.whenReady().then(async () => {
     await run(`document.querySelector('[name="password"]').value = 'demo-password';
       document.querySelector('[name="repeat"]').value = 'demo-password'`);
     assert.equal(await run('exportSelection.size'), 4);
-    await capture('06-encrypted-backup.png', ['加密导出', '朋友小周 · 备用', '小组代码审查']);
+    await capture('06-encrypted-backup.png', ['导出 4 个账号', '朋友小周 · 备用', '小组代码审查']);
 
     await reset();
     await run(`openAccountDetails('codex', '我的日常账号')`);

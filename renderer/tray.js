@@ -20,7 +20,12 @@ function relayTitle(account) {
   const r = account.relay;
   const status = r.probeError ? [r.probeError, r.detail !== r.probeError && r.detail] :
     [r.latencyMs && `上次连通测速 ${r.latencyMs}ms`];
-  const balance = r.hasBalance ? `余额 ${r.balanceText}${r.balanceCached ? '（上次记录）' : ''}` : '';
+  const unlimitedMeta = [r.balanceUsedText && `已用 ${r.balanceUsedText}`, r.balanceCached && '上次记录'].filter(Boolean).join('，');
+  const balance = r.hasBalance
+    ? (r.balanceUnlimited
+      ? `令牌为无限额度${unlimitedMeta ? `（${unlimitedMeta}）` : ''}，在网站控制台改为具体额度可显示余额`
+      : `余额 ${r.balanceText}${r.balanceCached ? '（上次记录）' : ''}`)
+    : '';
   return [account.label, 'API', balance, '吞吐 ' + r.throughput, '缓存 ' + r.cache, '已用 ' + r.used, ...status].filter(Boolean).join(' · ');
 }
 
@@ -173,7 +178,10 @@ for (const tab of tabs) {
     if (!['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return;
     event.preventDefault();
     const enabled = tabs.filter(t => !t.disabled);
-    const next = event.key === 'Home' ? enabled[0] : event.key === 'End' ? enabled.at(-1) : enabled.find(t => t !== tab);
+    const idx = enabled.indexOf(tab);
+    const next = event.key === 'Home' ? enabled[0]
+      : event.key === 'End' ? enabled.at(-1)
+      : enabled[(idx + (event.key === 'ArrowRight' ? 1 : enabled.length - 1)) % enabled.length];
     if (next) selectPlatform(next.id);
   };
 }
@@ -181,7 +189,7 @@ for (const tab of tabs) {
 function renderHome(content, data) {
   const account = data?.current;
   if (!account && !data?.unmanaged) {
-    content.append(element('span', 'note', data ? data.unavailable || '尚未登录' : '正在读取账号…'));
+    content.append(element('span', 'note', data ? data.unavailable || (agent === 'claude' ? '暂未接入 API' : '尚未登录') : '正在读取账号…'));
     return;
   }
   const slots = account?.windows.map(quotaView) || [];
@@ -226,7 +234,8 @@ function renderHome(content, data) {
       const quotas = element('div', 'quotas relay-quotas');
       quotas.title = relayTitle(account);
       if (r.hasBalance) {
-        const balNote = r.totalTokens ? '已用 ' + r.used : (r.balanceCached ? '上次记录' : r.host);
+        const balNote = r.balanceUnlimited && r.balanceUsedText ? '已用 ' + r.balanceUsedText
+          : r.totalTokens ? '已用 ' + r.used : (r.balanceCached ? '上次记录' : r.host);
         const balVal = element('strong', 'amount relay-' + r.balanceTone, r.balanceCompact || r.balanceText);
         quotas.append(relayCell('剩余余额', balNote, balVal), relayCell('吞吐速率', '缓存 ' + r.cache, relaySpeed(r)));
       } else {

@@ -77,7 +77,7 @@
     'common.copy': 'Copy',
     'common.copied': 'Copied',
     'hero.motto': 'Side by side with your agents, walking together toward the AGI gate.',
-    'hero.compat': 'macOS 13+ & Windows x64 · Codex & Antigravity',
+    'hero.compat': 'macOS 13+ & Windows x64 · Codex · Antigravity · Claude API',
     'hero.title': 'See remaining AI agent quotas at a glance, switch in one click',
     'hero.lead':
       'Stop logging in and out to guess which account still has room. Keep personal accounts, team seats, Codex API keys, and teammate-authorized standby Codex and Antigravity environments in one desktop window — compare quotas, balances, and throughput clearly, marquee-select or drag to reorder groups, and switch without losing chat history or overwriting an unsaved login.',
@@ -91,7 +91,7 @@
     'hero.download': 'More install & verify options',
     'hero.fact1': 'Zero desktop telemetry · No backend',
     'hero.fact2': 'Local AES-256-GCM encryption',
-    'hero.fact3': 'MIT open source',
+    'hero.fact3': 'GPL-3.0 open source',
     'stage.tabCards': 'Codex Cards',
     'stage.tabAgy': 'Antigravity Groups',
     'stage.tabAdd': 'Add & Import',
@@ -115,7 +115,7 @@
     'w1.pain': '"Hit a rate limit mid-task and had to log in and out just to see which account still had quota?"',
     'w1.title': 'Check quotas without guessing — see exact error causes',
     'w1.desc':
-      'Keep your active item pinned on top and sort standby entries by plan and usable quota with drag-to-reorder groups, custom minute auto-refresh, and compact Row view. Codex separates 5h / 7d windows and Credits and manages official & third-party Codex API endpoints natively with zero local proxy — checking balance on manual refresh alongside local throughput and cache stats; Antigravity leads with Gemini while keeping Claude / GPT groups independent. Errors show clear reasons; on macOS, switch straight from the menu bar popover.',
+      'Keep your active item pinned on top and sort standby entries by plan and usable quota with drag-to-reorder groups, custom minute auto-refresh, and compact Row view. Codex separates 5h / 7d windows and Credits and manages official & third-party Codex and Claude Code API endpoints natively with zero local proxy — checking balance or unlimited-token spend on manual refresh alongside local throughput and cache stats; Antigravity leads with Gemini while keeping Claude / GPT groups independent. Errors show clear reasons including official outages; on macOS, switch straight from the menu bar popover.',
     'w1.tab1': 'Compact Row View',
     'w1.tab2': 'Antigravity Hierarchy',
     'w1.cap1': 'Tightly aligned single-row table built for comparing many accounts across 5h / 7d windows and reset timers.',
@@ -123,7 +123,7 @@
     'w2.pain': '"Adding a work account or importing an authorized backup — worried about knocking out your main session?"',
     'w2.title': 'Add accounts without signing out, or drop files & tokens right in',
     'w2.desc':
-      'Add accounts back-to-back via isolated official browser authorization while your current client stays logged in; for Codex, you can also store encrypted API endpoints in the API tab, pick visible models, and manually check connectivity and balance. Drop `.ags` backups or `.zip` / `.json` files anywhere in the main window, or paste one or many official Refresh Tokens to preview, rename, and deduplicate by identity.',
+      'Add accounts back-to-back via isolated official browser authorization while your current client stays logged in; for Codex and Claude Code, you can also store encrypted API endpoints in the API tab, pick visible models or map 4 model slots, and manually check connectivity and balance. Drop `.ags` backups or `.zip` / `.json` files anywhere in the main window, or paste one or many official Refresh Tokens to preview, rename, and deduplicate by identity.',
     'w2.tab1': 'Batch Import Preview',
     'w2.tab2': 'Isolated Browser Login',
     'w2.cap1': 'Review every entry before import: select, rename, spot duplicates, and refresh newer credentials in place.',
@@ -131,7 +131,7 @@
     'w3.pain': '"Switching machines without missing accounts — or removing one without wiping chat history?"',
     'w3.title': 'Encrypted migration and explicit removal scope',
     'w3.desc':
-      'Marquee-select cards or click Manage to pick entries and set a separate password to export an encrypted `.ags` backup for clean macOS ↔ Windows migration with zero plaintext tokens left behind. Removing an entry always previews the exact scope first — by default, your official client login, chat history, and project configs remain untouched.',
+      'Marquee-select cards, click Manage to pick entries, or export all platforms at once from Settings — defaulting to password-protected `.ags` encrypted backups with optional passwordless `.zip` or Refresh Token-only `.txt` exports for clean macOS ↔ Windows migration. Removing an entry always previews the exact scope first — by default, your official client login, chat history, and project configs remain untouched.',
     'w3.tab1': 'Encrypted .ags Backup',
     'w3.tab2': 'Safe Removal Scope',
     'w3.cap1': 'Password-derived encryption protects exported `.ags` backups during local archival or machine migration.',
@@ -142,14 +142,14 @@
     'security.pillarsTitle': 'Desktop security facts',
     'security.p1Title': 'Zero backend, zero desktop telemetry',
     'security.p1Desc':
-      'The desktop app contains no analytics SDK or telemetry reporting. Official sign-in only allows OpenAI and Google domains; user-added Codex API endpoints are probed for connectivity and balance only on explicit manual refresh with zero background polling, and updates verify Ed25519 signatures directly against GitHub Releases.',
+      'The desktop app contains no analytics SDK or telemetry reporting. Official sign-in only allows OpenAI and Google domains; user-added Codex / Claude Code API endpoints are probed for connectivity and balance only on explicit manual refresh with zero background polling, and updates verify Ed25519 signatures directly against GitHub Releases.',
     'security.p2Title': 'Local AES-256-GCM encryption',
     'security.p2Desc':
       'Stored credentials are encrypted with `AES-256-GCM`, with master keys protected by macOS Keychain or Windows DPAPI for the current user. Exported `.ags` backups use a separate password.',
     'security.p3Title': 'No silent overwrites or workspace side effects',
     'security.p3Desc':
       'Unsaved active logins trigger a protection prompt before switching. Switching swaps login credentials only — never touching chat history, project settings, or switching accounts behind your back.',
-    'security.p4Title': 'MIT open source & redacted diagnostics',
+    'security.p4Title': 'GPL-3.0 open source & redacted diagnostics',
     'security.p4Desc':
       'Only store credentials you own or have authorization to use under each platform’s Terms of Service. Export redacted diagnostic reports from Settings when troubleshooting, or run straight from source to audit every line.',
     'support.title': 'Supported platforms & requirements',
@@ -161,6 +161,8 @@
       'Supports isolated sign-in, `auth.json` switching, 5h / 7d quotas, Credits, and **direct Codex API management** (native config switching with zero local proxy, manual balance checks across major providers, local throughput / cache stats, visible model selection, and one-click recovery from broken user configs; official accounts require Codex CLI; Keychain-only logins unsupported).',
     'support.agyDesc':
       'Save, import, and switch personal Google accounts on macOS and Windows with just the Antigravity 2.x desktop app; model-group quotas and isolated browser sign-in require official `agy` 1.5.9+ (enterprise auth unverified).',
+    'support.claudeDesc':
+      'Supports **direct Claude Code API management**: lossless `~/.claude/settings.json` sync, explicit 4-slot Main + Haiku / Sonnet / Opus model mapping, manual balance checks across major providers, and local throughput / cache stats (official OAuth sign-in unsupported).',
     'support.updateTitle': 'Silent incremental in-app updates',
     'support.updateDesc':
       'Once installed on macOS or Windows x64, routine releases download silently in the background as compact sub-1 MB signed patches — one click in Settings restarts into the latest version.',
@@ -204,7 +206,7 @@
       'Yes. With just the Antigravity 2.x desktop app on macOS or Windows, you can save, import, and switch personal Google accounts. To view live Gemini / Claude / GPT model-group quotas or use isolated browser login, install official `agy` 1.5.9+ via the in-app guide.',
     'faq.q3': 'How do I move my saved accounts to a new computer?',
     'faq.a3':
-      'Marquee-select cards or click Manage in the toolbar, pick the entries to migrate, and export a password-protected `.ags` backup. On the new computer, drop that `.ags` file anywhere in the main window, unlock it, preview, and import — works seamlessly across macOS and Windows.',
+      'Marquee-select cards, click Manage in the toolbar, or export all platforms at once from Settings — defaulting to a password-protected `.ags` backup, with optional passwordless `.zip` or Refresh Token-only `.txt` export. Drop the archive anywhere in the main window on your new machine to preview and restore seamlessly across macOS and Windows.',
     'faq.q4': 'Do the desktop app or this website collect any of my data?',
     'faq.a4':
       'The desktop app has **zero telemetry and no custom backend** — it only talks to official auth endpoints and GitHub Releases. This static landing page uses cookie-free, open-source Umami analytics solely to count anonymous page views and installer clicks, with zero personal or account data collected.',
@@ -225,7 +227,7 @@
     'gate.cta': 'Star on GitHub & Watch Releases',
     'gate.footnote':
       'This teaser previews an upcoming standalone product for sharing spare machine capacity. AgentSwitcher manages accounts and direct client switching to existing API endpoints locally.',
-    'footer.license': 'MIT License',
+    'footer.license': 'GPL-3.0 License',
     'footer.privacy': 'Zero desktop telemetry · Cookie-free anonymous website analytics (Umami)',
     'footer.docs': 'Account Management Docs',
   };

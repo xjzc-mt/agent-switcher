@@ -176,7 +176,7 @@ module.exports = suite(
     await run(`document.querySelector('#toastBox').hidePopover()`);
     await click('[name="showResetTimes"][value="false"]');
     await until(`window.testApi.calls().some(c => c.method === 'settings')`);
-    assert.deepEqual(await run(`Object.keys(window.testApi.calls().find(c => c.method === 'settings').value).sort()`), ['liveRefreshInterval', 'openPrivateLogin', 'showResetTimes', 'spareRefreshInterval']);
+    assert.deepEqual(await run(`Object.keys(window.testApi.calls().find(c => c.method === 'settings').value).sort()`), ['liveRefreshInterval', 'openPrivateLogin', 'passwordlessExport', 'showResetTimes', 'spareRefreshInterval']);
     assert.equal(await run(`document.querySelector('#autoCheckUpdates').checked`), false);
     await run(`document.querySelector('[name="showResetTimes"][value="false"]').focus()`);
     window.webContents.sendInputEvent({type:'keyDown',keyCode:'Left'});
@@ -208,7 +208,7 @@ module.exports = suite(
       assert.equal(await run(`document.documentElement.scrollWidth > innerWidth || document.querySelector('#appUpdatePanel').scrollWidth > document.querySelector('#appUpdatePanel').clientWidth`), false);
       const layout = await run(`(()=>{const panel=document.querySelector('.settings-layout').getBoundingClientRect(),area=document.querySelector('#workspaceContent').getBoundingClientRect();return {width:panel.width,center:Math.abs((panel.left-area.left)-(area.right-panel.right)),rows:[...document.querySelectorAll('.setting-row')].map(row=>{const label=row.querySelector('strong').getBoundingClientRect(),options=row.querySelector('.setting-options'),rect=options.getBoundingClientRect();return {height:row.getBoundingClientRect().height,optWidth:Math.round(rect.width),clipped:[...options.querySelectorAll('span')].some(s=>s.scrollWidth>s.clientWidth+1),aligned:Math.abs((label.top+label.bottom)/2-(rect.top+rect.bottom)/2)<1}})}})()`);
       assert.ok(layout.width <= 560 && layout.center < 2, JSON.stringify(layout));
-      assert.ok(layout.rows.length === 2 && layout.rows.every(row=>row.aligned&&row.height<=50&&row.optWidth===layout.rows[0].optWidth&&!row.clipped), JSON.stringify(layout));
+      assert.ok(layout.rows.length === 3 && layout.rows.every(row=>row.aligned&&row.height<=50&&row.optWidth===layout.rows[0].optWidth&&!row.clipped), JSON.stringify(layout));
     }
   },
 );

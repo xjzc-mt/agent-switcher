@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog, Tray, Menu, nativeImage, clipboard, powerMonitor, screen, shell } from 'electron';
+import { app, BrowserWindow, ipcMain, dialog, Tray, Menu, nativeImage, clipboard, powerMonitor, screen, shell, session } from 'electron';
 import path from 'path';
 import fs from 'fs';
 import { pathToFileURL } from 'url';
@@ -11,14 +11,14 @@ import { profileDir, readProfileMeta, withStoreLock } from './store';
 import { credentialState } from './credential-state';
 import { codexLogin } from './codex-login';
 import { runningClients, quitClients, openClients } from './clients';
-import { exportBackup, parseBackup, parseCredentials, isEncryptedBackup, installBackup, ParsedBackup, BackupItem, previewCredentialUpdate, installCredentialUpdate } from './backup';
+import { exportBackup, exportPlainBackup, exportRefreshTokens, parseBackup, parseCredentials, isEncryptedBackup, installBackup, ParsedBackup, BackupItem, previewCredentialUpdate, installCredentialUpdate } from './backup';
 import { CredentialBatch, classifyBackup, editableBackup, parseCredentialBatch, installCredentialBatch, importRefreshTokens, extractRefreshTokenFileText } from './credential-import';
 import type { CredentialUpdateTarget } from './accounts';
 import { atomicWrite } from './utils';
 import { readSettings, saveSettings } from './settings';
 import { randomUUID } from 'crypto';
 import { installApplicationMenu } from './application-menu';
-import { minimumWidth, updateWindowSidebarLayout, initialWindowWidth, initialWindowHeight, windowChromeOptions } from './window-layout';
+import { minimumWidth, updateWindowSidebarLayout, initialWindowWidth, initialWindowHeight, windowChromeOptions, readWindowBounds, saveWindowBounds, resolveWindowBounds, type WindowBounds } from './window-layout';
 import { openPrivateBrowser } from './private-browser';
 import { CODEX_CLEANUP_PROMPT } from './cleanup-prompt';
 import { maintainCredentialStorage } from './storage-maintenance';
@@ -26,6 +26,7 @@ import { AppUpdates } from './app-updates';
 import { createQuitGuard } from './app-quit';
 import { createTrayPanel, type TraySnapshot, type WindowCommand } from './tray-menu';
 import { initializeDiagnostics, runDiagnostic, resultDiagnostic, stepDiagnostic, exportDiagnostics, sourceDiagnosticVersion } from './diagnostics';
+import { setStatusPageFetcher } from './status-page';
 const deletePreviews = new Map<string, { id: string; preview: RemovalPreview; expires: number }>();
 let pendingImport: { id: string; parsed?: ParsedBackup; encrypted?: Buffer; target?: CredentialUpdateTarget; batch?: CredentialBatch; archiveBatch?: CredentialBatch } | undefined;
 let importGeneration = 0;
@@ -111,16 +112,26 @@ setCriticalCommitTracker(quitGuard.trackCritical, quitGuard.run);
 // ── Window ───────────────────────────────────────────────────────────────────
 
 function createWindow(show = true) {
-  const workAreaHeight = screen.getPrimaryDisplay()?.workAreaSize?.height;
+  const primaryWorkArea = screen.getPrimaryDisplay()?.workArea;
+  const displays = screen.getAllDisplays().map(d => d.workArea);
+  const initialBounds = resolveWindowBounds({
+    saved: readWindowBounds(),
+    displays,
+    primaryWorkArea,
+    minWidth: minimumWidth(152),
+    minHeight: 620,
+    defaultWidth: initialWindowWidth(process.platform),
+    defaultHeight: initialWindowHeight(process.platform, primaryWorkArea?.height),
+  });
   clearMainWindowShowTimer();
   mainWindowWantShow = show;
   rendererGone = false;
   const win = new BrowserWindow({
     show: false,
     paintWhenInitiallyHidden: show,
-    width: initialWindowWidth(process.platform),
-    height: initialWindowHeight(process.platform, workAreaHeight),
-    center: true,
+    width: initialBounds.width,
+    height: initialBounds.height,
+    ...(initialBounds.x !== undefined && initialBounds.y !== undefined ? { x: initialBounds.x, y: initialBounds.y } : { center: true }),
     minWidth: minimumWidth(152),
     minHeight: 620,
     title: 'AgentSwitcher',
@@ -135,6 +146,31 @@ function createWindow(show = true) {
     roundedCorners: true,
   });
   mainWindow = win;
+  let boundsTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastNormalBounds: WindowBounds | undefined;
+  let lastSavedBoundsKey = '';
+  const captureNormalBounds = () => {
+    if (win.isDestroyed() || win.isMinimized() || win.isMaximized() || win.isFullScreen()) return;
+    lastNormalBounds = win.getNormalBounds();
+  };
+  const flushWindowBounds = () => {
+    clearTimeout(boundsTimer);
+    boundsTimer = undefined;
+    captureNormalBounds();
+    if (!lastNormalBounds) return;
+    const key = `${lastNormalBounds.x},${lastNormalBounds.y},${lastNormalBounds.width},${lastNormalBounds.height}`;
+    if (key === lastSavedBoundsKey) return;
+    lastSavedBoundsKey = key;
+    saveWindowBounds(lastNormalBounds);
+  };
+  const scheduleSaveWindowBounds = () => {
+    captureNormalBounds();
+    clearTimeout(boundsTimer);
+    boundsTimer = setTimeout(flushWindowBounds, 400);
+    boundsTimer.unref?.();
+  };
+  win.on('resize', scheduleSaveWindowBounds);
+  win.on('move', scheduleSaveWindowBounds);
   const showWhenPainted = () => {
     clearMainWindowShowTimer();
     if (mainWindow !== win || win.isDestroyed() || !mainWindowWantShow) return;
@@ -152,7 +188,7 @@ function createWindow(show = true) {
   win.webContents.on('will-navigate', event => event.preventDefault());
   const publishVisibility = () => mainWindow?.webContents.send('main-visibility', mainWindow.isVisible() && !mainWindow.isMinimized());
   win.on('show', () => { clearMainWindowShowTimer(); publishVisibility(); });
-  win.on('hide', () => { mainWindowWantShow = false; clearMainWindowShowTimer(); publishVisibility(); });
+  win.on('hide', () => { mainWindowWantShow = false; clearMainWindowShowTimer(); flushWindowBounds(); publishVisibility(); });
   win.on('minimize', publishVisibility).on('restore', publishVisibility);
   win.on('focus', () => {
     if (!mainWindow?.webContents.isLoadingMainFrame()) mainWindow?.webContents.send('quota-open');
@@ -185,6 +221,7 @@ function createWindow(show = true) {
     if (details.reason !== 'clean-exit') recoverRenderer();
   });
   win.on('close', event => {
+    flushWindowBounds();
     if (quitGuard.isClosing()) {
       if (!quitGuard.canQuit()) event.preventDefault();
     } else if (process.platform === 'darwin') {
@@ -193,6 +230,8 @@ function createWindow(show = true) {
     }
   });
   win.on('closed', () => {
+    clearTimeout(boundsTimer);
+    boundsTimer = undefined;
     clearMainWindowShowTimer();
     mainWindowWantShow = false;
     rendererGone = false;
@@ -310,6 +349,8 @@ app.whenReady().then(async () => {
   powerMonitor.on('unlock-screen', () => updatePower(suspended, false));
   const version = app.getVersion();
   const userDataDir = app.getPath('userData');
+  const statusSession = session.fromPartition('ags-status-check');
+  setStatusPageFetcher((url, init) => statusSession.fetch(url, init));
   initializeDiagnostics(path.join(userDataDir, 'diagnostics'), app.isPackaged ? version : sourceDiagnosticVersion(version));
   if (!app.isPackaged) app.dock?.setIcon(path.join(app.getAppPath(), 'packaging', 'app-icon.png'));
   try { await maintainCredentialStorage(); }
@@ -440,7 +481,13 @@ handle('get-quota-paused', () => suspended || screenLocked);
 handle('set-sidebar-layout', (collapsed: boolean, width: number) => updateWindowSidebarLayout(mainWindow, collapsed, width));
 handle('save-settings', saveSettings);
 handle('copy-cleanup-prompt', () => { clipboard.writeText(CODEX_CLEANUP_PROMPT); return { ok: true }; });
-const getDashboard = () => withDashboardNativeSnapshot(!!resolveAgent('agy').sharedQuotaLogin, dashboard);
+const notifyRelayUsageUpdated = () => {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('relay-usage-updated');
+};
+const getDashboard = () => withDashboardNativeSnapshot(!!resolveAgent('agy').sharedQuotaLogin, () => dashboard({
+  allowCachedUsage: true,
+  onRelayUsageUpdated: notifyRelayUsageUpdated,
+}));
 handle('get-status', (retry?: boolean) => {
   if (retry === true) for (const agent of ALL_AGENTS) agent.retryCredentialAccess?.();
   return getDashboard();
@@ -711,6 +758,7 @@ handle('use-profile', async (id: string, name: string, source?: string, decision
   return result;
 });
 handle('restart-client', async (id: string) => {
+  if (id !== 'codex' && id !== 'agy') throw new Error('此平台无需重启独立桌面客户端');
   const agent = resolveAgent(id);
   const clients = await runningClients(id);
   if (!clients.length) {
@@ -734,15 +782,30 @@ handle('restart-client', async (id: string) => {
   catch { throw new Error('自动重试 2 次后仍无法打开客户端，请手动启动'); }
   return { ok: true, message: '客户端已重启' };
 });
-async function exportItems(items: BackupItem[], password: string) {
+type ExportRequest = string | { mode?: 'encrypted' | 'plain' | 'rt'; password?: string };
+async function exportItems(items: BackupItem[], request?: ExportRequest) {
   if (!items.length) throw new Error('没有可导出的账号');
-  const { filePath, canceled } = await dialog.showSaveDialog(mainWindow!, {
-    title: '导出加密账号备份', defaultPath: `agent-switcher-${new Date().toISOString().slice(0, 10)}.ags`,
-    filters: [{ name: '加密账号备份', extensions: ['ags'] }],
-  });
+  const mode = typeof request === 'string' || !request?.mode ? 'encrypted' : request.mode;
+  if (mode !== 'encrypted' && mode !== 'plain' && mode !== 'rt') throw new Error('不支持的导出格式');
+  const password = typeof request === 'string' ? request : request?.password ?? '';
+  if (mode === 'encrypted' && (typeof password !== 'string' || password.length < 6 || !password.trim())) {
+    throw new Error('备份密码至少需要 6 个字符');
+  }
+  const date = new Date().toISOString().slice(0, 10);
+  const saveDialog = mode === 'rt'
+    ? { title: '导出 Refresh Token', defaultPath: `agent-switcher-rt-${date}.txt`, filters: [{ name: 'Refresh Token 文本', extensions: ['txt'] }] }
+    : mode === 'plain'
+      ? { title: '免密导出账号备份', defaultPath: `agent-switcher-${date}.zip`, filters: [{ name: '账号备份压缩包', extensions: ['zip'] }] }
+      : { title: '导出加密账号备份', defaultPath: `agent-switcher-${date}.ags`, filters: [{ name: '加密账号备份', extensions: ['ags'] }] };
+  const { filePath, canceled } = await dialog.showSaveDialog(mainWindow!, saveDialog);
   if (canceled || !filePath) return { canceled: true };
-  atomicWrite(filePath, await exportBackup(items, password));
-  return { ok: true, count: items.length };
+  if (mode === 'rt') {
+    const rt = await exportRefreshTokens(items);
+    atomicWrite(filePath, rt.text);
+    return { ok: true, mode, count: rt.count };
+  }
+  atomicWrite(filePath, mode === 'plain' ? await exportPlainBackup(items) : await exportBackup(items, password));
+  return { ok: true, mode, count: items.length };
 }
 handle('export-profiles', exportItems);
 function batchPreview(batch: CredentialBatch) {
@@ -867,6 +930,7 @@ handle('cancel-login', async (id?: string) => {
   return { ok: true };
 });
 handle('launch-login', async (id: string, mode: 'open' | 'copy' | 'private' = 'open', seenAttempt?: number, updateProfile?: string) => {
+  if (id === 'claude') throw new Error('暂不支持 Claude Code 官方账号登录，请使用 API 接入');
   const agent = resolveAgent(id);
   if (!['open', 'copy', 'private'].includes(mode)) throw new Error('未知登录方式');
   const login = await isolatedLogin(id, mode === 'open' && updateProfile === undefined ? seenAttempt : undefined);

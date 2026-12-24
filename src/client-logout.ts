@@ -9,7 +9,7 @@ import { isolatedCodexPids } from './codex-process';
 
 /** Logout is deliberately narrower than switching: uncertain backends stay intact. */
 export function logoutSupport(agent: BaseAgent): string | undefined {
-  if (process.platform !== 'darwin' && !(agent.id === 'codex' && agent.identity()?.id.startsWith('relay:'))) {
+  if (process.platform !== 'darwin' && !((agent.id === 'codex' || agent.id === 'claude') && agent.identity()?.id.startsWith('relay:'))) {
     return '此系统的客户端退出尚未验证，请在官方客户端退出';
   }
   return agent.clientLogoutIssue();

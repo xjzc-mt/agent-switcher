@@ -125,7 +125,7 @@ module.exports = suite(
     await click('[name="showResetTimes"][value="false"]');
     assert.equal(await evaluate(`document.querySelector('[name="openPrivateLogin"][value="true"]').checked`),true);
     await click('[name="openPrivateLogin"][value="false"]');
-    assert.deepEqual(await evaluate("window.testApi.calls().filter(c=>c.method==='settings').at(-1).value"),{showResetTimes:false,openPrivateLogin:false,liveRefreshInterval:'manual',spareRefreshInterval:'manual'});
+    assert.deepEqual(await evaluate("window.testApi.calls().filter(c=>c.method==='settings').at(-1).value"),{showResetTimes:false,openPrivateLogin:false,passwordlessExport:false,liveRefreshInterval:'manual',spareRefreshInterval:'manual'});
     await evaluate('selectTab("codex")');
     assert.equal(await evaluate('document.querySelector("#viewTitle").textContent'), '');
     assert.equal(await evaluate('document.querySelectorAll(".reset-countdown").length'),0);
@@ -176,7 +176,7 @@ module.exports = suite(
       await click('[data-action=retryLoadStatus]');
       await pause(120);
       assert.equal(await evaluate('window.refreshTestApi.statusReads()'), armStart + 2);
-      assert.equal(await evaluate('agentsData.length === 2 && statusRetryAt === 0 && !document.querySelector("#btnRefresh").disabled'), true);
+      assert.equal(await evaluate('agentsData.length === 3 && statusRetryAt === 0 && !document.querySelector("#btnRefresh").disabled'), true);
     } finally {
       await evaluate('window.refreshTestApi.failStatusReads(false); window.setTimeout = window._origSetTimeout; delete window._origSetTimeout; if (!agentsData.length && window._savedAgents) { agentsData = window._savedAgents; renderWorkbench(); } delete window._savedAgents; true');
     }

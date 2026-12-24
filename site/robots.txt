@@ -1,0 +1,30 @@
+# Origin-root robots.txt template for blocking Anthropic / Claude & AI training crawlers.
+# Scope note (RFC 9309): Standard crawlers only fetch /robots.txt from an origin root
+# (e.g. https://xjzc-mt.github.io/robots.txt or a custom apex domain), not from the
+# GitHub Project Pages subpath (/agent-switcher/robots.txt), and cannot block crawling
+# of github.com repository pages (governed by github.com/robots.txt). When sharing an
+# origin root with unrelated projects, change `Disallow: /` to `Disallow: /agent-switcher/`.
+User-agent: ClaudeBot
+Disallow: /
+
+User-agent: Claude-Web
+Disallow: /
+
+User-agent: Claude-User
+Disallow: /
+
+User-agent: Claude-SearchBot
+Disallow: /
+
+User-agent: anthropic-ai
+Disallow: /
+
+User-agent: CCBot
+Disallow: /
+
+User-agent: Bytespider
+Disallow: /
+
+# Allow standard web search engines to index the product landing page
+User-agent: *
+Allow: /

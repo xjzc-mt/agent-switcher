@@ -4,7 +4,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 
-type TrayAgent = 'codex' | 'agy';
+type TrayAgent = 'codex' | 'agy' | 'claude';
 const panelWidth = 272;
 export interface TrayAccount {
   name: string;
@@ -15,7 +15,7 @@ export interface TrayAccount {
   weeklyPro: boolean;
   relay?: Pick<import('./codex-relay').RelayStatus, 'used' | 'input' | 'output' | 'cache' | 'cacheTone' | 'value' | 'host' | 'totalTokens'
     | 'throughput' | 'throughputCompact' | 'throughputTight' | 'tpsTone' | 'latencyMs' | 'probeError' | 'detail'
-    | 'hasBalance' | 'balanceText' | 'balanceCompact' | 'balanceTight' | 'balanceTone' | 'balanceCached'>;
+    | 'hasBalance' | 'balanceUnlimited' | 'balanceUsedText' | 'balanceText' | 'balanceCompact' | 'balanceTight' | 'balanceTone' | 'balanceCached'>;
   windows: { label: string; usedPercent?: number; invalidated: boolean; resetsAt?: number }[];
   cached?: boolean;
   errorLabel?: string;

@@ -7,7 +7,7 @@ const path = require('node:path');
 const ROOT = path.resolve(__dirname, '..');
 const DEFAULT_OUT = path.join(ROOT, 'out', 'site');
 
-const STATIC_FILES = ['index.html', 'styles.css', 'app.js', 'install.sh', 'install.ps1'];
+const STATIC_FILES = ['index.html', 'styles.css', 'app.js', 'install.sh', 'install.ps1', 'robots.txt'];
 
 const SHARED_ASSETS = [
   ['packaging/app-icon.png', 'assets/app-icon.png'],
@@ -52,12 +52,22 @@ function buildSite(outDir = DEFAULT_OUT, releaseVersion = readPackageVersion()) 
   fs.mkdirSync(outDir, { recursive: true });
   const invalidOutput = new Error('请选择空目录或已有的 AGS 官网构建目录，已有文件已保留');
   if (!fs.lstatSync(outDir).isDirectory()) throw invalidOutput;
-  if (fs.readdirSync(outDir).length) {
+  const dsStores = [];
+  const topEntries = fs.readdirSync(outDir).filter(name => name !== '.DS_Store');
+  if (fs.lstatSync(path.join(outDir, '.DS_Store'), { throwIfNoEntry: false })?.isFile()) {
+    dsStores.push(path.join(outDir, '.DS_Store'));
+  }
+  if (topEntries.length) {
     const known = new Set(files.map(([, destination]) => destination).concat('.nojekyll'));
     if (!fs.lstatSync(marker, { throwIfNoEntry: false })?.isFile()) throw invalidOutput;
     for (const entry of fs.readdirSync(outDir, { recursive: true, withFileTypes: true })) {
-      const name = path.relative(outDir, path.join(entry.parentPath, entry.name)).split(path.sep).join('/');
+      const fullPath = path.join(entry.parentPath, entry.name);
+      const name = path.relative(outDir, fullPath).split(path.sep).join('/');
       if (entry.isDirectory() && (name === 'assets' || name === 'images')) continue;
+      if (entry.isFile() && entry.name === '.DS_Store') {
+        if (fullPath !== dsStores[0]) dsStores.push(fullPath);
+        continue;
+      }
       if (!entry.isFile() || !known.has(name)) throw invalidOutput;
     }
     // Previous builds used an empty Pages marker. Recognize their AGS landing page before replacing it.
@@ -66,7 +76,10 @@ function buildSite(outDir = DEFAULT_OUT, releaseVersion = readPackageVersion()) 
       const index = path.join(outDir, 'index.html');
       if (contents || !fs.existsSync(index) || !fs.readFileSync(index, 'utf8').includes('<title>AgentSwitcher · AGS')) throw invalidOutput;
     }
+  } else if (fs.readdirSync(outDir).length && !dsStores.length) {
+    throw invalidOutput;
   }
+  for (const file of dsStores) fs.unlinkSync(file);
   fs.writeFileSync(marker, signature);
   fs.mkdirSync(path.join(outDir, 'assets'), { recursive: true });
   fs.mkdirSync(path.join(outDir, 'images'), { recursive: true });

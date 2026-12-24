@@ -7,6 +7,7 @@ const knownDesktop = (name: string): name is 'Codex' | 'Antigravity' => name ===
 export async function runningClients(id: string, options: { failClosed?: boolean } = {}): Promise<string[]> {
   if (!Object.hasOwn(agentMetadata, id)) return [];
   const name = agentMetadata[id as AgentId].label;
+  if (!knownDesktop(name)) return [];
   // Windows cannot distinguish a missing desktop from an inaccessible inventory by retrying the same query.
   if (process.platform === 'win32') return runningWindowsClients(name);
   return process.platform === 'darwin' && await macDesktopRunning(name, options.failClosed) ? [name] : [];

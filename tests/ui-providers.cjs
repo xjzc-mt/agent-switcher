@@ -6,28 +6,82 @@ module.exports = suite(
   async ({ window: w, run, load, until, pause, capture }) => {
     await load();
     await run(`window.providerTestApi.setup();loadStatus();`);
-    assert.deepEqual(await run(`[...document.querySelectorAll('.sidebar-menu .nav-item[data-action]')].map(e=>e.dataset.agent)`),['codex','agy']);
-    await run(`document.querySelector('#nav-claude').click();selectTab('claude');openSaveModal('claude')`);
-    assert.equal(await run(`currentTab`),'codex');
-    assert.equal(await run(`document.querySelector('#saveModalOverlay').open`),false);
-    for(const collapsed of [false,true]) {
-      await run(`localStorage.setItem('sidebarCollapsed','${collapsed}');applySidebar()`);
-      const point=await run(`(()=>{const r=document.querySelector('#nav-claude').getBoundingClientRect();return {x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}})()`);
-      w.webContents.sendInputEvent({type:'mouseMove',...point});await pause(650);
-      assert.match(await run(`document.querySelector('[role=tooltip]')?.textContent||''`),/Claude Code · 暂不支持/);
-      await capture(`unsupported-provider-${collapsed?'collapsed':'expanded'}.png`);
-      await run(`document.querySelector('#nav-claude').focus()`);
-      w.webContents.sendInputEvent({type:'keyDown',keyCode:'Enter'});
-      w.webContents.sendInputEvent({type:'keyUp',keyCode:'Enter'});await pause(50);
-      assert.equal(await run(`currentTab`),'codex');
-      w.webContents.sendInputEvent({type:'mouseMove',x:700,y:600});
-    }
+    assert.deepEqual(await run(`[...document.querySelectorAll('.sidebar-menu .nav-item[data-action]')].map(e=>e.dataset.agent)`),['codex','agy','claude']);
+    await run(`document.querySelector('#nav-claude').click()`);
+    assert.equal(await run(`currentTab`),'claude');
+    assert.equal(await run(`document.querySelector('.platform-empty .is-disabled-action')?.getAttribute('aria-disabled')`),'true');
+    const disabledLoginBtn = await run(`(()=>{const r=document.querySelector('.platform-empty .is-disabled-action').getBoundingClientRect();return {x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}})()`);
+    w.webContents.sendInputEvent({type:'mouseMove',...disabledLoginBtn});await pause(200);
+    assert.match(await run(`document.querySelector('[role=tooltip]')?.textContent||''`),/暂不支持 Claude Code 官方账号登录/);
+    await run(`openSaveModal('claude')`);
+    assert.equal(await run(`document.querySelector('#saveModalOverlay').open`),true);
+    assert.equal(await run(`activeDialog.tab`),'relay');
+    assert.equal(await run(`document.querySelector('#addTab-local').getAttribute('aria-disabled')`),'true');
+    assert.equal(await run(`document.querySelectorAll('#addPanel-relay [data-claude-slot]').length`),4);
+    await run(`document.querySelector('#addTab-local').click()`);
+    assert.equal(await run(`activeDialog.tab`),'relay');
+    await run(`closeSaveModal();selectTab('codex')`);
     await run(`localStorage.setItem('sidebarCollapsed','false');applySidebar();
       agentsData.find(a=>a.id==='codex').management={canSaveCurrent:false,isolatedLogin:true,quota:true};openSaveModal('codex')`);
     assert.deepEqual(await run(`[activeDialog.tab,$('btnConfirmSave').hidden,$('btnCopyLoginLink').hidden]`),['local',false,false]);
     await run(`loadStatus()`);
-    assert.equal(await run(`document.querySelector('#modalPlatformSelect input[value=claude]')`),null);
-    assert.deepEqual(await run(`[...document.querySelectorAll('#modalPlatformSelect input')].map(e=>e.value)`),['codex','agy']);
+    assert.deepEqual(await run(`[...document.querySelectorAll('#modalPlatformSelect input')].map(e=>e.value)`),['codex','agy','claude']);
+    const addPlatGeom = await run(`(() => {
+      const dlg = $('saveModalOverlay').getBoundingClientRect();
+      const labels = [...document.querySelectorAll('#modalPlatformSelect label')];
+      const rects = labels.map(l => l.getBoundingClientRect());
+      const inputs = [...document.querySelectorAll('#modalPlatformSelect input')];
+      const svgs = [...document.querySelectorAll('#modalPlatformSelect svg')];
+      const ids = [...document.querySelectorAll('svg defs [id]')].map(el => el.id);
+      const closeBtn = document.querySelector('.add-dialog-header [data-action="closeSaveModal"]');
+      return {
+        width: Math.round(dlg.width),
+        texts: labels.map(l => l.textContent.trim()),
+        arias: inputs.map(i => i.getAttribute('aria-label')),
+        tips: inputs.map(i => i.dataset.tooltip),
+        noOverlap: rects[0].right <= rects[1].left + 0.5 && rects[1].right <= rects[2].left + 0.5,
+        svgCount: svgs.length,
+        uniqueIds: ids.length === new Set(ids).size,
+        emptyErrHidden: getComputedStyle($('addAccountError')).display === 'none',
+        hasCloseSvg: !!closeBtn.querySelector('svg') && Math.round(closeBtn.getBoundingClientRect().width) === 26,
+        footerBtnH: Math.round($('btnConfirmSave').getBoundingClientRect().height),
+      };
+    })()`);
+    assert.deepEqual(addPlatGeom, {
+      width: 400,
+      texts: ['', '', ''],
+      arias: ['Codex', 'Antigravity', 'Claude'],
+      tips: ['Codex', 'Antigravity', 'Claude'],
+      noOverlap: true,
+      svgCount: 3,
+      uniqueIds: true,
+      emptyErrHidden: true,
+      hasCloseSvg: true,
+      footerBtnH: 28,
+    });
+    const platCells = await run(`[...document.querySelectorAll('#modalPlatformSelect label')].map(l => {
+      const r = l.getBoundingClientRect(), input = l.querySelector('input');
+      return { id: input.value, label: input.dataset.tooltip, cx: r.left + r.width / 2, cy: r.top + r.height / 2 };
+    })`);
+    for (const cell of platCells) {
+      for (const dx of [-11, 0, 11]) {
+        w.webContents.sendInputEvent({ type: 'mouseMove', x: 12, y: 12 });
+        await pause(20);
+        const x = Math.round(cell.cx + dx), y = Math.round(cell.cy);
+        w.webContents.sendInputEvent({ type: 'mouseMove', x, y });
+        await pause(30);
+        assert.equal(await run(`document.querySelector('[role=tooltip]')?.textContent || ''`), cell.label, `${cell.id} tooltip at dx=${dx}`);
+      }
+    }
+    const agyCenter = { x: Math.round(platCells[1].cx), y: Math.round(platCells[1].cy) };
+    w.webContents.sendInputEvent({ type: 'mouseDown', ...agyCenter, button: 'left', clickCount: 1 });
+    w.webContents.sendInputEvent({ type: 'mouseUp', ...agyCenter, button: 'left', clickCount: 1 });
+    await pause(30);
+    assert.equal(await run(`activeDialog.agent`), 'agy');
+    w.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Left' });
+    w.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Left' });
+    await pause(30);
+    assert.equal(await run(`activeDialog.agent`), 'codex');
     await run(`closeSaveModal()`);
     await run(`selectTab('agy')`);
     w.setSize(760,700);

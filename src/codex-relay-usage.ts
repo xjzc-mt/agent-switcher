@@ -2,12 +2,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { SYNCED_MODEL_PRICES, type ModelPrice } from './model-prices';
+import { STORE_DIR } from './store';
+import { atomicWrite, fingerprint, readJsonFile } from './utils';
 
 type Tokens = { input: number; cached: number; output: number };
-type Sample = { at: number; output: number; durationMs: number };
+export type Sample = { at: number; output: number; durationMs: number };
 type Session = Map<string, { models: Map<string, Tokens>; samples: Sample[] }>;
+export type ProviderTotals = { input: number; cached: number; output: number; unpriced: number; cost: number; samples: Sample[] };
+export type HashedSession = Record<string, ProviderTotals>;
+type IndexEntry = { mtimeMs: number; size: number; providers: HashedSession };
+type UsageCacheFile = { v: 1; homeHash: string; pricesHash: string; files: Record<string, IndexEntry> };
 const zero = (): Tokens => ({ input: 0, cached: 0, output: 0 });
 const count = (n: unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n > 0 ? n : 0;
+export const nonNeg = (n: unknown) => typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : 0;
 
 const LEGACY_MODEL_PRICES: Readonly<Record<string, ModelPrice>> = {
   'gpt-5': [1.25, 0.125, 10],
@@ -121,7 +128,7 @@ export function formatCompactTokens(n: number): string {
   return Number((n / 1e9).toFixed(2)) + 'B';
 }
 
-function* lines(file: string) {
+export function* lines(file: string) {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
   try {
     const buffer = Buffer.allocUnsafe(65536), decoder = new StringDecoder();
@@ -135,7 +142,7 @@ function* lines(file: string) {
   } finally { fs.closeSync(fd); }
 }
 
-function recent(samples: Sample[]) {
+export function recent(samples: Sample[]) {
   const long = samples.filter(s => s.output >= 20 && s.durationMs >= 150);
   return (long.length ? long : samples).sort((a,b) => b.at - a.at).slice(0,20);
 }
@@ -164,7 +171,7 @@ function throughputStats(samples: Sample[]) {
   };
 }
 
-function parseSession(file: string): Session {
+function createSessionParser() {
   const session: Session = new Map();
   let provider = '', model = 'unknown';
   const prev = zero();
@@ -187,125 +194,219 @@ function parseSession(file: string): Session {
   // Official turns still advance the cumulative baseline before a possible relay switch.
   const accounting = /thread_settings_applied|turn_context|token_count|session_meta/;
   const allEvents = /session_meta|thread_settings_applied|turn_context|token_count|token_usage_record|task_started|response_item|item_completed/;
-  for (const line of lines(file)) {
-    if (!(provider === 'openai' ? accounting : allEvents).test(line)) continue;
-    let row;
-    try { row = JSON.parse(line); } catch { continue; }
-    const p = row?.payload;
-    if (!p) continue;
-    if (row.type === 'session_meta') {
-      provider = p.model_provider;
-      model = p.model || 'unknown';
-    } else if (row.type === 'turn_context') {
-      model = p.model || model;
-    } else if (row.type === 'event_msg' && p.type === 'thread_settings_applied') {
-      const settings = p.thread_settings;
-      const next = settings?.model_provider_id ?? p.model_provider_id ?? provider;
-      if (provider && next !== provider) {
-        stepStartMs = lastOutputEndMs = 0;
-        pending = undefined;
-        recorded = false;
+  return {
+    feed(line: string) {
+      if (!(provider === 'openai' ? accounting : allEvents).test(line)) return;
+      let row;
+      try { row = JSON.parse(line); } catch { return; }
+      const p = row?.payload;
+      if (!p) return;
+      if (row.type === 'session_meta') {
+        provider = p.model_provider;
+        model = p.model || 'unknown';
+      } else if (row.type === 'turn_context') {
+        model = p.model || model;
+      } else if (row.type === 'event_msg' && p.type === 'thread_settings_applied') {
+        const settings = p.thread_settings;
+        const next = settings?.model_provider_id ?? p.model_provider_id ?? provider;
+        if (provider && next !== provider) {
+          stepStartMs = lastOutputEndMs = 0;
+          pending = undefined;
+          recorded = false;
+        }
+        provider = next;
+        model = settings?.model || model;
       }
-      provider = next;
-      model = settings?.model || model;
-    }
-    const event = row.type === 'event_msg' && p.type;
-    const item = event === 'item_completed' && p.item?.type;
-    const response = row.type === 'response_item';
-    const ts = typeof row.timestamp === 'string' ? Date.parse(row.timestamp) : 0;
-    const relay = typeof provider === 'string' && !!provider && provider !== 'openai';
-    if (event === 'task_started' || item === 'UserMessage' || (response && p.type === 'message' && p.role === 'user')) {
-      if (event !== 'task_started' || !stepStartMs) {
+      const event = row.type === 'event_msg' && p.type;
+      const item = event === 'item_completed' && p.item?.type;
+      const response = row.type === 'response_item';
+      const ts = typeof row.timestamp === 'string' ? Date.parse(row.timestamp) : 0;
+      const relay = typeof provider === 'string' && !!provider && provider !== 'openai';
+      if (event === 'task_started' || item === 'UserMessage' || (response && p.type === 'message' && p.role === 'user')) {
+        if (event !== 'task_started' || !stepStartMs) {
+          stepStartMs = ts;
+          lastOutputEndMs = 0;
+          recorded = false;
+          pending = undefined;
+        }
+      } else if (['CommandExecution','McpToolCall','PatchApply'].includes(item) ||
+          (response && ['function_call_output','custom_tool_call_output','local_shell_call_output'].includes(p.type))) {
+        // A legacy count may arrive after the tool. Keep its window separate from the next request.
+        if (lastOutputEndMs) pending = { start: stepStartMs, end: lastOutputEndMs };
         stepStartMs = ts;
         lastOutputEndMs = 0;
-        recorded = false;
+      } else if (item === 'AgentMessage' || (response && (p.role === 'assistant' ||
+          ['function_call','custom_tool_call','local_shell_call','web_search_call','reasoning'].includes(p.type)))) {
+        if (stepStartMs > 0 && ts >= stepStartMs) lastOutputEndMs = ts;
+      } else if (row.type === 'token_usage_record') {
+        if (relay) sample(stepStartMs, ts, count(p.usage?.output_tokens));
         pending = undefined;
-      }
-    } else if (['CommandExecution','McpToolCall','PatchApply'].includes(item) ||
-        (response && ['function_call_output','custom_tool_call_output','local_shell_call_output'].includes(p.type))) {
-      // A legacy count may arrive after the tool. Keep its window separate from the next request.
-      if (lastOutputEndMs) pending = { start: stepStartMs, end: lastOutputEndMs };
-      stepStartMs = ts;
-      lastOutputEndMs = 0;
-    } else if (item === 'AgentMessage' || (response && (p.role === 'assistant' ||
-        ['function_call','custom_tool_call','local_shell_call','web_search_call','reasoning'].includes(p.type)))) {
-      if (stepStartMs > 0 && ts >= stepStartMs) lastOutputEndMs = ts;
-    } else if (row.type === 'token_usage_record') {
-      if (relay) sample(stepStartMs, ts, count(p.usage?.output_tokens));
-      pending = undefined;
-      recorded = true;
-      stepStartMs = lastOutputEndMs = 0;
-    } else if (event === 'token_count') {
-      const total = p.info?.total_token_usage, usage = total ?? p.info?.last_token_usage;
-      if (!usage) continue;
-      const input = count(usage.input_tokens), cached = count(usage.cached_input_tokens), output = count(usage.output_tokens);
-      const di = Math.max(0, input - (total ? prev.input : 0));
-      const dc = Math.min(di, Math.max(0, cached - (total ? prev.cached : 0)));
-      const dout = Math.max(0, output - (total ? prev.output : 0));
-      if (total) {
-        prev.input = Math.max(prev.input, input);
-        prev.cached = Math.max(prev.cached, cached);
-        prev.output = Math.max(prev.output, output);
-      }
-      if (!relay || !(di || dout)) continue;
-      if (dout) {
-        if (pending) sample(pending.start, pending.end, dout);
-        else if (!recorded) {
-          sample(stepStartMs, lastOutputEndMs || ts, dout);
-          stepStartMs = lastOutputEndMs = 0;
+        recorded = true;
+        stepStartMs = lastOutputEndMs = 0;
+      } else if (event === 'token_count') {
+        const total = p.info?.total_token_usage, usage = total ?? p.info?.last_token_usage;
+        if (!usage) return;
+        const input = count(usage.input_tokens), cached = count(usage.cached_input_tokens), output = count(usage.output_tokens);
+        const di = Math.max(0, input - (total ? prev.input : 0));
+        const dc = Math.min(di, Math.max(0, cached - (total ? prev.cached : 0)));
+        const dout = Math.max(0, output - (total ? prev.output : 0));
+        if (total) {
+          prev.input = Math.max(prev.input, input);
+          prev.cached = Math.max(prev.cached, cached);
+          prev.output = Math.max(prev.output, output);
         }
-        pending = undefined;
-        recorded = false;
+        if (!relay || !(di || dout)) return;
+        if (dout) {
+          if (pending) sample(pending.start, pending.end, dout);
+          else if (!recorded) {
+            sample(stepStartMs, lastOutputEndMs || ts, dout);
+            stepStartMs = lastOutputEndMs = 0;
+          }
+          pending = undefined;
+          recorded = false;
+        }
+        if (typeof model !== 'string') model = 'unknown';
+        const { models } = station();
+        const bucket = models.get(model) ?? zero();
+        bucket.input += di;
+        bucket.cached += dc;
+        bucket.output += dout;
+        models.set(model, bucket);
       }
-      if (typeof model !== 'string') model = 'unknown';
-      const { models } = station();
-      const bucket = models.get(model) ?? zero();
-      bucket.input += di;
-      bucket.cached += dc;
-      bucket.output += dout;
-      models.set(model, bucket);
-    }
-  }
-  // Per-file trimming preserves the global top 20 for both long and short-only histories.
-  for (const entry of session.values()) entry.samples = recent(entry.samples);
-  return session;
+    },
+    finish(): HashedSession {
+      const providers: HashedSession = {};
+      for (const [id, entry] of session) {
+        let input = 0, cached = 0, output = 0, unpriced = 0, cost = 0;
+        for (const [m, t] of entry.models) {
+          input += t.input;
+          cached += t.cached;
+          output += t.output;
+          const price = lookupModelPrice(m);
+          if (price) cost += (t.input - t.cached) * price[0] + t.cached * price[1] + t.output * price[2];
+          else unpriced += t.input + t.output;
+        }
+        providers[fingerprint(id)] = { input, cached, output, unpriced, cost, samples: recent(entry.samples) };
+      }
+      return providers;
+    },
+  };
 }
 
-// Process-local only. No session names, arbitrary model IDs or external provider IDs go to disk.
-type IndexEntry = { mtimeMs: number; size: number; session: Session };
+function parseSession(file: string): HashedSession {
+  const parser = createSessionParser();
+  for (const line of lines(file)) parser.feed(line);
+  return parser.finish();
+}
+
+async function parseSessionAsync(file: string): Promise<HashedSession> {
+  const parser = createSessionParser();
+  const handle = await fs.promises.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  try {
+    const buffer = Buffer.allocUnsafe(65536), decoder = new StringDecoder();
+    let partial = '';
+    while (true) {
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      if (!bytesRead) break;
+      const rows = (partial + decoder.write(buffer.subarray(0, bytesRead))).split('\n');
+      partial = rows.pop()!;
+      for (const row of rows) parser.feed(row);
+    }
+    if (partial) parser.feed(partial + decoder.end());
+  } finally { await handle.close(); }
+  return parser.finish();
+}
+
+const USAGE_CACHE_FILE = path.join(STORE_DIR, 'relay-usage-cache.json');
+export const PRICES_HASH = fingerprint(JSON.stringify([
+  SYNCED_MODEL_PRICES, LEGACY_MODEL_PRICES, FAMILY_PRICE_PATTERNS.map(([p, v]) => [p.source, p.flags, v]),
+]));
+
+// Persists only SHA-256 file/provider hashes and pre-aggregated totals. No session names, model IDs or provider IDs touch disk.
 let index = new Map<string, IndexEntry>();
-export function scanRelayUsage(home: string) {
-  const next = new Map<string, IndexEntry>();
-  function visit(file: string) {
-    try {
-      const stat = fs.lstatSync(file);
-      if (stat.isDirectory()) {
-        for (const name of fs.readdirSync(file)) visit(path.join(file, name));
-      } else if (stat.isFile() && file.endsWith('.jsonl')) {
-        const { mtimeMs, size } = stat;
-        const old = index.get(file);
-        next.set(file, old && old.mtimeMs === mtimeMs && old.size === size ? old : { mtimeMs, size, session: parseSession(file) });
+let loadedHomeHash: string | undefined;
+let warmedHomeHash: string | undefined;
+let hadDiskEntries = false;
+const inflightScans = new Map<string, Promise<{ changed: boolean; scan: ReturnType<typeof summarizeIndex> }>>();
+
+function homeKey(home: string): string { return fingerprint(path.resolve(home)); }
+function fileKey(home: string, file: string): string { return fingerprint(path.relative(home, file).replace(/\\/g, '/')); }
+
+export function sanitizeProviders(raw: unknown): HashedSession | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+  const out: HashedSession = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!/^[0-9a-f]{16,64}$/.test(key) || !value || typeof value !== 'object') return;
+    const v = value as Record<string, unknown>;
+    const rawSamples = Array.isArray(v.samples) ? v.samples : [];
+    const samples: Sample[] = [];
+    for (const s of rawSamples) {
+      if (!s || typeof s !== 'object') continue;
+      const item = s as Record<string, unknown>;
+      if (Number.isFinite(item.at) && Number.isFinite(item.output) && Number.isFinite(item.durationMs) &&
+          (item.output as number) > 0 && (item.durationMs as number) >= 80) {
+        samples.push({ at: item.at as number, output: item.output as number, durationMs: item.durationMs as number });
       }
-    } catch { /* A missing or inaccessible rollout must not block account management. */ }
+    }
+    out[key] = {
+      input: nonNeg(v.input), cached: nonNeg(v.cached), output: nonNeg(v.output),
+      unpriced: nonNeg(v.unpriced), cost: nonNeg(v.cost), samples: recent(samples),
+    };
   }
-  visit(path.join(home, 'sessions'));
-  visit(path.join(home, 'archived_sessions'));
-  index = next;
+  return out;
+}
+
+function ensureCacheLoaded(home: string): string {
+  const hk = homeKey(home);
+  if (loadedHomeHash === hk) return hk;
+  index = new Map();
+  loadedHomeHash = hk;
+  warmedHomeHash = undefined;
+  hadDiskEntries = false;
+  try {
+    const cached = readJsonFile<UsageCacheFile>(USAGE_CACHE_FILE);
+    if (cached && cached.v === 1 && cached.homeHash === hk && cached.pricesHash === PRICES_HASH &&
+        cached.files && typeof cached.files === 'object' && !Array.isArray(cached.files)) {
+      for (const [fk, entry] of Object.entries(cached.files)) {
+        if (!/^[0-9a-f]{16,64}$/.test(fk) || !entry || typeof entry !== 'object') continue;
+        const providers = sanitizeProviders(entry.providers);
+        if (providers && Number.isFinite(entry.mtimeMs) && Number.isSafeInteger(entry.size) && entry.size >= 0) {
+          index.set(fk, { mtimeMs: entry.mtimeMs, size: entry.size, providers });
+        }
+      }
+      hadDiskEntries = index.size > 0;
+    }
+  } catch { /* Corrupt or missing cache falls back cleanly to a fresh scan. */ }
+  return hk;
+}
+
+function persistCache(hk: string, map: Map<string, IndexEntry>): void {
+  if (!map.size && !hadDiskEntries) return;
+  try {
+    const payload: UsageCacheFile = { v: 1, homeHash: hk, pricesHash: PRICES_HASH, files: Object.fromEntries(map) };
+    atomicWrite(USAGE_CACHE_FILE, JSON.stringify(payload));
+    hadDiskEntries = map.size > 0;
+  } catch { /* Cache persistence must never block account management. */ }
+}
+
+function hasRelayTotals(entry?: IndexEntry): boolean {
+  return !!entry && Object.keys(entry.providers).length > 0;
+}
+
+export function summarizeIndex<T extends { providers: HashedSession }>(map: Map<string, T>) {
   return (provider: string) => {
+    const pk = fingerprint(provider);
     let inputTokens = 0, cachedInputTokens = 0, outputTokens = 0, unpricedTokens = 0, cost = 0;
     const samples: Sample[] = [];
-    for (const { session } of next.values()) {
-      const entry = session.get(provider);
+    for (const { providers } of map.values()) {
+      const entry = providers[pk];
       if (!entry) continue;
       samples.push(...entry.samples);
-      for (const [model, { input, cached, output }] of entry.models) {
-        inputTokens += input;
-        cachedInputTokens += cached;
-        outputTokens += output;
-        const price = lookupModelPrice(model);
-        if (price) cost += (input - cached) * price[0] + cached * price[1] + output * price[2];
-        else unpricedTokens += input + output;
-      }
+      inputTokens += entry.input;
+      cachedInputTokens += entry.cached;
+      outputTokens += entry.output;
+      unpricedTokens += entry.unpriced;
+      cost += entry.cost;
     }
     const totalTokens = inputTokens + outputTokens, pricedTokens = totalTokens - unpricedTokens;
     const costUsd = cost / 1e6;
@@ -316,4 +417,93 @@ export function scanRelayUsage(home: string) {
       cache: cacheHitRate === undefined ? '—' : cacheHitRate + '%',
       value: !pricedTokens ? '—' : costUsd < .01 ? '<$0.01' : costUsd >= 1000 ? '$' + (costUsd / 1000).toFixed(2) + 'k' : '$' + costUsd.toFixed(2) };
   };
+}
+
+export function resetRelayUsageMemoryCache(): void {
+  index = new Map();
+  loadedHomeHash = undefined;
+  warmedHomeHash = undefined;
+  hadDiskEntries = false;
+  inflightScans.clear();
+}
+
+export function scanRelayUsageCached(home: string) {
+  ensureCacheLoaded(home);
+  return summarizeIndex(index);
+}
+
+export function scanRelayUsage(home: string) {
+  const hk = ensureCacheLoaded(home);
+  const next = new Map<string, IndexEntry>();
+  let dirty = false;
+  function visit(file: string) {
+    try {
+      const stat = fs.lstatSync(file);
+      if (stat.isDirectory()) {
+        for (const name of fs.readdirSync(file)) visit(path.join(file, name));
+      } else if (stat.isFile() && file.endsWith('.jsonl')) {
+        const fk = fileKey(home, file);
+        const { mtimeMs, size } = stat;
+        const old = index.get(fk);
+        if (old && old.mtimeMs === mtimeMs && old.size === size) next.set(fk, old);
+        else {
+          next.set(fk, { mtimeMs, size, providers: parseSession(file) });
+          dirty = true;
+        }
+      }
+    } catch { /* A missing or inaccessible rollout must not block account management. */ }
+  }
+  visit(path.join(home, 'sessions'));
+  visit(path.join(home, 'archived_sessions'));
+  if (next.size !== index.size) dirty = true;
+  index = next;
+  warmedHomeHash = hk;
+  if (dirty) persistCache(hk, next);
+  return summarizeIndex(next);
+}
+
+export function refreshRelayUsageAsync(home: string): Promise<{ changed: boolean; scan: ReturnType<typeof summarizeIndex> }> {
+  const hk = ensureCacheLoaded(home);
+  const existing = inflightScans.get(hk);
+  if (existing) return existing;
+  const run = (async () => {
+    const baseline = index;
+    const next = new Map<string, IndexEntry>();
+    let dirty = false, dataChanged = false;
+    async function visit(file: string): Promise<void> {
+      try {
+        const stat = await fs.promises.lstat(file);
+        if (stat.isDirectory()) {
+          for (const name of await fs.promises.readdir(file)) await visit(path.join(file, name));
+        } else if (stat.isFile() && file.endsWith('.jsonl')) {
+          const fk = fileKey(home, file);
+          const { mtimeMs, size } = stat;
+          const old = baseline.get(fk);
+          if (old && old.mtimeMs === mtimeMs && old.size === size) next.set(fk, old);
+          else {
+            const fresh: IndexEntry = { mtimeMs, size, providers: await parseSessionAsync(file) };
+            next.set(fk, fresh);
+            dirty = true;
+            if (hasRelayTotals(fresh) || hasRelayTotals(old)) dataChanged = true;
+          }
+        }
+      } catch { /* A missing or inaccessible rollout must not block account management. */ }
+    }
+    await visit(path.join(home, 'sessions'));
+    await visit(path.join(home, 'archived_sessions'));
+    for (const [fk, old] of baseline) {
+      if (!next.has(fk)) {
+        dirty = true;
+        if (hasRelayTotals(old)) dataChanged = true;
+      }
+    }
+    if (loadedHomeHash === hk) {
+      index = next;
+      warmedHomeHash = hk;
+      if (dirty) persistCache(hk, next);
+    }
+    return { changed: dataChanged, scan: summarizeIndex(next) };
+  })().finally(() => { if (inflightScans.get(hk) === run) inflightScans.delete(hk); });
+  inflightScans.set(hk, run);
+  return run;
 }

@@ -24,16 +24,29 @@ program
   .version(require('../package.json').version);
 
 program.command('add-relay [name]')
-  .description('Add a Codex relay using a key from standard input')
+  .description('Add a Codex or Claude API profile using a key from standard input')
+  .option('--agent <agent>', 'Target agent (codex or claude)', 'codex')
   .requiredOption('--url <url>', 'Base URL')
   .requiredOption('--key-stdin', 'Read API key from stdin')
-  .option('--star <model>', 'Star a model (repeatable)', (model: string, list: string[]) => [...list, model], [])
+  .option('--star <model>', 'Star a Codex visible model (repeatable)', (model: string, list: string[]) => [...list, model], [])
+  .option('--model <model>', 'Set Claude primary ANTHROPIC_MODEL')
+  .option('--haiku <model>', 'Set Claude ANTHROPIC_DEFAULT_HAIKU_MODEL')
+  .option('--sonnet <model>', 'Set Claude ANTHROPIC_DEFAULT_SONNET_MODEL')
+  .option('--opus <model>', 'Set Claude ANTHROPIC_DEFAULT_OPUS_MODEL')
   .action(async (name, options) => {
     if (process.stdin.isTTY) throw new Error('请通过管道或输入重定向提供密钥');
+    if (options.agent !== 'codex' && options.agent !== 'claude') throw new Error('仅 codex 与 claude 支持 API 模式');
     let key = '';
     for await (const chunk of process.stdin.setEncoding('utf8')) key += chunk;
-    const result = await addRelayAccount({ name, base_url: options.url, api_key: key, starred_models: options.star });
-    console.log('✔ 已保存 Codex API / ' + result.profile);
+    const claude_models = options.agent === 'claude'
+      ? { model: options.model, haiku: options.haiku, sonnet: options.sonnet, opus: options.opus }
+      : undefined;
+    const result = await addRelayAccount({
+      agent: options.agent, name, base_url: options.url, api_key: key,
+      starred_models: options.star, ...(claude_models ? { claude_models } : {}),
+    });
+    const label = options.agent === 'claude' ? 'Claude API' : 'Codex API';
+    console.log(`✔ 已保存 ${label} / ${result.profile}`);
   });
 
 // ── save ──────────────────────────────────────────────────────────────────────

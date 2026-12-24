@@ -7,9 +7,9 @@ const names = ['个人主力', '工作账号', '团队账号', '备用账号'];
 const profiles = names.map((name,i)=>({name,isActive:i===0,meta:{email:`account-${i+1}@example.test`,savedAt:now,snapshot:snapshot(`account-${i+1}@example.test`,[18,67,90,45][i],[35,52,60,21][i])}}));
 profiles[0].meta.snapshot.quota.credits={balance:'12.5'};
 profiles[1].meta.snapshot.quota.credits={balance:'4.2'};
-const data = [{id:'codex',label:'Codex',active:names[0],status:profiles[0].meta.snapshot,profiles}, {id:'agy',label:'Antigravity',status:{available:false,state:'unsupported',extra:'仅管理文件凭据；切换后请重启 Antigravity'},profiles:[]}];
+const data = [{id:'codex',label:'Codex',active:names[0],status:profiles[0].meta.snapshot,profiles}, {id:'agy',label:'Antigravity',status:{available:false,state:'unsupported',extra:'仅管理文件凭据；切换后请重启 Antigravity'},profiles:[]}, {id:'claude',label:'Claude',management:{quota:true,storage:'file',canSaveCurrent:true,isolatedLogin:false},status:{available:false,state:'signed-out'},profiles:[]}];
 const autoStartup = process.argv.includes('--test-auto-refresh');
-let settings = { showResetTimes: true, openPrivateLogin:true, liveRefreshInterval:autoStartup ? '1m' : 'manual', spareRefreshInterval:autoStartup ? '5m' : 'manual' };
+let settings = { showResetTimes: true, openPrivateLogin:true, passwordlessExport:false, liveRefreshInterval:autoStartup ? '1m' : 'manual', spareRefreshInterval:autoStartup ? '5m' : 'manual' };
 if (!autoStartup) profiles.forEach(p => { p.meta.snapshot.checkedAt = new Date(0).toISOString(); });
 let failNextSettings = false;
 contextBridge.exposeInMainWorld('settingsTestApi', { failNext: () => { failNextSettings = true; } });
@@ -305,14 +305,19 @@ contextBridge.exposeInMainWorld('api', {
    if(options.logout)a.status={available:false,state:'signed-out'};
    deletionPreviews.delete(preview.id);
    return {ok:true,removed:preview.profiles,loggedOut:options.logout};
- }, exportProfiles:async(items)=>{calls.push({method:'export',items}); return {count:items.length};},
+ }, exportProfiles:async(items,options)=>{
+   const mode=typeof options==='object'&&options?.mode?options.mode:'encrypted';
+   const count=mode==='rt'?items.filter(({agent,profile})=>!data.find(a=>a.id===agent)?.profiles.find(p=>p.name===profile)?.meta?.snapshot?.relay).length:items.length;
+   calls.push({method:'export',items,options});
+   return {ok:true,mode,count};
+ },
  launchLogin:async(id,mode='open',seenAttempt,updateProfile)=>{
    if((id==='codex'||data.find(a=>a.id===id)?.management?.isolatedLogin) && (!browserLogin || browserLogin.ready || browserLogin.updateProfile!==updateProfile)) browserLogin={attempt:++loginSequence,ready:false,isolated:true,account:'等待浏览器登录',updateProfile};
    calls.push({method:'login',id,mode,attempt:browserLogin?.attempt,updateProfile});
    return {ok:true,message:mode==='copy'||(mode==='private'&&!settings.openPrivateLogin)?'链接已复制，可在本机无痕窗口中打开':mode==='private'?'已打开无痕窗口，请完成登录':'已打开浏览器，登录后即可保存账号'};
  },
- ...(process.argv.includes('--test-relay') && Object.fromEntries(
-   ['getStatus','refreshAccount','addRelay','probeRelay','editRelay','saveCurrentRelay','previewDeleteProfile'].map(method =>
-     [method,(...args)=>ipcRenderer.invoke('fixture-relay',method,...args)]))),
  restartClient:async()=>({canceled:true}),cancelLogin:async()=>{browserLogin=undefined;return {ok:true};},
+ ...(process.argv.includes('--test-relay') && Object.fromEntries(
+   ['getStatus','refreshAccount','addRelay','probeRelay','editRelay','saveCurrentRelay','previewDeleteProfile','restartClient','useProfile'].map(method =>
+     [method,(...args)=>ipcRenderer.invoke('fixture-relay',method,...args)]))),
 });

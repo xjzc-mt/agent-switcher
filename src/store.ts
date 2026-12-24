@@ -183,7 +183,8 @@ export function listProfiles(id: string, options: { includeInvalid?: boolean } =
   const pending = readJsonFile<PendingCaseRename>(PENDING_RENAME_FILE);
   return fs.readdirSync(dir, { withFileTypes: true })
     .filter(f => (f.isDirectory() || (options.includeInvalid && f.isSymbolicLink())) &&
-      (options.includeInvalid || validProfileName(f.name)) && !(pending?.agentId === id && f.name === pending.hopName))
+      (options.includeInvalid || validProfileName(f.name)) && !(pending?.agentId === id && f.name === pending.hopName) &&
+      !(id === 'claude' && f.isDirectory() && fs.existsSync(path.join(dir, f.name, '.credentials.json')) && !fs.existsSync(path.join(dir, f.name, 'auth.json'))))
     .map(f => f.name)
     .sort();
 }

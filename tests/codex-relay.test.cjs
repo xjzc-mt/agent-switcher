@@ -17,7 +17,7 @@ const backup = require('../dist/backup');
 const imports = require('../dist/credential-import');
 const relay = require('../dist/codex-relay');
 const policy = require('../renderer/account-policy.js');
-const { scanRelayUsage, formatCompactTokens, lookupModelPrice } = require('../dist/codex-relay-usage');
+const { scanRelayUsage, scanRelayUsageCached, refreshRelayUsageAsync, resetRelayUsageMemoryCache, formatCompactTokens, lookupModelPrice } = require('../dist/codex-relay-usage');
 const { initializeDiagnostics, exportDiagnostics } = require('../dist/diagnostics');
 const live = file => path.join(agent.homeDir, file);
 const pool = name => path.join(store.profileDir('codex', name), 'auth.json');
@@ -591,8 +591,8 @@ test('automatic, open, dashboard, CLI status and switch never probe. Explicit re
   assert.deepEqual(requests,[
     ['/v1/models','Bearer '+draft.api_key],
     ['/v1/usage','Bearer '+draft.api_key],
+    ['/api/usage/token/','Bearer '+draft.api_key],
     ['/v1/dashboard/billing/subscription','Bearer '+draft.api_key],
-    ['/api/usage/token','Bearer '+draft.api_key],
     ['/key/info','Bearer '+draft.api_key],
     ['/v1/models','Bearer '+draft.api_key],
   ]);
@@ -791,11 +791,38 @@ test('multi-protocol balance discovery remembers the matched dialect, skips none
     if (mode === 'billing-unlimited' && req.url === '/v1/dashboard/billing/subscription') {
       return res.end(JSON.stringify({ object: 'billing_subscription', hard_limit_usd: 100000000 }));
     }
-    if (mode === 'newapi' && req.url === '/api/usage/token') {
+    if (mode === 'billing-unlimited-used' && req.url === '/v1/dashboard/billing/subscription') {
+      return res.end(JSON.stringify({ object: 'billing_subscription', hard_limit_usd: 100000000 }));
+    }
+    if (mode === 'billing-unlimited-used' && req.url.startsWith('/v1/dashboard/billing/usage?')) {
+      return res.end(JSON.stringify({ total_usage: 1731.49 }));
+    }
+    if (mode === 'newapi' && req.url === '/api/usage/token/') {
       return res.end(JSON.stringify({ code: true, data: { object: 'token_usage', unlimited_quota: false, total_available: 250000 } }));
     }
     if (mode === 'newapi' && req.url === '/api/status') {
       return res.end(JSON.stringify({ success: true, data: { quota_per_unit: 1000000 } }));
+    }
+    if ((mode === 'newapi-unlimited' || mode === 'newapi-user-quota' || mode === 'newapi-capped-user') && req.url === '/api/status') {
+      return res.end(JSON.stringify({ success: true, data: { quota_per_unit: 500000 } }));
+    }
+    if (mode === 'newapi-unlimited' && req.url === '/api/usage/token/') {
+      return res.end(JSON.stringify({ code: true, data: { object: 'token_usage', unlimited_quota: true, total_available: 0, total_used: 8657469 } }));
+    }
+    if (mode === 'newapi-user-quota' && req.url === '/api/usage/token/') {
+      return res.end(JSON.stringify({
+        code: true,
+        data: { object: 'token_usage', unlimited_quota: true, total_available: 0, total_used: 8657469, user_quota: { total_available: 25000000 } },
+      }));
+    }
+    if (mode === 'newapi-capped-user' && req.url === '/api/usage/token/') {
+      return res.writeHead(301, { location: '/api/usage/token' }).end();
+    }
+    if (mode === 'newapi-capped-user' && req.url === '/api/usage/token') {
+      return res.end(JSON.stringify({
+        code: true,
+        data: { object: 'token_usage', unlimited_quota: false, total_available: 50000000, user_quota: { total_available: 6000000 } },
+      }));
     }
     if (mode === 'litellm' && req.url === '/key/info') {
       return res.end(JSON.stringify({ info: { max_budget: 20, spend: 20.5 } }));
@@ -831,7 +858,7 @@ test('multi-protocol balance discovery remembers the matched dialect, skips none
   // 2. Sub2API unlimited, OpenAI-compatible billing (low USD & 100M unlimited), New-API (no auth leaked to /api/status), LiteLLM (negative error tone)
   mode = 'sub2api-unlimited';
   assert.deepEqual(relay.formatRelayBalance(await relay.probeCodexRelay(url + '/v1', draft.api_key)), {
-    hasBalance: true, balanceText: '不限额', balanceCompact: '不限额', balanceTight: '不限额', balanceTone: 'ample',
+    hasBalance: true, balanceUnlimited: true, balanceText: '不限额', balanceCompact: '不限额', balanceTight: '不限额', balanceTone: 'ample',
   });
 
   mode = 'billing';
@@ -844,15 +871,128 @@ test('multi-protocol balance discovery remembers the matched dialect, skips none
   mode = 'billing-unlimited';
   hits.length = 0;
   const billingInf = await relay.probeCodexRelay(url + '/v1', draft.api_key, { previous: billing });
-  assert.deepEqual(hits.map(([u]) => u), ['/v1/models', '/v1/dashboard/billing/subscription']);
+  assert.deepEqual(hits.map(([u]) => u), [
+    '/v1/models',
+    '/v1/dashboard/billing/subscription',
+    hits[2][0],
+    '/api/usage/token/',
+  ]);
+  assert.match(hits[2][0], /^\/v1\/dashboard\/billing\/usage\?/);
   assert.equal(billingInf.balance.unlimited, true);
+
+  mode = 'billing-unlimited-used';
+  const billingInfUsed = await relay.probeCodexRelay(url + '/v1', draft.api_key, { previous: billingInf });
+  assert.equal(relay.formatRelayBalance(billingInfUsed).balanceUsedText, '$17.31');
+
+  mode = 'newapi-unlimited';
+  hits.length = 0;
+  const upgradedNewapi = await relay.probeCodexRelay(url + '/v1', draft.api_key, { previous: billingInf });
+  assert.equal(upgradedNewapi.balanceDialect, 'newapi-token');
+  assert.deepEqual(hits.map(([u]) => u), ['/v1/models', '/api/usage/token/', '/api/status']);
+  assert.deepEqual(relay.formatRelayBalance(upgradedNewapi), {
+    hasBalance: true, balanceUnlimited: true, balanceUsedText: '$17.31',
+    balanceText: '不限额', balanceCompact: '不限额', balanceTight: '不限额', balanceTone: 'ample',
+  });
+  assert.match(relay.relaySummary({ throughputCompact: '94 t/s', cache: '78%', used: '1.2M', ...relay.formatRelayBalance(upgradedNewapi) }),
+    /余额 不限额（已用 \$17\.31）/);
+
+  mode = 'newapi-user-quota';
+  const realOwnerQuota = await relay.probeCodexRelay(url + '/v1', draft.api_key, { previous: upgradedNewapi });
+  assert.equal(relay.formatRelayBalance(realOwnerQuota).balanceText, '$50.00');
+  assert.equal(relay.formatRelayBalance(realOwnerQuota).balanceUnlimited, undefined);
+
+  mode = 'newapi-capped-user';
+  const cappedByUser = await relay.probeCodexRelay(url + '/v1', draft.api_key);
+  assert.equal(relay.formatRelayBalance(cappedByUser).balanceText, '$12.00');
 
   mode = 'newapi';
   hits.length = 0;
   const newapi = await relay.probeCodexRelay(url + '/v1', draft.api_key);
   assert.equal(newapi.balanceDialect, 'newapi-token');
+  assert.equal(newapi.quotaPerUnit, 1000000);
   assert.equal(hits.find(([u]) => u === '/api/status')[1], '');
   assert.equal(relay.formatRelayBalance(newapi).balanceText, '$0.25');
+
+  // Non-default quota_per_unit (1,000,000) normal -> /api/status 503 failure -> recovery for both unlimited spend & owner quota, plus cold unverified status failure
+  {
+    let statusCode = 200, unitRate = 1000000, tokenPayload = { object: 'token_usage', unlimited_quota: true, total_available: 0, total_used: 10000000 };
+    const customUrl = await mockServer(t, (req, res) => {
+      if (req.url.endsWith('/models')) return res.end(JSON.stringify({ data: ['gpt-5.4'] }));
+      if (req.url === '/api/usage/token/') return res.end(JSON.stringify({ code: true, data: tokenPayload }));
+      if (req.url === '/api/status') {
+        return statusCode === 200
+          ? res.end(JSON.stringify({ success: true, data: unitRate ? { quota_per_unit: unitRate } : {} }))
+          : res.writeHead(statusCode).end();
+      }
+      res.writeHead(404).end('{}');
+    });
+
+    // Cold unverified card when /api/status is 503 or 404 must NEVER fabricate $20/$50 from a guessed 500,000 divisor.
+    statusCode = 503;
+    const coldUnlimited503 = await relay.probeCodexRelay(customUrl + '/v1', draft.api_key);
+    assert.equal(coldUnlimited503.balance, undefined);
+    assert.equal(coldUnlimited503.balanceDialect, undefined);
+    tokenPayload = { object: 'token_usage', unlimited_quota: true, total_available: 0, total_used: 10000000, user_quota: { total_available: 25000000 } };
+    const coldOwner503 = await relay.probeCodexRelay(customUrl + '/v1', draft.api_key);
+    assert.equal(coldOwner503.balance, undefined);
+    assert.equal(coldOwner503.balanceDialect, undefined);
+    statusCode = 404;
+    const coldOwner404 = await relay.probeCodexRelay(customUrl + '/v1', draft.api_key);
+    assert.equal(coldOwner404.balance, undefined);
+    assert.equal(coldOwner404.balanceDialect, 'none');
+    tokenPayload = { object: 'token_usage', unlimited_quota: true, total_available: 0, total_used: 10000000 };
+    const coldUnlimited404 = await relay.probeCodexRelay(customUrl + '/v1', draft.api_key);
+    assert.deepEqual(coldUnlimited404.balance, { unlimited: true, currency: 'USD' });
+    assert.equal(relay.formatRelayBalance(coldUnlimited404).balanceUsedText, undefined);
+
+    // Unlimited token with non-default ratio: normal ($10.00) -> 503 failure ($10.00 + cached) -> 200 recovery ($7.50 live with updated ratio 2,000,000)
+    statusCode = 200;
+    unitRate = 1000000;
+    const infOk = await relay.probeCodexRelay(customUrl + '/v1', draft.api_key, { previous: coldUnlimited503 });
+    assert.equal(infOk.quotaPerUnit, 1000000);
+    assert.equal(infOk.balanceCached, undefined);
+    assert.equal(relay.formatRelayBalance(infOk).balanceUsedText, '$10.00');
+    assert.equal(relay.formatRelayBalance(infOk).balanceTone, 'ample');
+
+    statusCode = 503;
+    const infFail = await relay.probeCodexRelay(customUrl + '/v1', draft.api_key, { previous: infOk });
+    assert.equal(infFail.quotaPerUnit, 1000000);
+    assert.equal(infFail.balanceCached, true);
+    assert.equal(relay.formatRelayBalance(infFail).balanceUsedText, '$10.00');
+    assert.equal(relay.formatRelayBalance(infFail).balanceTone, 'cached');
+    assert.match(relay.relaySummary({ throughputCompact: '94 t/s', cache: '78%', used: '1.2M', ...infFail, ...relay.formatRelayBalance(infFail) }),
+      /余额 不限额（已用 \$10\.00，上次记录）/);
+
+    statusCode = 200;
+    unitRate = 2000000;
+    tokenPayload = { object: 'token_usage', unlimited_quota: true, total_available: 0, total_used: 15000000 };
+    const infRecovered = await relay.probeCodexRelay(customUrl + '/v1', draft.api_key, { previous: infFail });
+    assert.equal(infRecovered.quotaPerUnit, 2000000);
+    assert.equal(infRecovered.balanceCached, undefined);
+    assert.equal(relay.formatRelayBalance(infRecovered).balanceUsedText, '$7.50');
+    assert.equal(relay.formatRelayBalance(infRecovered).balanceTone, 'ample');
+
+    // Owner quota (user_quota.total_available) with non-default ratio: normal ($25.00) -> 503 failure ($25.00 + cached) -> 200 recovery ($20.00 live)
+    unitRate = 1000000;
+    tokenPayload = { object: 'token_usage', unlimited_quota: true, total_available: 0, total_used: 10000000, user_quota: { total_available: 25000000 } };
+    const ownerOk = await relay.probeCodexRelay(customUrl + '/v1', draft.api_key);
+    assert.equal(ownerOk.balanceCached, undefined);
+    assert.equal(relay.formatRelayBalance(ownerOk).balanceText, '$25.00');
+    assert.equal(relay.formatRelayBalance(ownerOk).balanceTone, 'ample');
+
+    statusCode = 503;
+    const ownerFail = await relay.probeCodexRelay(customUrl + '/v1', draft.api_key, { previous: ownerOk });
+    assert.equal(ownerFail.balanceCached, true);
+    assert.equal(relay.formatRelayBalance(ownerFail).balanceText, '$25.00');
+    assert.equal(relay.formatRelayBalance(ownerFail).balanceTone, 'cached');
+
+    statusCode = 200;
+    tokenPayload = { object: 'token_usage', unlimited_quota: true, total_available: 0, total_used: 10000000, user_quota: { total_available: 20000000 } };
+    const ownerRecovered = await relay.probeCodexRelay(customUrl + '/v1', draft.api_key, { previous: ownerFail });
+    assert.equal(ownerRecovered.balanceCached, undefined);
+    assert.equal(relay.formatRelayBalance(ownerRecovered).balanceText, '$20.00');
+    assert.equal(relay.formatRelayBalance(ownerRecovered).balanceTone, 'ample');
+  }
 
   mode = 'litellm';
   const litellm = await relay.probeCodexRelay(url + '/v1', draft.api_key);
@@ -1064,4 +1204,53 @@ for(const source of ['file','embedded','profile'])test('recovery saves the selec
   await accounts.useAccount(agent,'Official',{restoreConfig:true,saveUnmanaged:true});
   const backups=store.listProfiles('codex').filter(n=>n.startsWith('backup-')).map(saved);
   assert.deepEqual(backups,[relay.relayAuth({base_url:endpoint,api_key:key})]);
+});
+
+test('relay usage cache persists only hashed totals, skips unchanged files across restarts, and refreshes asynchronously', async t => {
+  await add({ base_url: 'https://cache-fixture.invalid/v1', name: 'CachedRelay', starred_models: [] });
+  await use('CachedRelay');
+  const providerId = accounts.dashboard()[0].status.relay.providerId;
+  const sessionDir = path.join(agent.homeDir, 'sessions');
+  fs.mkdirSync(sessionDir, { recursive: true });
+  const writeRollout = (name, rows) => fs.writeFileSync(path.join(sessionDir, name + '.jsonl'), rows.join('\n') + '\n');
+  const firstFile = [
+    JSON.stringify({ type: 'session_meta', payload: { model_provider: providerId, model: 'gpt-5' } }),
+    JSON.stringify({ type: 'turn_context', payload: { model: 'custom-secret-model' } }),
+    JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 400, cached_input_tokens: 100, output_tokens: 50 } } } }),
+  ];
+  writeRollout('secret-session-name', firstFile);
+  assert.equal(scanRelayUsage(agent.homeDir)(providerId).totalTokens, 450);
+
+  const cacheFile = path.join(store.STORE_DIR, 'relay-usage-cache.json');
+  assert.equal(fs.existsSync(cacheFile), true);
+  const rawCache = fs.readFileSync(cacheFile, 'utf8');
+  assert.doesNotMatch(rawCache, new RegExp(`secret-session-name|custom-secret-model|gpt-5|${providerId}|cache-fixture`));
+
+  // Simulate cold start: clear RAM index and verify cached read & unchanged sync scan open zero .jsonl files.
+  resetRelayUsageMemoryCache();
+  const openSpy = t.mock.method(fs, 'openSync');
+  assert.equal(scanRelayUsageCached(agent.homeDir)(providerId).totalTokens, 450);
+  assert.equal(scanRelayUsage(agent.homeDir)(providerId).totalTokens, 450);
+  assert.equal(openSpy.mock.calls.filter(c => String(c.arguments[0]).endsWith('.jsonl')).length, 0);
+  openSpy.mock.restore();
+
+  // Add a new rollout and verify non-blocking dashboard returns cached totals immediately then notifies after async scan.
+  writeRollout('second-session', [
+    JSON.stringify({ type: 'session_meta', payload: { model_provider: providerId, model: 'gpt-5' } }),
+    JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 600, cached_input_tokens: 0, output_tokens: 100 } } } }),
+  ]);
+  resetRelayUsageMemoryCache();
+  let notified = 0;
+  let resolveNotify;
+  const done = new Promise(resolve => { resolveNotify = resolve; });
+  const initial = accounts.dashboard({ allowCachedUsage: true, onRelayUsageUpdated: () => { notified++; resolveNotify(); } });
+  assert.equal(initial[0].status.relay.totalTokens, 450);
+  await done;
+  assert.equal(notified, 1);
+  assert.equal(scanRelayUsageCached(agent.homeDir)(providerId).totalTokens, 1150);
+
+  // Subsequent async refresh with no disk changes reports changed=false.
+  const second = await refreshRelayUsageAsync(agent.homeDir);
+  assert.equal(second.changed, false);
+  assert.equal(second.scan(providerId).totalTokens, 1150);
 });

@@ -21,11 +21,12 @@ export function credentialStateFromFiles(agentId: string, files: ReadonlyArray<r
         token.id_token, token.access_token, token.refresh_token])), updatedAt: Number.isFinite(updatedAt) ? updatedAt : undefined };
     } catch { /* Invalid data still has its own revision. */ }
   }
-  if (agentId === 'codex') {
+  if (agentId === 'codex' || agentId === 'claude') {
     try {
       const auth = JSON.parse(files[0][1]!.toString());
-      // The client stores only the connection. Model preferences belong to the encrypted pool.
+      // The client stores only the connection. Model preferences and cached catalogs belong to the encrypted pool.
       if (auth.auth_mode === 'ags_relay') return { revision: fingerprint(JSON.stringify(['ags_relay', auth.base_url, auth.api_key])) };
+      if (agentId === 'claude') throw new Error('unsupported');
       const tokens = auth.tokens || {};
       const material = [auth.auth_mode || 'chatgpt', auth.OPENAI_API_KEY || null,
         tokens.account_id, tokens.id_token, tokens.access_token, tokens.refresh_token, tokens.email];

@@ -1,6 +1,6 @@
 import { Menu, type MenuItemConstructorOptions } from 'electron';
 
-export type MenuAction = 'settings' | 'add' | 'refresh' | 'restart' | 'codex' | 'agy' | 'sidebar' | 'cards' | 'rows';
+export type MenuAction = 'settings' | 'add' | 'refresh' | 'restart' | 'codex' | 'agy' | 'claude' | 'sidebar' | 'cards' | 'rows';
 export interface MenuView { tab: string; layout: string; blocked: boolean }
 
 export function installApplicationMenu(dispatch: (action: MenuAction) => void, open: () => void,
@@ -19,7 +19,7 @@ export function installApplicationMenu(dispatch: (action: MenuAction) => void, o
     ] },
     { label: '编辑', role: 'editMenu' },
     { label: '视图', submenu: [
-      item('codex','Codex','Cmd+1',true), item('agy','Antigravity','Cmd+2',true), { type: 'separator' },
+      item('codex','Codex','Cmd+1',true), item('agy','Antigravity','Cmd+2',true), item('claude','Claude','Cmd+3',true), { type: 'separator' },
       item('sidebar','收起或展开侧边栏','Cmd+Alt+S'), { type: 'separator' },
       item('cards','紧凑卡片视图',undefined,true), item('rows','单行比较视图',undefined,true),
       ...(packaged ? [] : [{ type: 'separator' as const }, { role: 'toggleDevTools' as const, label: '开发者工具' }]),
@@ -33,9 +33,11 @@ export function installApplicationMenu(dispatch: (action: MenuAction) => void, o
   ]);
   Menu.setApplicationMenu(menu);
   return (view: MenuView) => {
-    for (const id of ['settings','add','refresh','restart','codex','agy','sidebar','cards','rows']) {
+    for (const id of ['settings','add','refresh','restart','codex','agy','claude','sidebar','cards','rows']) {
       const entry = menu.getMenuItemById(id)!;
-      entry.enabled = !view.blocked && (view.tab !== 'settings' || !['refresh','restart','cards','rows'].includes(id));
+      entry.enabled = !view.blocked &&
+        (view.tab !== 'settings' || !['refresh','restart','cards','rows'].includes(id)) &&
+        (view.tab !== 'claude' || id !== 'restart');
       if (entry.type === 'radio') entry.checked = id === view.tab || id === view.layout;
     }
   };

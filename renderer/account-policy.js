@@ -26,7 +26,7 @@
   }
   const plan = status => String(status?.plan || status?.quota?.plan || '未识别套餐').trim().toLowerCase();
   function planInfo(status, agent = 'codex') {
-    if (agent === 'codex' && (status?.relay || status?.authMode === 'ags_relay')) return { key:'__relay__', label:'API', tier:'' };
+    if ((agent === 'codex' || agent === 'claude') && (status?.relay || status?.authMode === 'ags_relay')) return { key:'__relay__', label:'API', tier:'' };
     const raw = plan(status);
     // Double-underscore keys are reserved for groups that do not represent a plan.
     const key = raw.startsWith('__') ? '_' + raw : raw;

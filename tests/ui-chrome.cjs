@@ -183,6 +183,26 @@ module.exports = suite(
     })()`), ['cached','ample']);
     window.showInactive(); await run(`selectTab('codex')`);
     await panelRun("document.querySelector('#codex').focus()");key('End');
+    await panelUntil("document.querySelector('#claude').getAttribute('aria-selected')==='true' && document.querySelector('#current').textContent.includes('暂未接入 API')");
+    assert.equal(await panelRun("document.querySelector('header').scrollWidth <= 272 && document.querySelector('.platforms').offsetHeight <= 30"), true);
+    assert.equal(await panelRun(`(() => {
+      const tabs = [...document.querySelectorAll('#codex, #agy, #claude')];
+      const svgs = [...document.querySelectorAll('#codex svg, #agy svg, #claude svg')];
+      const ids = [...document.querySelectorAll('svg defs [id]')].map(el => el.id);
+      const pRect = document.querySelector('.platforms').getBoundingClientRect();
+      const cRect = document.querySelector('#current').getBoundingClientRect();
+      const rRect = document.querySelector('#refresh').getBoundingClientRect();
+      return svgs.length === 3 && ids.length === new Set(ids).size &&
+        tabs.every(t => t.textContent.trim() === '' && !!t.getAttribute('aria-label') && !!t.title) &&
+        Math.abs(pRect.left - cRect.left) < 1 && Math.abs(rRect.right - cRect.right) < 1 &&
+        svgs.every(s => !s.hasAttribute('style') && s.getBoundingClientRect().width >= 12);
+    })()`), true, 'Tray platform Agent SVGs must render icon-only with unique defs IDs, labels, and flush 8px edges');
+    assert.equal(await run(`(() => {
+      const svgs = [...document.querySelectorAll('#logo-nav-codex svg, #logo-nav-agy svg, #logo-nav-claude svg, .platform-logo-big svg')];
+      const ids = [...document.querySelectorAll('svg defs [id]')].map(el => el.id);
+      return svgs.length === 4 && ids.length === new Set(ids).size && svgs.every(s => !s.hasAttribute('style') && s.getBoundingClientRect().width >= 18);
+    })()`), true, 'Main window platform Agent SVGs must render with unique defs IDs and zero inline style');
+    key('Left');
     await panelUntil("document.querySelector('#agy').getAttribute('aria-selected')==='true' && document.querySelectorAll('.period').length===2");
     assert.equal(await panelRun("choices.clientHeight===choices.scrollHeight"),true);
     assert.deepEqual(await panelRun("[...document.querySelectorAll('.plan-group')].map(g=>[...g.children].map(c=>c.textContent))"),[['Pro','1','5h','7d']]);
@@ -312,7 +332,10 @@ module.exports = suite(
       codex.alternates.push({ name:'Plus',label:'Plus',group:'Plus',plan:'Plus',windows:[] },{ name:'Free',label:'Free',group:'Free',plan:'Free',free:true,windows:[] });
       render();
       result.push($('current').offsetHeight, cells(), choices.querySelector('.plan-group').offsetHeight, groups());
-      Object.assign(relay,{hasBalance:false,probeError:'连接超时',detail:'超时详情',latencyMs:undefined});
+      Object.assign(relay,{balanceUnlimited:true,balanceUsedText:'$17.31',balanceText:'不限额',balanceCompact:'不限额',balanceTight:'不限额'});
+      render();
+      result.push(cells()[0], choices.querySelector('.alternative').title.includes('令牌为无限额度（已用 $17.31），在网站控制台改为具体额度可显示余额'));
+      Object.assign(relay,{hasBalance:false,balanceUnlimited:undefined,balanceUsedText:undefined,probeError:'连接超时',detail:'超时详情',latencyMs:undefined});
       render();
       result.push($('current').offsetHeight,document.querySelector('.tray-latency.relay-error').innerText,
         document.querySelector('#current .relay-failed').textContent,choices.querySelector('.relay-failed').innerText,
@@ -326,6 +349,7 @@ module.exports = suite(
       [['API','1','吞吐','缓存']],32,title+' · 上次连通测速 138ms',[[46,20,'94 t/s'],[46,20,'78%']],
       76,[['剩余余额','已用 18.4M','$1.28K'],['吞吐速率','缓存 78%','94 t/s']],20,
       [['API','1','吞吐','余额'],['Plus','1','5h','7d'],['Free','1','5h','7d']],
+      ['剩余余额','已用 $17.31','不限额'],true,
       76,'连接超时','连接超时','超时',title+' · 连接超时 · 超时详情',76,false,
       [['吞吐速率','local.test/v1','—'],['缓存命中','','78%']]]);
 

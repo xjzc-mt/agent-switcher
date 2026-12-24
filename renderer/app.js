@@ -1,13 +1,16 @@
 const DEFAULT_AGENTS = [
   { id: 'codex', label: 'Codex' },
   { id: 'agy', label: 'Antigravity' },
+  { id: 'claude', label: 'Claude' },
 ];
+const CLAUDE_LOGIN_DISABLED_TIP = '暂不支持 Claude Code 官方账号登录，请使用 API 接入';
+const supportsRelay = id => id === 'codex' || id === 'claude';
 
 let currentTab = 'codex';
 let lastAgentTab = 'codex';
 let agentsData = [];
 // Start local-only until the user's saved refresh preference is available.
-let settings = { showResetTimes: true, openPrivateLogin: true, liveRefreshInterval: 'manual', spareRefreshInterval: 'manual' };
+let settings = { showResetTimes: true, openPrivateLogin: true, passwordlessExport: false, liveRefreshInterval: 'manual', spareRefreshInterval: 'manual' };
 let appUpdateState = { currentVersion: '', status: 'idle', autoCheck: true, autoDownload: true };
 let appUpdateRevision = 0, appUpdateFeedback = '', appUpdateFeedbackError = false;
 const appUpdatePending = new Set();
@@ -174,19 +177,27 @@ function restoreToastLayer(dialog) {
   if(visible)toastBox.showPopover();
 }
 document.addEventListener('close',event=>restoreToastLayer(event.target),true);
-function showToast(message, type = 'ok') {
+function showToast(message, type = 'ok', action) {
   clearTimeout(toastTimer);clearTimeout(toastExitTimer);
-  const toast=document.createElement('div'),duration=type==='ok'?3000:6500;
+  const hasAction = !!(action?.label && typeof action.onClick === 'function');
+  const toast=document.createElement('div'),duration=type==='ok'&&!hasAction?3000:6500;
   toast.className=`toast-item ${type}`;
   toast.setAttribute('role',type==='error'?'alert':'status');
   toast.setAttribute('aria-atomic','true');
-  toast.innerHTML=`<span class="toast-symbol">${icon(type==='ok'?'check':'warning')}</span><span class="toast-message">${escapeHTML(message)}</span><button type="button" class="toast-close" aria-label="关闭提示">${icon('close')}</button>`;
+  const actionHtml = hasAction ? `<button type="button" class="toast-action">${escapeHTML(action.label)}</button>` : '';
+  toast.innerHTML=`<span class="toast-symbol">${icon(type==='ok'?'check':'warning')}</span><span class="toast-message">${escapeHTML(message)}</span>${actionHtml}<button type="button" class="toast-close" aria-label="关闭提示">${icon('close')}</button>`;
   const dismiss=()=>{
     clearTimeout(toastTimer);toast.classList.add('leaving');
     toastExitTimer=setTimeout(()=>{toastBox.hidePopover();toastBox.replaceChildren();},120);
   };
   const schedule=()=>{clearTimeout(toastTimer);toastTimer=setTimeout(dismiss,duration);};
-  toast.querySelector('button').addEventListener('click',dismiss);
+  toast.querySelector('.toast-close').addEventListener('click',dismiss);
+  if (hasAction) {
+    toast.querySelector('.toast-action').addEventListener('click',()=>{
+      dismiss();
+      Promise.resolve(action.onClick()).catch(error=>showToast(error.message,'error'));
+    });
+  }
   toast.addEventListener('pointerenter',()=>clearTimeout(toastTimer));
   toast.addEventListener('pointerleave',()=>{if(!toast.contains(document.activeElement))schedule();});
   toast.addEventListener('focusin',()=>clearTimeout(toastTimer));
@@ -203,7 +214,7 @@ function check(result) {
 }
 function agentEnabled(id) { return DEFAULT_AGENTS.some(agent => agent.id === id); }
 function platformOptions(list, selected) {
-  return list.filter(a => agentEnabled(a.id)).map(a => `<label><input type="radio" name="addPlatform" value="${escapeHTML(a.id)}" ${a.id === selected ? 'checked' : ''}><span>${escapeHTML(a.label)}</span></label>`).join('');
+  return list.filter(a => agentEnabled(a.id)).map(a => `<label><input type="radio" name="addPlatform" value="${escapeHTML(a.id)}" aria-label="${escapeHTML(a.label)}" data-tooltip-instant data-tooltip="${escapeHTML(a.label)}" ${a.id === selected ? 'checked' : ''}><span>${agentLogo(a.id, 'add')}</span></label>`).join('');
 }
 function selectedAddPlatform() { return $('modalPlatformSelect')?.querySelector('input:checked')?.value; }
 function pendingAppUpdate(state = appUpdateState) {
@@ -398,32 +409,37 @@ function renderCurrentSectionHtml(agent, current, status, statusTip) {
       <section class="current-section">${currentSectionHead('当前使用', agent)}
       <article class="active-session-card ${selecting && !current.unsaved ? 'selectable' : ''} ${selecting && activeChecked ? 'is-selected' : ''}" data-account-context data-agent="${agent.id}" data-profile="${escapeHTML(current.name)}" tabindex="0" ${selecting && !current.unsaved ? `data-action="toggleExport" role="button" aria-pressed="${activeChecked}"` : 'aria-haspopup="dialog" aria-keyshortcuts="Enter Shift+F10"'} aria-label="当前使用 ${escapeHTML(title)}">
         <div class="session-card-header">
-          <div class="session-meta-group"><div class="platform-logo-big">${agentLogo(agent.id, 'current')}</div><div class="session-title-group"><div class="detail-title"><strong class="account-name" data-tooltip-overflow data-tooltip="${escapeHTML(title)}">${escapeHTML(title)}</strong>${relay ? relayBadge(current.unsaved) : (status.plan ? planLabel(status,'current-plan') : '') + expiryPill(sub.cardBadge,sub.detailDate)}${problem ? `<span class="pill-badge pill-query-error" data-tooltip-instant data-tooltip="${escapeHTML(problemTip)}">${escapeHTML(problemLabel)}</span>` : ''}</div><div class="session-account-line"><span class="session-account-email ${relay?'relay-mono':''}" ${relay?'':'data-tooltip-overflow'} data-tooltip="${escapeHTML(relay?.baseUrl || account)}">${escapeHTML(account)}</span></div></div></div>
+          <div class="session-meta-group"><div class="platform-logo-big">${agentLogo(agent.id, 'current')}</div><div class="session-title-group"><div class="detail-title"><strong class="account-name" data-tooltip-overflow data-tooltip="${escapeHTML(title)}">${escapeHTML(title)}</strong>${relay ? relayBadge(current.unsaved, relay) : (status.plan ? planLabel(status,'current-plan') : '') + expiryPill(sub.cardBadge,sub.detailDate)}${problem ? `<span class="pill-badge pill-query-error" data-tooltip-instant data-tooltip="${escapeHTML(problemTip)}">${escapeHTML(problemLabel)}</span>` : ''}</div><div class="session-account-line"><span class="session-account-email ${relay?'relay-mono':''}" ${relay?'':'data-tooltip-overflow'} data-tooltip="${escapeHTML(relay?.baseUrl || account)}">${escapeHTML(account)}</span></div></div></div>
           ${relay ? relayHeaderBalance(relay) : creditBadge(status,true)}<div class="detail-header-actions">${resetTicket(agent,current,status)}${pending ? button('handleSwitchProfile', '应用新凭据', agent.id, pending) : current.unsaved && !relay ? button('openSaveModal', '保存当前登录', agent.id) : selecting ? `<span class="selection-check ${activeChecked ? 'checked' : ''}" aria-hidden="true">${activeChecked ? '✓' : ''}</span>` : `${canUpdateCredentials(current, status) ? button('openCredentialUpdate', '更新', agent.id, current.name) : !status.available ? button('reloginAccount', '登录', agent.id, current.name) : ''}${restartClientButton(agent)}`}</div>
         </div>
         <div class="current-quota">${relay ? relayMetrics(relay) : quotaCells(status, agent.id, true)}</div>
       </article></section>`;
   }
   const loginError = status.state === 'error' && status.extra;
-  const codexNotice = !loginError && agent.id === 'codex' && agent.management?.notice;
-  const unassignedTitle = loginError ? '登录状态待核对' : codexNotice ? (agent.switchUnsupported ? '配置受限' : '配置待恢复') : '暂未激活';
+  const configNotice = !loginError && supportsRelay(agent.id) && agent.management?.notice;
+  const unassignedTitle = loginError ? '登录状态待核对' : configNotice ? (agent.switchUnsupported ? '配置受限' : '配置待恢复') : '暂未激活';
   return `
     <section class="current-section">${currentSectionHead('当前使用', agent)}
     <article class="active-session-card unassigned-session-card">
       <div class="session-card-header">
-        <div class="session-meta-group"><div class="platform-logo-big unassigned-logo">${agentLogo(agent.id, 'current')}</div><div class="session-title-group"><div class="detail-title"><strong class="unassigned-title">${unassignedTitle}</strong></div><div class="session-account-line"><span class="unassigned-tip">${escapeHTML(loginError || codexNotice || '当前未选择任何项，请从下方其他备用中点击「切换」使用')}</span></div></div></div>
-        ${loginError || codexNotice ? `<div class="detail-header-actions">${button('recheckLogin', '重新核对', agent.id, undefined, 'btn btn-sm')}</div>` : ''}
+        <div class="session-meta-group"><div class="platform-logo-big unassigned-logo">${agentLogo(agent.id, 'current')}</div><div class="session-title-group"><div class="detail-title"><strong class="unassigned-title">${unassignedTitle}</strong></div><div class="session-account-line"><span class="unassigned-tip">${escapeHTML(loginError || configNotice || '当前未选择任何项，请从下方其他备用中点击「切换」使用')}</span></div></div></div>
+        ${loginError || configNotice ? `<div class="detail-header-actions">${button('recheckLogin', '重新核对', agent.id, undefined, 'btn btn-sm')}</div>` : ''}
       </div>
     </article></section>`;
 }
 
 function renderEmptyWorkbench(agent, status) {
   const isAgy = agent.id === 'agy';
-  const detected = !!status.available && (canSaveLocal(agent) || hasIsolatedLogin(agent.id));
+  const isClaude = agent.id === 'claude';
+  const detected = !isClaude && !!status.available && (canSaveLocal(agent) || hasIsolatedLogin(agent.id));
   const loginText = agent.management?.loginLabel || (isAgy ? '登录 Antigravity 账号' : '通过官方浏览器登录');
   const cliNotice = !hasQuota(agent) ? providerNotice(agent.management) : '';
   const emblem = `<div class="empty-icon-wrap">${agentLogo(agent.id, 'current')}<span class="empty-gate-badge" aria-hidden="true"><img src="../assets/gate-mark.png" width="14" height="14" alt=""></span></div>`;
   const trustBar = `<div class="empty-trust-bar"><span class="empty-trust-item">${icon('shield')} 零自建后端</span><span>·</span><span>本机 AES-256-GCM 加密</span><span>·</span><span>${isAgy?'仅放行官方域名':'API 仅手动测速'}</span></div>`;
+  if (isClaude) {
+    return `<div class="platform-empty">${emblem}<h2>连接你的 Claude Code API</h2><p>集中管理官方或各类兼容 Anthropic 协议的 API，余额、吞吐与四档模型槽位一键切换。</p>
+      <div class="empty-actions"><button type="button" class="btn is-disabled-action" aria-disabled="true" data-tooltip-instant data-tooltip="${CLAUDE_LOGIN_DISABLED_TIP}">${icon('globe')} 官方账号登录</button><button type="button" class="btn btn-primary" data-action="openSaveModal" data-agent="claude" data-tab="relay">${icon('relay')} 接入 API</button><button type="button" class="btn" data-action="openSaveModal" data-agent="claude" data-tab="session">${icon('import')} 导入备份或配置</button></div>${trustBar}</div>`;
+  }
   if (detected) {
     const account = status.account || '当前客户端账号';
     const plan = knownPlan(status) ? planLabel(status, 'empty-detected-plan', agent.id) : '';
@@ -447,7 +463,7 @@ function renderEmptyWorkbench(agent, status) {
 function renderWorkbench(allowDuringGesture = false) {
   const container = $('workspaceContent');
   if (!container) return;
-  if (currentTab === 'settings') { if (!$('appUpdatePanel')) renderSettings(); return; }
+  if (currentTab === 'settings') { if (!$('appUpdatePanel')) renderSettings(); else syncSettingsBackupRow(); return; }
   if (allowDuringGesture !== true && (groupDragState || marqueeState || refreshPopoverOpen)) {
     deferredWorkbenchRender = true;
     return;
@@ -538,10 +554,10 @@ function trayAccount(agent, profile, positions, freshRows) {
   if (status?.relay) {
     const { used, input, output, cache, cacheTone, value, host, totalTokens,
       throughput, throughputCompact, throughputTight, tpsTone, latencyMs, probeError, detail,
-      hasBalance, balanceText, balanceCompact, balanceTight, balanceTone, balanceCached } = status.relay;
+      hasBalance, balanceUnlimited, balanceUsedText, balanceText, balanceCompact, balanceTight, balanceTone, balanceCached } = status.relay;
     return { name:profile.name, label:nickname, group:groupInfo.label, plan:'API', windows:[], weeklyPro:false, expired:false,
       relay:{ used, input, output, cache, cacheTone, value, host, totalTokens, throughput, throughputCompact, throughputTight, tpsTone, latencyMs, probeError, detail,
-        hasBalance, balanceText, balanceCompact, balanceTight, balanceTone, balanceCached } };
+        hasBalance, balanceUnlimited, balanceUsedText, balanceText, balanceCompact, balanceTight, balanceTone, balanceCached } };
   }
   const plan = knownPlan(status) && groupInfo.label;
   const slots = hasQuota(agent) && !expired ? AccountPolicy.quotaSlots(status, agent.id) : [];
@@ -594,7 +610,7 @@ function syncTray(rebuild = false, cacheChanged = false) {
       const pending = agent.pendingSyncProfile && (agent.profiles.find(p => p.name === agent.pendingSyncProfile) || { name: agent.pendingSyncProfile });
       const unavailable = liveCurrent || unmanaged ? undefined :
         pending ? `${trayNickname(pending, profileStatus(agent, pending) || agent.status, positions)}（待应用新凭据）` :
-        (id === 'codex' && (agent.management?.notice || agent.switchUnsupported)) ||
+        (supportsRelay(id) && (agent.management?.notice || agent.switchUnsupported)) ||
         (agent.status.state !== 'signed-out' ? '登录状态未确认' : undefined);
       return { id, current: liveCurrent && trayAccount(agent, liveCurrent, positions, freshTrayRows), unmanaged, unavailable, canRefresh:hasQuota(agent),
         switchUnsupported: !!agent.switchUnsupported, alternates, total:pool.length, hasTargets: hasQuota(agent) && refreshTargets(agent, 'tray', pool).length > 0 };
@@ -631,7 +647,7 @@ async function handleTrayCommand({action, agent:id, name, operation, decision}) 
   }
   if (action === 'menu') {
     switch (operation) {
-      case 'settings': case 'codex': case 'agy': return selectTab(operation);
+      case 'settings': case 'codex': case 'agy': case 'claude': return selectTab(operation);
       case 'sidebar': return toggleSidebar();
       case 'add': return openSaveModal(lastAgentTab);
     }
@@ -655,7 +671,7 @@ async function handleTrayCommand({action, agent:id, name, operation, decision}) 
   if (action === 'save') {
     if (!agent.active && !agent.pendingSyncProfile && agent.status.available && canSaveLocal(agent)) {
       selectTab(id);
-      return agent.status.relay ? actions.saveCurrentRelay() : openSaveModal(id);
+      return agent.status.relay ? actions.saveCurrentRelay(id) : openSaveModal(id);
     }
     return;
   }
@@ -833,24 +849,47 @@ function togglePolicyGuide() {
     btn.textContent = policyGuideOpen ? '收起说明 ▴' : '查看说明 ▾';
   }
 }
+function allExportableProfiles() {
+  return agentsData.filter(a => agentEnabled(a.id))
+    .flatMap(a => (a.profiles || []).map(p => ({ agent: a.id, profile: p.name })));
+}
+function settingsBackupSummary() {
+  const parts = agentsData.filter(a => agentEnabled(a.id) && a.profiles?.length)
+    .map(a => `${a.label}（${a.profiles.length}）`);
+  return parts.length ? `将已保存的 ${parts.join('、')} 打包导出` : '暂无已保存账号';
+}
+function syncSettingsBackupRow() {
+  const hint = $('fullBackupHint'), btn = $('btnExportAllBackup');
+  if (!hint || !btn) return;
+  hint.textContent = settingsBackupSummary();
+  btn.disabled = !allExportableProfiles().length;
+}
 function renderSettings() {
   const preferences = [
     ['showResetTimes', '额度重置时间', [[true, '倒计时'], [false, '日期时间']]],
     ['openPrivateLogin', '无痕登录入口', [[true, '自动打开'], [false, '仅复制链接']]],
+    ['passwordlessExport', '默认导出方式', [[false, '加密'], [true, '免密']]],
   ];
+  const exportTotal = allExportableProfiles().length;
   $('workspaceContent').innerHTML = `<div class="settings-layout">
     <section class="settings-panel" aria-labelledby="preferencesTitle">
       <h3 id="preferencesTitle">偏好设置</h3><div class="settings-card settings-preferences">
         ${preferences.map(([name, label, options]) => `<div class="setting-row">
           <strong id="${name}Label">${label}</strong><div class="setting-options" role="radiogroup" aria-labelledby="${name}Label">
-            ${options.map(([value, text]) => `<label><input type="radio" name="${name}" value="${value}" ${settings[name] === value ? 'checked' : ''}><span>${text}</span></label>`).join('')}
+            ${options.map(([value, text]) => `<label><input type="radio" name="${name}" value="${value}" ${Boolean(settings[name]) === value ? 'checked' : ''}><span>${text}</span></label>`).join('')}
           </div></div>`).join('')}
       </div>
     </section>
     <section class="settings-panel" aria-labelledby="cleanupSettingsTitle">
-      <h3 id="cleanupSettingsTitle">数据清理</h3><div class="settings-card setting-cleanup">
-        <div class="setting-copy"><strong>Codex 本机账号数据</strong><span id="cleanupHint">与 AI 助手的对话，选择要清理的历史遗留账号和数据</span></div>
-        <button type="button" class="btn btn-sm" data-action="copyCleanupPrompt" aria-label="复制 Codex 检查与清理指令" aria-describedby="cleanupHint">${icon('copy')}<span>复制指令</span></button>
+      <h3 id="cleanupSettingsTitle">本机数据</h3><div class="settings-card setting-data-card">
+        <div class="setting-cleanup">
+          <div class="setting-copy"><strong>全平台账号备份</strong><span id="fullBackupHint">${escapeHTML(settingsBackupSummary())}</span></div>
+          <button type="button" class="btn btn-sm" id="btnExportAllBackup" data-action="exportAllProfiles" aria-describedby="fullBackupHint"${exportTotal ? '' : ' disabled'}>${icon('export')}<span>导出全部</span></button>
+        </div>
+        <div class="setting-cleanup">
+          <div class="setting-copy"><strong>Codex 本机账号数据</strong><span id="cleanupHint">与 AI 助手的对话，选择要清理的历史遗留账号和数据</span></div>
+          <button type="button" class="btn btn-sm" data-action="copyCleanupPrompt" aria-label="复制 Codex 检查与清理指令" aria-describedby="cleanupHint">${icon('copy')}<span>复制指令</span></button>
+        </div>
       </div>
     </section>
     <section class="settings-panel" aria-labelledby="policySettingsTitle">
@@ -1045,14 +1084,17 @@ function accountDetailActions(id,p,status,dialog) {
 function accountDetailStatus(status, id) {
   const unavailable = status?.available === false;
   const expired = !unavailable && canUpdateCredentials(null, status);
-  const title = unavailable ? '凭据不可用' : expired ? '凭据失效' : status?.state === 'error' ? (AccountPolicy.errorLabel(status, id) || '查询失败') : '';
-  const row = title ? `<div class="detail-status-row"><span class="detail-status ${unavailable||expired?'is-expired':'is-warning'}">${icon('warning')}${title}</span>${status?.quota?'<span class="detail-history-label">上次额度</span>':''}</div>` : '';
+  const restricted = !unavailable && !expired && AccountPolicy.isAccessRestricted(status);
+  const baseTitle = unavailable ? '凭据不可用' : expired ? '凭据失效' : status?.state === 'error' ? (AccountPolicy.errorLabel(status, id) || '查询失败') : '';
+  const title = restricted && baseTitle ? `${baseTitle} · 已暂停自动刷新` : baseTitle;
+  const tone = unavailable || expired ? 'is-expired' : restricted ? 'is-restricted' : 'is-warning';
+  const row = title ? `<div class="detail-status-row"><span class="detail-status ${tone}">${icon('warning')}${title}</span>${status?.quota?'<span class="detail-history-label">上次额度</span>':''}</div>` : '';
   let note = status?.extra;
   if (!title && !note) {
     const missing = AccountPolicy.quotaSlots(status, id).filter(w => !Number.isFinite(w.usedPercent));
     if (missing.length) note = `${missing.map(w => w.windowMins === 10080 ? '周' : quotaWindowLabel(w)).join('、')}额度未提供`;
   }
-  return row + (note && note !== title ? `<p class="detail-note detail-status-note">${escapeHTML(note)}</p>` : '');
+  return row + (note && note !== baseTitle && note !== title ? `<p class="detail-note detail-status-note${restricted?' is-restricted':''}">${escapeHTML(note)}</p>` : '');
 }
 function accountExpiryRow(id,p,agent,dialog) {
   const sub=profileSubscription(agent, p);
@@ -1077,7 +1119,7 @@ function accountExpiryRow(id,p,agent,dialog) {
 }
 function accountDetailsContent(id,name,dialog) {
   const {agent,p,status}=detailAccount(id,name);if(!p)return '<p class="detail-note">此账号已移除。</p>';
-  if (status?.relay) return relayDetails(status.relay, p, dialog) + accountDetailActions(id,p,status,dialog);
+  if (status?.relay) return relayDetails(status.relay, p, dialog, id) + accountDetailActions(id,p,status,dialog);
   const savedPlan=knownPlan(status);
   const plan=savedPlan?(id==='agy'?escapeHTML(savedPlan):planLabel(status,'',id)):'未取得';
   const expiry=accountExpiryRow(id,p,agent,dialog);
@@ -1091,24 +1133,36 @@ function updateAccountDetails() {
     if(dialog.hasAttribute('data-deleting')||dialog.hasAttribute('data-saving-expiry'))return;
     const relayEdit = dialog.querySelector('.relay-edit');
     const relayField = dialog.querySelector('.relay-search');
+    const claudeSlotInput = document.activeElement?.dataset?.claudeSlot && dialog.contains(document.activeElement) ? document.activeElement : null;
     const modelScroll = dialog.querySelector('.model-scroll-box')?.scrollTop ?? 0;
     const starFocus = dialog.contains(document.activeElement) ? document.activeElement.dataset?.starModel : null;
-    const refocus = document.activeElement === relayField || relayEdit?.contains(document.activeElement) ? document.activeElement : null;
+    const refocus = document.activeElement === relayField || relayEdit?.contains(document.activeElement) || claudeSlotInput ? document.activeElement : null;
     const expiryInput=dialog.querySelector('.account-expiry-input');
     const focusExpiryInput=dialog.contains(document.activeElement)&&document.activeElement===expiryInput;
-    const focusAction=dialog.contains(document.activeElement)?document.activeElement.dataset.action:null;
+    const activeBtn = dialog.contains(document.activeElement) && document.activeElement.dataset?.action ? document.activeElement : null;
+    const focusSpec = activeBtn ? {
+      action: activeBtn.dataset.action,
+      field: activeBtn.dataset.field || '',
+      slot: activeBtn.dataset.slot || '',
+      inLine: !!activeBtn.closest('.relay-line'),
+    } : null;
     const focusLogout=dialog.contains(document.activeElement)&&document.activeElement.matches('[data-delete-logout]');
     dialog.querySelector('.account-dialog-body').innerHTML=accountDetailsContent(dialog.dataset.agent,dialog.dataset.profile,dialog);
     // A partially entered native date has an empty .value. Keep its edit state across status updates.
     if(relayEdit)dialog.querySelector('.relay-edit')?.replaceWith(relayEdit);
     if(relayField && (dialog.relayExpanded ?? true)) dialog.querySelector('.relay-search')?.replaceWith(relayField);
+    if(claudeSlotInput)dialog.querySelector(`[data-claude-slot="${claudeSlotInput.dataset.claudeSlot}"]`)?.replaceWith(claudeSlotInput);
     const nextModelBox = dialog.querySelector('.model-scroll-box');
     if (nextModelBox) nextModelBox.scrollTop = modelScroll;
     refocus?.focus({preventScroll:true});
     if(expiryInput)dialog.querySelector('.account-expiry-input')?.replaceWith(expiryInput);
     if(focusExpiryInput)expiryInput.focus({preventScroll:true});
     else if(starFocus)[...dialog.querySelectorAll('[data-star-model]')].find(el=>el.dataset.starModel===starFocus)?.focus({preventScroll:true});
-    else if(focusAction)[...dialog.querySelectorAll('[data-action]')].find(el=>el.dataset.action===focusAction)?.focus({preventScroll:true});
+    else if(focusSpec)[...dialog.querySelectorAll('[data-action]')].find(el=>
+      el.dataset.action===focusSpec.action &&
+      (el.dataset.field||'')===focusSpec.field &&
+      (el.dataset.slot||'')===focusSpec.slot &&
+      !!el.closest('.relay-line')===focusSpec.inLine)?.focus({preventScroll:true});
     if(focusLogout)dialog.querySelector('[data-delete-logout]')?.focus({preventScroll:true});
   });
   syncRefreshUi();
@@ -1179,11 +1233,22 @@ function selectAllExport() {
   else allProfiles.forEach(p => exportSelection.add(profileKey(agent.id, p.name)));
   syncSelectionDom();
 }
+function exportSuccessToast(mode, count, singleName) {
+  if (singleName) return mode === 'rt' ? `已导出 ${singleName} 的 RT` : `已${mode === 'plain' ? '免密' : '加密'}导出 ${singleName}`;
+  return mode === 'rt' ? `已导出 ${count} 个 RT` : `已${mode === 'plain' ? '免密' : '加密'}导出 ${count} 个账号`;
+}
 async function exportSelected() {
   const items = [...exportSelection].map(key => { const [agent, profile] = key.split('/'); return { agent, profile }; });
-  const password = await askPassword(); if (password === null) return;
-  const result = check(await window.api.exportProfiles(items, password));
-  if (!result.canceled) { showToast(`已加密导出 ${result.count} 个账号`); endSelection(); }
+  const choice = await askPassword(items); if (!choice) return;
+  const result = check(await window.api.exportProfiles(items, choice));
+  if (!result.canceled) { showToast(exportSuccessToast(choice.mode, result.count)); endSelection(); }
+}
+async function exportAllProfiles() {
+  const items = allExportableProfiles();
+  if (!items.length) return;
+  const choice = await askPassword(items); if (!choice) return;
+  const result = check(await window.api.exportProfiles(items, choice));
+  if (!result.canceled) showToast(exportSuccessToast(choice.mode, result.count));
 }
 
 async function loadStatus(silent = false, readDashboard = window.api.getStatus) {
@@ -1294,8 +1359,8 @@ function syncRefreshUi() {
     el.querySelector('svg')?.classList.toggle('spin',job?.state==='running');
   });
   document.querySelectorAll('[data-action=refreshRelay]').forEach(button => {
-    const {profile} = button.closest('[data-account-details]').dataset;
-    setRelayProbeBusy(button, !!refreshQueue.get(requestKey('codex', profile, 'manual')));
+    const {agent = 'codex', profile} = button.closest('[data-account-details]').dataset;
+    setRelayProbeBusy(button, !!refreshQueue.get(requestKey(agent, profile, 'manual')));
   });
   scheduleQuotaRefresh();
 }
@@ -1367,6 +1432,12 @@ function requestRefresh(id,profile,force,priority,source = 'automatic') {
   const localScan = !probesRelay(source) && !!detailAccount(id,resolved).status?.relay;
   return refreshQueue.request(requestKey(id,resolved,source),{id,profile:resolved,source,localScan},{force,priority,automatic:source === 'automatic' || source === 'on-open'});
 }
+function detailRefreshShortError(result, id) {
+  const title = result.available === false ? '凭据不可用'
+    : canUpdateCredentials(null, result) ? '凭据失效'
+    : result.state === 'error' ? (AccountPolicy.errorLabel(result, id) || '查询失败') : '';
+  return title ? (title === '查询失败' ? '刷新失败' : `刷新失败：${title}`) : '';
+}
 async function refreshSelected(id = currentTab, profile, force = true, trigger, source = 'detail') {
   if (!hasQuota(agentsData.find(a=>a.id===id))) { await loadStatus(); return; }
   const restoreFocus=trigger?.matches(':focus-visible');
@@ -1376,15 +1447,25 @@ async function refreshSelected(id = currentTab, profile, force = true, trigger, 
   finally {
     if(restoreFocus&&document.activeElement===document.body)[...document.querySelectorAll('[data-refresh-account]')].find(el=>refreshKey(el.dataset.agent,el.dataset.profile)===refreshKey(id,profile))?.focus({preventScroll:true});
   }
+  const resolvedProfile = profile || agentsData.find(a => a.id === id)?.profiles.find(p => p.isActive)?.name || '';
+  const detailDialog = document.querySelector('dialog[data-account-details][open]:not([data-closing])');
+  const sameDetailOpen = !!detailDialog && detailDialog.dataset.agent === id &&
+    ((detailDialog.dataset.profile || '') === (profile || '') || (detailDialog.dataset.profile || '') === resolvedProfile);
   if (result.relay) {
     const r = result.relay;
-    if (r.detail || r.probeError) showToast(r.detail || r.probeError, r.probeError ? 'error' : 'ok');
+    if (r.detail || r.probeError) {
+      const text = sameDetailOpen && r.probeError ? `测速失败：${r.probeError}` : (r.detail || r.probeError);
+      showToast(text, r.probeError ? 'error' : 'ok');
+    }
     else if (force && source === 'detail') showToast(r.latencyMs ? `连接正常（${r.latencyMs}ms）` : '已同步 API 状态');
     return;
   }
   if(force&&!result.skipped){
     if(result.state==='ok')showToast(result.checkedAt&&result.checkedAt===previousCheckedAt?'已使用最近查询结果':'账号额度已刷新');
-    else showToast(result.extra||stateLabels[result.state]||'未取得额度',result.state==='error'?'error':'warn');
+    else {
+      const shortError = sameDetailOpen ? detailRefreshShortError(result, id) : '';
+      showToast(shortError || result.extra || stateLabels[result.state] || '未取得额度', result.state==='error'?'error':'warn');
+    }
   }
 }
 function runRefreshBatch(agentId, entries) {
@@ -1590,9 +1671,9 @@ async function saveProfileExpiry(id,name,target) {
   }
 }
 async function handleExportProfile(id,name) {
-  const password=await askPassword();if(password===null)return;
-  const result=check(await window.api.exportProfiles([{agent:id,profile:name}],password));
-  if(!result.canceled)showToast(`已加密导出 ${name}`);
+  const items=[{agent:id,profile:name}],choice=await askPassword(items);if(!choice)return;
+  const result=check(await window.api.exportProfiles(items,choice));
+  if(!result.canceled)showToast(exportSuccessToast(choice.mode,result.count,name));
 }
 function installAccountNameEditor(dialog) {
   const title=dialog.querySelector('.account-dialog-head>strong');
@@ -1634,6 +1715,7 @@ function installAccountNameEditor(dialog) {
 async function handleRestartClient(id) {
   const result = check(await window.api.restartClient(id));
   if (!result.canceled) showToast(result.message);
+  return result;
 }
 async function handleOfficialLogin(id) {
   const result=check(await window.api.launchLogin(id));
@@ -1653,6 +1735,12 @@ const SESSION_INSTRUCTIONS = {
     mac: "security find-generic-password -s gemini -a antigravity -w | sed 's/^go-keyring-base64://' | base64 -d | pbcopy",
     win: null,
     linux: 'cat ~/.gemini/antigravity-cli/antigravity-oauth-token',
+  },
+  claude: {
+    file: '',
+    mac: null,
+    win: null,
+    linux: null,
   },
 };
 
@@ -1696,8 +1784,9 @@ function updateAddAction() {
   const canSaveDetected = (!!activeDialog.login.ready && (!activeDialog.login.existingProfile || !!activeDialog.login.updatable)) || !!activeDialog.login.unsavedHint;
   const savedLogin = !officialOnly && !activeDialog.updateTarget && !activeDialog.login.isolated && !canSaveDetected;
   const hideName = officialOnly || savedLogin || !!activeDialog.updateTarget;
+  const isClaude = activeDialog.agent === 'claude';
   const rawImport = $('sessionCredentials').value.trim();
-  const tokens = !hasPreview && !activeDialog.encryptedImportId && activeDialog.tab === 'session' ? tokenImportCount() : 0;
+  const tokens = !hasPreview && !activeDialog.encryptedImportId && activeDialog.tab === 'session' && !isClaude ? tokenImportCount() : 0;
   $('tokenImportCount').hidden = !tokens;
   $('tokenImportCount').textContent = tokens ? `已识别 ${tokens} 个 Token` : '';
   $('modalProfileInput').required = activeDialog.tab === 'local' && !hideName;
@@ -1729,9 +1818,18 @@ function updateAddAction() {
   tabBar.hidden = hasPreview && !activeDialog.updateTarget;
   tabBar.setAttribute('aria-label',activeDialog.updateTarget?'更新凭据方式':'添加方式');
   document.querySelector('.add-dialog-header [data-action="closeSaveModal"]').setAttribute('aria-label',activeDialog.updateTarget?'关闭更新凭据':'关闭添加');
-  $('addTab-relay').hidden = activeDialog.agent !== 'codex' || !!activeDialog.updateTarget;
+  $('addTab-relay').hidden = !supportsRelay(activeDialog.agent) || !!activeDialog.updateTarget;
   $('addTab-local').hidden = !!activeDialog.updateTarget && !hasIsolatedLogin(activeDialog.agent);
   $('addTab-local').textContent=activeDialog.updateTarget?'重新登录':'本地登录';
+  if (isClaude) {
+    $('addTab-local').setAttribute('aria-disabled', 'true');
+    $('addTab-local').dataset.tooltipInstant = '';
+    $('addTab-local').dataset.tooltip = CLAUDE_LOGIN_DISABLED_TIP;
+  } else {
+    $('addTab-local').removeAttribute('aria-disabled');
+    delete $('addTab-local').dataset.tooltipInstant;
+    delete $('addTab-local').dataset.tooltip;
+  }
   const localCaption = document.querySelector('.add-local-account .input-label');
   localCaption.hidden = savedLogin;
   localCaption.textContent = activeDialog.updateTarget ? '登录状态' : activeDialog.login.isolated ? '新登录账号' : activeDialog.login.updatable ? '可更新账号' : (activeDialog.login.ready || activeDialog.login.unsavedHint) ? '当前未保存账号' : '检测到的账号';
@@ -1739,12 +1837,19 @@ function updateAddAction() {
   $('credentialUpdateTarget').textContent = activeDialog.updateTarget ? `${activeDialog.updateTarget.profile}${activeDialog.updateTarget.email?' · '+activeDialog.updateTarget.email:''}` : '';
   $('saveModalOverlay').classList.toggle('credential-import-dialog',!!batch);
   const tokenPrefix = activeDialog.agent === 'agy' ? '1//...' : 'rt_ / rt. / rt-';
-  $('sessionCredentials').placeholder = activeDialog.updateTarget
-    ? `粘贴凭据 JSON 或一个 Refresh Token (${tokenPrefix})，或直接拖入 JSON 文件`
-    : `粘贴凭据 JSON 或 Refresh Token (${tokenPrefix})，或直接拖入 .ags / .zip / .json 文件`;
+  $('sessionCredentials').placeholder = isClaude
+    ? '粘贴 Claude API 配置 JSON（或 settings.json），或直接拖入 .ags / .zip / .json 文件'
+    : activeDialog.updateTarget
+      ? `粘贴凭据 JSON 或一个 Refresh Token (${tokenPrefix})，或直接拖入 JSON 文件`
+      : `粘贴凭据 JSON 或 Refresh Token (${tokenPrefix})，或直接拖入 .ags / .zip / .json 文件`;
   $('btnAddBack').textContent = hasPreview ? '重新选择' : activeDialog.login.betweenAccounts ? '完成' : '取消';
   $('btnAddBack').dataset.action = hasPreview ? 'resetAddImport' : 'closeSaveModal';
-  document.querySelectorAll('[data-add-tab]').forEach(el => { el.disabled = activeDialog.busy; el.setAttribute('aria-selected', el.dataset.addTab === activeDialog.tab); el.tabIndex = el.dataset.addTab === activeDialog.tab ? 0 : -1; });
+  document.querySelectorAll('[data-add-tab]').forEach(el => {
+    const localDisabled = isClaude && el.dataset.addTab === 'local';
+    el.disabled = activeDialog.busy && !localDisabled;
+    el.setAttribute('aria-selected', el.dataset.addTab === activeDialog.tab);
+    el.tabIndex = el.dataset.addTab === activeDialog.tab ? 0 : -1;
+  });
   for (const tab of ['local', 'session', 'relay']) $(`addPanel-${tab}`).hidden = tab !== activeDialog.tab || hasPreview;
   $('addImportPreview').hidden = !hasPreview;
 
@@ -1795,7 +1900,7 @@ function clearAddImport() {
 }
 function pollLocalAccount() {
   clearInterval(activeDialog.pollTimer); activeDialog.pollTimer = null;
-  if (activeDialog.tab !== 'local' || !$('saveModalOverlay').open || activeDialog.login.betweenAccounts || (activeDialog.updateTarget && !activeDialog.login.isolated)) return;
+  if (activeDialog.agent === 'claude' || activeDialog.tab !== 'local' || !$('saveModalOverlay').open || activeDialog.login.betweenAccounts || (activeDialog.updateTarget && !activeDialog.login.isolated)) return;
   handleModalDetect().catch(showAddError);
   if (!canSaveLocal(agentsData.find(a=>a.id===activeDialog.agent)) && !activeDialog.login.isolated) return;
   activeDialog.pollTimer = setInterval(() => handleModalDetect().catch(showAddError), 2500);
@@ -1828,7 +1933,7 @@ function seedLocalDraft(id) {
   resetLocalDraft(signedOut ? '当前客户端：未登录' : '当前客户端：检测中…');
 }
 async function selectAddTab(tab) {
-  if (activeDialog.busy || tab === activeDialog.tab || !['local','session','relay'].includes(tab) || $(`addTab-${tab}`).hidden) return;
+  if (activeDialog.busy || tab === activeDialog.tab || !['local','session','relay'].includes(tab) || $(`addTab-${tab}`).hidden || $(`addTab-${tab}`).getAttribute('aria-disabled') === 'true') return;
   const session = ++activeDialog.generation;
   activeDialog.busy = true;
   clearInterval(activeDialog.pollTimer);
@@ -1857,8 +1962,9 @@ function openSaveModal(id, updateTarget, initialTab) {
   activeDialog.updateTarget = updateTarget;
   if (activeDialog.updateTarget) resetLocalDraft('等待重新登录'); else seedLocalDraft(activeDialog.agent);
   clearAddImport(); showAddError('');
-  const local = hasIsolatedLogin(activeDialog.agent) || (!updateTarget && canSaveLocal(list.find(a=>a.id===activeDialog.agent)));
-  const allowRelay = initialTab === 'relay' && activeDialog.agent === 'codex' && !updateTarget;
+  const isClaude = activeDialog.agent === 'claude';
+  const local = !isClaude && (hasIsolatedLogin(activeDialog.agent) || (!updateTarget && canSaveLocal(list.find(a=>a.id===activeDialog.agent))));
+  const allowRelay = supportsRelay(activeDialog.agent) && !updateTarget && (initialTab === 'relay' || (isClaude && initialTab !== 'session'));
   activeDialog.tab = allowRelay ? 'relay' : initialTab === 'session' ? 'session' : local ? 'local' : 'session';
   updateAddAction(); $('saveModalOverlay').showModal(); pollLocalAccount();
   $(activeDialog.tab==='relay'?'relayName':activeDialog.tab==='session'?'sessionCredentials':$('modalProfileInput').hidden?'btnModalLaunch':'modalProfileInput').focus();
@@ -2230,12 +2336,13 @@ $('addAccountForm').addEventListener('submit', submitAddAccount);
 $('saveModalOverlay').addEventListener('cancel', event => { event.preventDefault(); closeSaveModal().catch(error => showToast(error.message, 'error')); });
 document.querySelector('.add-account-tabs').addEventListener('click', event => {
   const tab = event.target.closest('[data-add-tab]');
-  if (tab) selectAddTab(tab.dataset.addTab).catch(showAddError);
+  if (tab && tab.getAttribute('aria-disabled') !== 'true') selectAddTab(tab.dataset.addTab).catch(showAddError);
 });
 document.querySelector('.add-account-tabs').addEventListener('keydown', event => {
   if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
   event.preventDefault();
-  const tabs = [...document.querySelectorAll('[data-add-tab]:not([hidden])')].map(el=>el.dataset.addTab);
+  const tabs = [...document.querySelectorAll('[data-add-tab]:not([hidden]):not([aria-disabled="true"])')].map(el=>el.dataset.addTab);
+  if (!tabs.length) return;
   const next = tabs[(tabs.indexOf(activeDialog.tab) + (event.key === 'ArrowRight' ? 1 : tabs.length-1)) % tabs.length];
   selectAddTab(next).then(() => $(`addTab-${next}`).focus()).catch(showAddError);
 });
@@ -2244,9 +2351,15 @@ $('modalPlatformSelect').addEventListener('change', () => {
   const nextPlatform = selectedAddPlatform();
   if (!agentEnabled(nextPlatform)) { $('modalPlatformSelect').innerHTML = platformOptions(agentsData.length ? agentsData : DEFAULT_AGENTS, activeDialog.agent); return; }
   if (hasIsolatedLogin(activeDialog.agent) && activeDialog.tab === 'local') window.api.cancelLogin(activeDialog.agent).then(check).catch(showAddError);
+  const prevAgent = activeDialog.agent;
   activeDialog.generation++;
   activeDialog.agent = nextPlatform || 'codex';
-  if (activeDialog.tab === 'relay' && activeDialog.agent !== 'codex') activeDialog.tab = 'local';
+  if (activeDialog.agent === 'claude' && activeDialog.tab === 'local') activeDialog.tab = 'relay';
+  else if (activeDialog.tab === 'relay' && !supportsRelay(activeDialog.agent)) {
+    const canLocal = hasIsolatedLogin(activeDialog.agent) || canSaveLocal(agentsData.find(a => a.id === activeDialog.agent));
+    activeDialog.tab = canLocal ? 'local' : 'session';
+  }
+  if (supportsRelay(activeDialog.agent) && prevAgent !== activeDialog.agent) initRelayPanel(true);
   seedLocalDraft(activeDialog.agent); showAddError(''); updateAddAction(); pollLocalAccount();
 });
 $('modalProfileInput').addEventListener('input', () => {
@@ -2269,21 +2382,95 @@ $('addImportPreview').addEventListener('change', event => {
   updateAddAction();
 });
 $('addImportPreview').addEventListener('input',event=>{if(event.target.matches('[name="import-name"]')){showAddError('');updateAddAction();}});
-function askPassword() {
+function itemsLackRefreshToken(items) {
+  if (!Array.isArray(items) || !items.length) return false;
+  return items.every(({ agent: id, profile: name }) => {
+    const agent = agentsData.find(a => a.id === id);
+    const p = agent?.profiles?.find(item => item.name === name);
+    return Boolean(p && profileStatus(agent, p)?.relay);
+  });
+}
+function askPassword(items = []) {
   return new Promise(resolve => {
-    const dialog = document.createElement('dialog'); dialog.className = 'password-dialog';
-    dialog.innerHTML = `<form><strong>加密导出</strong><div class="detail-note">备份包含账号登录凭据。请设置至少 6 个字符的密码。</div><input class="modal-input" type="password" name="password" autocomplete="new-password" aria-label="备份密码" required minlength="6"><input class="modal-input" type="password" name="repeat" autocomplete="new-password" aria-label="再次输入密码" placeholder="再次输入密码" required><div class="detail-actions"><button class="btn" type="button" data-cancel>取消</button><button class="btn btn-primary" type="submit">选择保存位置</button></div></form>`;
-    const done = value => { dialog.close(); dialog.remove(); resolve(value); };
+    const noRt = itemsLackRefreshToken(items);
+    const title = items.length > 1 ? `导出 ${items.length} 个账号` : '导出账号';
+    let mode = settings.passwordlessExport ? 'plain' : 'encrypted';
+    let format = 'plain';
+    let plainCount = Number.parseInt(readLayout('plainExportCount', '0'), 10) || 0;
+    let promoted = !settings.passwordlessExport && plainCount >= 3;
+    let countedThisOpen = false, savedDefault = false, hoverTimer;
+    const dialog = document.createElement('dialog');
+    dialog.className = 'password-dialog export-dialog';
+    dialog.tabIndex = -1;
+    dialog.innerHTML = `<form><div class="export-head"><strong>${escapeHTML(title)}</strong><div class="setting-options export-mode-tabs" role="radiogroup" aria-label="导出方式"><label data-export-tab="encrypted"><input type="radio" name="exportMode" value="encrypted"><span>加密</span></label><label data-export-tab="plain"><input type="radio" name="exportMode" value="plain"><span>免密</span></label></div></div><div class="export-promote" data-export-promote hidden><span data-export-promote-text>经常使用免密导出？</span><button type="button" data-export-set-default>设为默认</button></div><div class="export-fields" data-export-encrypted><input class="modal-input" type="password" name="password" autocomplete="new-password" aria-label="备份密码" placeholder="备份密码（至少 6 位）" required minlength="6"><input class="modal-input" type="password" name="repeat" autocomplete="new-password" aria-label="再次输入密码" placeholder="再次输入密码" required></div><div class="export-choices" data-export-plain role="radiogroup" aria-label="免密导出内容" hidden><button type="button" class="export-choice" role="radio" data-export-format="plain" aria-checked="true"><div class="export-choice-top"><strong>完整备份</strong><code>.zip</code></div><span>凭据与账号设置</span></button><button type="button" class="export-choice" role="radio" data-export-format="rt" aria-checked="false" ${noRt ? 'disabled' : ''}><div class="export-choice-top"><strong>仅 RT</strong><code>.txt</code></div><span>${noRt ? '无可用 RT' : '每行一条 Token'}</span></button></div><div class="detail-actions"><button class="btn" type="button" data-cancel>取消</button><button class="btn btn-brand-soft" type="submit">选择保存位置</button></div></form>`;
+    const pw = dialog.querySelector('[name="password"]'), rep = dialog.querySelector('[name="repeat"]');
+    const encBox = dialog.querySelector('[data-export-encrypted]'), plainBox = dialog.querySelector('[data-export-plain]');
+    const promoteBox = dialog.querySelector('[data-export-promote]'), promoteText = dialog.querySelector('[data-export-promote-text]'), setDefBtn = dialog.querySelector('[data-export-set-default]');
+    const sync = () => {
+      const isPlain = mode === 'plain';
+      for (const input of dialog.querySelectorAll('[name="exportMode"]')) input.checked = input.value === mode;
+      encBox.hidden = isPlain; plainBox.hidden = !isPlain;
+      pw.disabled = isPlain; rep.disabled = isPlain;
+      if (noRt && format === 'rt') format = 'plain';
+      for (const btn of dialog.querySelectorAll('[data-export-format]')) btn.setAttribute('aria-checked', String(btn.dataset.exportFormat === format));
+      promoteBox.hidden = !((!settings.passwordlessExport && promoted) || savedDefault);
+      promoteText.textContent = savedDefault ? '已设为默认免密' : '经常使用免密导出？';
+      setDefBtn.hidden = savedDefault;
+    };
+    const done = value => { clearTimeout(hoverTimer); dialog.close(); dialog.remove(); resolve(value); };
     dialog.querySelector('[data-cancel]').addEventListener('click', () => done(null));
     dialog.addEventListener('cancel', event => { event.preventDefault(); done(null); });
+    const plainTab = dialog.querySelector('[data-export-tab="plain"]');
+    plainTab.addEventListener('pointerenter', () => {
+      if (settings.passwordlessExport || promoted) return;
+      clearTimeout(hoverTimer);
+      hoverTimer = setTimeout(() => { promoted = true; sync(); }, 750);
+    });
+    plainTab.addEventListener('pointerleave', () => clearTimeout(hoverTimer));
+    dialog.addEventListener('change', event => {
+      if (event.target.name !== 'exportMode') return;
+      mode = event.target.value === 'plain' ? 'plain' : 'encrypted';
+      if (mode === 'plain' && !settings.passwordlessExport && !countedThisOpen) {
+        countedThisOpen = true;
+        plainCount += 1;
+        writeLayout('plainExportCount', String(plainCount));
+        if (plainCount >= 3) promoted = true;
+      }
+      sync();
+      if (mode === 'encrypted') pw.focus();
+    });
+    dialog.querySelectorAll('[data-export-format]').forEach(btn => btn.addEventListener('click', () => {
+      if (btn.disabled) return;
+      format = btn.dataset.exportFormat;
+      sync();
+    }));
+    setDefBtn.addEventListener('click', async () => {
+      setDefBtn.disabled = true;
+      try {
+        settings = check(await window.api.saveSettings({ ...settings, passwordlessExport: true }));
+        writeLayout('plainExportCount', '0');
+        savedDefault = true; mode = 'plain'; sync();
+        document.querySelectorAll('.setting-options input[name="passwordlessExport"]').forEach(input => {
+          input.checked = String(Boolean(settings.passwordlessExport)) === input.value;
+        });
+      } catch (error) { showToast(error.message, 'error'); }
+      finally { setDefBtn.disabled = false; }
+    });
     dialog.querySelector('form').addEventListener('submit', event => {
       event.preventDefault();
-      const form = event.currentTarget, password = form.elements.password.value;
-      if (password !== form.elements.repeat.value) { form.elements.repeat.setCustomValidity('两次密码不一致'); form.elements.repeat.reportValidity(); return; }
-      done(password);
+      if (mode === 'plain') { done({ mode: format === 'rt' ? 'rt' : 'plain' }); return; }
+      const password = pw.value;
+      if (!password.trim()) { pw.setCustomValidity('密码不能全为空格'); pw.reportValidity(); return; }
+      if (password !== rep.value) { rep.setCustomValidity('两次密码不一致'); rep.reportValidity(); return; }
+      done({ mode: 'encrypted', password });
     });
-    dialog.addEventListener('input', () => dialog.querySelector('[name="repeat"]').setCustomValidity(''));
+    dialog.addEventListener('input', () => { pw.setCustomValidity(''); rep.setCustomValidity(''); });
+    dialog.addEventListener('keydown', event => {
+      if (event.key === 'Enter' && mode === 'plain' && event.target === dialog) { event.preventDefault(); dialog.querySelector('form').requestSubmit(); }
+    });
+    sync();
     document.body.appendChild(dialog); dialog.showModal();
+    if (mode === 'plain') dialog.focus(); else pw.focus();
   });
 }
 async function handleDeleteSelected() {
@@ -2321,7 +2508,7 @@ const actions = {
   editProfileExpiry, cancelProfileExpiry, toggleExpiryPerpetual, saveProfileExpiry,
   chooseImportFile: () => chooseImportFile(), resetAddImport,
   toggleExtractGuide: () => { $('sessionExtractDetails').open = !$('sessionExtractDetails').open; syncExtractToggle(); },
-  startSelection, endSelection, toggleExport, selectAllExport, exportSelected, toggleSidebar,
+  startSelection, endSelection, toggleExport, selectAllExport, exportSelected, exportAllProfiles, toggleSidebar,
   setAccountLayout: (_id, _profile, target) => setAccountLayout(target.dataset.layout), toggleAccountGroup, openResetCards,
   toggleRefreshPopover, toggleRefreshSwitch: (_id, _profile, target) => toggleRefreshSwitch(target.dataset.refreshKind), togglePolicyGuide,
   copyCleanupPrompt: async () => { check(await window.api.copyCleanupPrompt());showToast('清理指令已复制，尚未执行清理'); },
@@ -2923,17 +3110,19 @@ document.addEventListener('change', async event => {
     if(dialog){dialog.deleteLogout=event.target.checked;updateAccountDetails();dialog.querySelector('[data-delete-logout]')?.focus();}
     return;
   }
-  if (!event.target.matches('.setting-options input')) return;
-  document.querySelectorAll('.setting-options input').forEach(input => { input.disabled = true; });
+  if (!event.target.closest('.export-mode-tabs') && !event.target.matches('.setting-options input')) return;
+  if (event.target.closest('.export-mode-tabs')) return;
+  document.querySelectorAll('.settings-preferences .setting-options input').forEach(input => { input.disabled = true; });
   const { name, value } = event.target;
   try {
     settings = check(await window.api.saveSettings({ ...settings, [name]: value === 'true' }));
+    if (name === 'passwordlessExport') writeLayout('plainExportCount', '0');
     if (name === 'showResetTimes') syncTray();
   }
   catch (error) { showToast(error.message, 'error'); }
   finally {
-    document.querySelectorAll('.setting-options input').forEach(input => {
-      input.checked = String(settings[input.name]) === input.value; input.disabled = false;
+    document.querySelectorAll('.settings-preferences .setting-options input').forEach(input => {
+      input.checked = String(Boolean(settings[input.name])) === input.value; input.disabled = false;
     });
   }
 });
@@ -2982,6 +3171,10 @@ window.api.onQuotaOpen?.(platform => {
 // Age the tray snapshot and reset labels without another network request.
 let mainWindowVisible = !document.hidden;
 window.api.onMainVisibility?.(visible => { mainWindowVisible = visible; });
+window.api.onRelayUsageUpdated?.(() => {
+  if (loading) loading.finally(() => { void loadStatus(true); });
+  else void loadStatus(true);
+});
 let displayedDay = new Date(Date.now()).toDateString();
 function updateDisplayedTime() {
   const day = new Date(Date.now()).toDateString();

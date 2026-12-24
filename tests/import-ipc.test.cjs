@@ -21,7 +21,7 @@ const app = {
     return prevented;
   },
 };
-let selectedFile,selectedFiles,lastDialogOptions,copiedText,openFilePicker;
+let selectedFile,selectedFiles,lastDialogOptions,copiedText,openFilePicker,saveFilePicker;
 const load = Module._load;
 Module._load = function (name, ...args) {
   if (name === 'electron') return {
@@ -31,6 +31,7 @@ Module._load = function (name, ...args) {
     shell: { openExternal: async url => { openedUrls.push(url); } },
     dialog: {
       showOpenDialog: async (_window,options) => {lastDialogOptions=options;if(openFilePicker)return openFilePicker;const files=selectedFiles|| (selectedFile?[selectedFile]:[]);return {filePaths:files,canceled:!files.length};},
+      showSaveDialog: async (_window,options) => {lastDialogOptions=options;return saveFilePicker?await saveFilePicker(options):{canceled:true};},
       showMessageBox: async (...args) => { confirmations.push(args.at(-1)); return { response: confirmationResponse ?? args.at(-1).defaultId }; },
       showErrorBox: (title, message) => { quitErrors.push({ title, message }); },
     },
@@ -2041,6 +2042,60 @@ test('AGS-0027: switching B -> A clears pendingLiveRevision so natural renewal p
     agyAgent.nativeEnabled = prevNativeEnabled;
     fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
     fs.rmSync(codexAgent.homeDir, { recursive: true, force: true });
+  }
+});
+
+test('export-profiles RT mode holds no lock across showSaveDialog, captures tokens renewed during dialog, and preserves target on corruption', async () => {
+  const accounts = require('../dist/accounts');
+  const dir = store.profileDir('codex', 'RtLive');
+  const makeAuth = rt => Buffer.from(JSON.stringify({
+    auth_mode: 'chatgpt',
+    tokens: {
+      id_token: jwt({ sub: 'sub-rt-live', email: 'rtlive@example.test', 'https://api.openai.com/auth': { chatgpt_account_id: 'acct-rt' } }),
+      access_token: accessToken(3600),
+      refresh_token: rt,
+      account_id: 'acct-rt',
+    },
+  }));
+  const outTxt = path.join(root, 'exported-rt.txt');
+  const cancelTxt = path.join(root, 'canceled-rt.txt');
+  try {
+    codexAgent.writeCredentials(dir, { 'auth.json': makeAuth('rt_before_dialog') });
+    store.writeProfileMeta('codex', 'RtLive', { email: 'rtlive@example.test', savedAt: '2026-12-24T00:00:00Z' });
+
+    // 1. Cancel writes nothing.
+    saveFilePicker = async () => ({ filePath: cancelTxt, canceled: true });
+    assert.deepEqual(await invoke('export-profiles', [{ agent: 'codex', profile: 'RtLive' }], { mode: 'rt' }), { canceled: true });
+    assert.equal(fs.existsSync(cancelTxt), false);
+
+    // 2. Credential rotation while showSaveDialog is open acquires identity+store locks without deadlock and writes only the new RT.
+    saveFilePicker = async () => {
+      await accounts.withProfileCredentialLocks([{ agent: codexAgent, profile: 'RtLive' }], async () => {
+        codexAgent.writeCredentials(dir, { 'auth.json': makeAuth('rt_rotated_during_dialog') });
+      });
+      return { filePath: outTxt, canceled: false };
+    };
+    const saved = await invoke('export-profiles', [{ agent: 'codex', profile: 'RtLive' }], { mode: 'rt' });
+    assert.deepEqual(saved, { ok: true, mode: 'rt', count: 1 });
+    assert.equal(fs.readFileSync(outTxt, 'utf8'), 'rt_rotated_during_dialog\n');
+
+    // 3. Ciphertext corruption during showSaveDialog aborts before atomicWrite and preserves pre-existing target file.
+    saveFilePicker = async () => {
+      const authPath = path.join(dir, 'auth.json');
+      const tampered = Buffer.from(fs.readFileSync(authPath));
+      tampered[tampered.length - 1] ^= 0xff;
+      fs.writeFileSync(authPath, tampered);
+      return { filePath: outTxt, canceled: false };
+    };
+    const failed = await invoke('export-profiles', [{ agent: 'codex', profile: 'RtLive' }], { mode: 'rt' });
+    assert.equal(failed.ok, false);
+    assert.match(failed.error, /^Codex「RtLive」加密凭据校验失败/);
+    assert.equal(fs.readFileSync(outTxt, 'utf8'), 'rt_rotated_during_dialog\n');
+  } finally {
+    saveFilePicker = undefined;
+    fs.rmSync(outTxt, { force: true });
+    fs.rmSync(cancelTxt, { force: true });
+    fs.rmSync(store.STORE_DIR, { recursive: true, force: true });
   }
 });
 

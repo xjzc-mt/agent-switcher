@@ -154,6 +154,27 @@ test('Windows window chrome and initial height adapt to display work area', () =
   assert.equal(initialWindowHeight('darwin', 720), 640);
 });
 
+test('window bounds persistence restores visible geometry and falls back to centered primary work area when unplugged', () => {
+  const { resolveWindowBounds, readWindowBounds, saveWindowBounds } = require('../dist/window-layout');
+  const primary = { x: 0, y: 25, width: 1440, height: 875 };
+  const secondary = { x: 1440, y: 0, width: 1920, height: 1080 };
+  const defaults = { displays: [primary, secondary], primaryWorkArea: primary, minWidth: 748, minHeight: 620, defaultWidth: 840, defaultHeight: 700 };
+
+  assert.deepEqual(resolveWindowBounds({ ...defaults, saved: undefined }), { width: 840, height: 700, center: true });
+  assert.deepEqual(resolveWindowBounds({ ...defaults, saved: { x: 1520, y: 80, width: 1080, height: 780 } }), { x: 1520, y: 80, width: 1080, height: 780 });
+  // Unplugged secondary monitor keeps user's preferred size (clamped) and centers on primary display.
+  assert.deepEqual(resolveWindowBounds({ ...defaults, displays: [primary], saved: { x: 1520, y: 80, width: 1600, height: 950 } }), { width: 1440, height: 875, center: true });
+  // Saved size below minimums clamps up to minWidth/minHeight.
+  assert.deepEqual(resolveWindowBounds({ ...defaults, displays: [primary], saved: { x: 100, y: 40, width: 400, height: 300 } }), { x: 100, y: 40, width: 748, height: 620 });
+
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ags-bounds-')), 'window-bounds.json');
+  assert.equal(readWindowBounds(file), undefined);
+  saveWindowBounds({ x: 120.4, y: 60.6, width: 960.2, height: 720.8 }, file);
+  assert.deepEqual(readWindowBounds(file), { x: 120, y: 61, width: 960, height: 721 });
+  fs.writeFileSync(file, '{corrupt');
+  assert.equal(readWindowBounds(file), undefined);
+});
+
 test('Windows Codex temporary quota process drains its kernel job and removes the directory immediately', {
   skip: process.platform !== 'win32',
 }, async () => {

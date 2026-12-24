@@ -6,6 +6,7 @@ contextBridge.exposeInMainWorld('api', {
   onQuotaPower: (callback: (paused: boolean) => void) => { ipcRenderer.on('quota-power', (_event, paused) => callback(paused)); },
   onQuotaOpen: (callback: (platform?: string) => void) => { ipcRenderer.on('quota-open', (_event, platform) => callback(platform)); },
   onMainVisibility: (callback: (visible: boolean) => void) => { ipcRenderer.on('main-visibility', (_event, visible) => callback(visible)); },
+  onRelayUsageUpdated: (callback: () => void) => { ipcRenderer.on('relay-usage-updated', () => callback()); },
   ...(process.platform === 'darwin' && {
     updateTray: (snapshot: TraySnapshot) => ipcRenderer.invoke('tray-state', snapshot),
     trayReady: () => ipcRenderer.invoke('tray-ready'),
@@ -39,9 +40,9 @@ contextBridge.exposeInMainWorld('api', {
   copyAntigravityCli: (mode: 'command' | 'prompt') => ipcRenderer.invoke('copy-antigravity-cli', mode),
   recheckAntigravityCli: () => ipcRenderer.invoke('recheck-antigravity-cli'),
   setSidebarLayout: (collapsed: boolean, width: number) => ipcRenderer.invoke('set-sidebar-layout', collapsed, width),
-  saveCurrentRelay: (revision: string) => ipcRenderer.invoke('save-current-relay', revision),
+  saveCurrentRelay: (revision: string, agent?: string) => ipcRenderer.invoke('save-current-relay', revision, agent),
   addRelay: (input: unknown) => ipcRenderer.invoke('add-relay', input),
-  editRelay: (profile: string, input: unknown) => ipcRenderer.invoke('edit-relay', profile, input),
+  editRelay: (profile: string, input: unknown, agent?: string) => ipcRenderer.invoke('edit-relay', profile, input, agent),
   probeRelay: (input: unknown) => ipcRenderer.invoke('probe-relay', input),
   refreshAccount: (id: string, name?: string, force = false, source?: string) => ipcRenderer.invoke('refresh-account', id, name, force, source),
   loginStatus: (id: string) => ipcRenderer.invoke('login-status', id),
@@ -53,7 +54,7 @@ contextBridge.exposeInMainWorld('api', {
   deleteProfile: (id: string, name: string, options: { previewId: string; logout: boolean }) => ipcRenderer.invoke('delete-profile', id, name, options),
   renameProfile: (id: string, oldName: string, newName: string) => ipcRenderer.invoke('rename-profile', id, oldName, newName),
   setProfileSubscription: (id: string, name: string, subscription: unknown) => ipcRenderer.invoke('set-profile-subscription', id, name, subscription),
-  exportProfiles: (items: Array<{ agent: string; profile: string }>, password: string) => ipcRenderer.invoke('export-profiles', items, password),
+  exportProfiles: (items: Array<{ agent: string; profile: string }>, options: string | { mode?: 'encrypted' | 'plain' | 'rt'; password?: string }) => ipcRenderer.invoke('export-profiles', items, options),
   previewImport: (kind: string, agent?: string, profile?: string) => ipcRenderer.invoke('preview-import', kind, agent, undefined, profile),
   previewDroppedImport: (file: File, agent: string, profile?: string) =>
     ipcRenderer.invoke('preview-import', 'auto', agent, webUtils.getPathForFile(file), profile),

@@ -9,7 +9,7 @@ import unzipper from 'unzipper';
 import { isSameIdentity, resolveAgent, renameAccountLocked, credentialUpdateTarget, availableCredentialUpdateTarget, replaceAccountCredentialsLocked, updateAccountCredentials, CredentialUpdateTarget, withProfileCredentialLocks, preparedProfileCredentials } from './accounts';
 import type { BaseAgent, Identity } from './agents/base';
 import { STORE_DIR, type ProfileMeta, listProfiles, normalizeSubscription, profileDir, profileExists, profileNameKey, readProfileMeta, writeProfileMeta, validateName, validatePoolName } from './store';
-import { atomicWrite, differentEmail, ensureDir, jwtInfo, parseJsonBytes, readJsonFile } from './utils';
+import { atomicWrite, differentEmail, ensureDir, extractRefreshToken, jwtInfo, parseJsonBytes, readJsonFile } from './utils';
 import { createTemporaryCredentials, pendingAntigravityQuota, removeTemporaryCredentials } from './temporary-credentials';
 import { parseCredentialDocument, type CredentialEntry } from './credential-document';
 import { parseCredentialJson } from './credential-json';
@@ -79,12 +79,14 @@ export async function decryptBackup(data: Buffer, password?: string): Promise<Bu
   }
   throw new Error('密码不正确或备份文件已损坏');
 }
-export async function exportBackup(items: BackupItem[], password: string): Promise<Buffer> {
+async function collectExportEntries(items: BackupItem[]): Promise<{ files: Array<{ name: string; data: Buffer }>; refreshTokens: string[] }> {
   if (!Array.isArray(items) || !items.length) throw new Error('没有可导出的账号');
   const profiles = items.map(({ agent, profile }) => ({ agent: resolveAgent(agent), profile }));
-  const files = await withProfileCredentialLocks(profiles, async () => {
+  return withProfileCredentialLocks(profiles, async () => {
     let size = 0;
     const selected = new Set<string>();
+    const seenTokens = new Set<string>();
+    const refreshTokens: string[] = [];
     // The official client may have changed accounts since AGS last switched.
     // All selected profiles compare with the same live observation.
     const liveCredentials = new Map<BaseAgent, { bytes: Buffer | null } | { error: unknown }>();
@@ -108,31 +110,65 @@ export async function exportBackup(items: BackupItem[], password: string): Promi
       if (size > MAX_BACKUP) throw new Error('备份数据过大');
       files.push({ name, data });
     };
+    const archiveLimitErrors = new Set(['备份文件包含过多条目', '备份数据过大', '重复选择了同一个导出账号']);
+    const withExportAccountPrefix = (agent: BaseAgent, profile: string, error: unknown): unknown => {
+      if (!(error instanceof Error) || archiveLimitErrors.has(error.message)) return error;
+      const fullPrefix = `${agent.label}「${profile}」`;
+      if (error.message.startsWith(fullPrefix)) return error;
+      const namePrefix = `「${profile}」`;
+      const detail = error.message.startsWith(namePrefix) ? error.message.slice(namePrefix.length) : error.message;
+      error.message = `${fullPrefix}${detail}`;
+      return error;
+    };
     for (const { agent, profile } of profiles) {
-      const dir = profileDir(agent.id, profile);
-      const stat = fs.statSync(dir, { bigint: true });
-      const selectionKey = stat.ino ? `${stat.dev}:${stat.ino}` : fs.realpathSync(dir);
-      if (selected.has(selectionKey)) throw new Error('重复选择了同一个导出账号');
-      selected.add(selectionKey);
-      const credentials = preparedProfileCredentials(agent, profile, readCurrent);
-      for (const [name, data] of Object.entries(credentials)) {
-        if (data) {
-          collect(`${agent.id}/${profile}/${name}`, data);
-          if (name === agent.authFiles[0]) parseCredentialJson(data.toString());
+      try {
+        const dir = profileDir(agent.id, profile);
+        const stat = fs.statSync(dir, { bigint: true });
+        const selectionKey = stat.ino ? `${stat.dev}:${stat.ino}` : fs.realpathSync(dir);
+        if (selected.has(selectionKey)) throw new Error('重复选择了同一个导出账号');
+        selected.add(selectionKey);
+        const credentials = preparedProfileCredentials(agent, profile, readCurrent);
+        for (const [name, data] of Object.entries(credentials)) {
+          if (data) {
+            collect(`${agent.id}/${profile}/${name}`, data);
+            if (name === agent.authFiles[0]) {
+              parseCredentialJson(data.toString());
+              const rt = extractRefreshToken(data)?.trim();
+              if (rt && !seenTokens.has(rt)) { seenTokens.add(rt); refreshTokens.push(rt); }
+            }
+          }
         }
+        const meta = readProfileMeta(agent.id, profile);
+        const email = meta.email || agent.identity(dir, credentials)?.email;
+        const subscription = normalizeSubscription(meta.subscription);
+        const metaBytes = Buffer.from(JSON.stringify({ label: meta.label, email, savedAt: meta.savedAt, ...(subscription ? { subscription } : {}) }));
+        collect(`${agent.id}/${profile}/_meta.json`, metaBytes);
+      } catch (error) {
+        throw withExportAccountPrefix(agent, profile, error);
       }
-      const meta = readProfileMeta(agent.id, profile);
-      const email = meta.email || agent.identity(dir, credentials)?.email;
-      const subscription = normalizeSubscription(meta.subscription);
-      const metaBytes = Buffer.from(JSON.stringify({ label: meta.label, email, savedAt: meta.savedAt, ...(subscription ? { subscription } : {}) }));
-      collect(`${agent.id}/${profile}/_meta.json`, metaBytes);
     }
-    return files;
+    return { files, refreshTokens };
   });
+}
+
+export async function exportPlainBackup(items: BackupItem[]): Promise<Buffer> {
+  const { files } = await collectExportEntries(items);
   const archive = new ZipFile();
   for (const file of files) archive.addBuffer(file.data, file.name, { compressionLevel: 9 });
   archive.end();
-  const encrypted = await encryptBackup(await buffer(archive.outputStream), password);
+  const plainZip = await buffer(archive.outputStream);
+  if (plainZip.length > MAX_BACKUP) throw new Error('备份文件过大');
+  return plainZip;
+}
+
+export async function exportRefreshTokens(items: BackupItem[]): Promise<{ text: string; count: number }> {
+  const { refreshTokens } = await collectExportEntries(items);
+  if (!refreshTokens.length) throw new Error('所选账号均不含 Refresh Token');
+  return { text: refreshTokens.join('\n') + '\n', count: refreshTokens.length };
+}
+
+export async function exportBackup(items: BackupItem[], password: string): Promise<Buffer> {
+  const encrypted = await encryptBackup(await exportPlainBackup(items), password);
   if (encrypted.length > MAX_BACKUP) throw new Error('备份文件过大');
   return encrypted;
 }
@@ -192,6 +228,7 @@ export async function parseBackup(data: Buffer, password?: string): Promise<Pars
   if (zip.files.length > MAX_ENTRIES) throw new Error('备份文件包含过多条目');
   const groups = new Map<string, Map<string, Buffer>>();
   const skippedProfiles = new Set<string>();
+  const retiredClaude = new Set<string>();
   const legacyConfig = ['config.toml', 'settings.json', 'settings.local.json'];
   let size = 0;
   for (const entry of zip.files) {
@@ -203,10 +240,12 @@ export async function parseBackup(data: Buffer, password?: string): Promise<Pars
     validateName(name, false);
     const mode = entry.externalFileAttributes >>> 16;
     if ((mode & 0o170000) === 0o120000) throw new Error('备份不能包含符号链接');
-    // Skip archived accounts of the retired provider without opening their credential streams.
-    if (id === 'claude') {
+    // Skip archived OAuth accounts of the retired Claude login mode without opening their credential streams.
+    if (id === 'claude' && (file === '.credentials.json' || retiredClaude.has(name))) {
       if (file !== '.credentials.json' && file !== '_meta.json' && !legacyConfig.includes(file)) throw new Error('备份包含不支持的文件');
+      retiredClaude.add(name);
       skippedProfiles.add(name);
+      groups.delete(`claude/${name}`);
       continue;
     }
     const agent = resolveAgent(id);
@@ -225,6 +264,13 @@ export async function parseBackup(data: Buffer, password?: string): Promise<Pars
     const files = groups.get(key) || new Map<string, Buffer>();
     if (files.has(file)) throw new Error('备份包含重复文件');
     files.set(file, Buffer.concat(chunks)); groups.set(key, files);
+  }
+  for (const name of retiredClaude) groups.delete(`claude/${name}`);
+  for (const [key, files] of [...groups.entries()]) {
+    if (key.startsWith('claude/') && !files.has('auth.json')) {
+      groups.delete(key);
+      skippedProfiles.add(key.slice('claude/'.length));
+    }
   }
   if (!groups.size) throw new Error(skippedProfiles.size ? '备份中没有受支持的平台账号' : '备份中没有账号');
   const items: ParsedBackup['items'] = [];

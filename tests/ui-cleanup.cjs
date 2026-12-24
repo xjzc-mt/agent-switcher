@@ -63,8 +63,52 @@ module.exports = suite(
     assert.equal(await run(`window.testApi.calls().filter(c=>c.method==='delete').at(-1).options.logout`), false);
 
     await run(`selectTab('settings')`);
+    assert.equal(await run(`document.querySelector('#cleanupSettingsTitle').textContent`), '本机数据');
     assert.equal(await run(`document.querySelectorAll('[data-action="copyCleanupPrompt"]').length`), 1);
     assert.doesNotMatch(await run(`document.querySelector('#workspaceContent').textContent`), /个人主力|工作账号|备份<&>/);
+    assert.match(await run(`document.querySelector('#fullBackupHint').textContent`), /^将已保存的 Codex（\d+） 打包导出$/);
+    // Live multi-platform status update while on settings updates backup count in place without rebuilding DOM.
+    await run(`window.savedSettingsCard=document.querySelector('#appUpdatePanel');window.providerTestApi.native();loadStatus()`);
+    await until(`document.querySelector('#fullBackupHint').textContent.includes('Antigravity（2）')`);
+    assert.equal(await run(`document.querySelector('#appUpdatePanel')===window.savedSettingsCard`), true);
+    const expectedAll = await run(`agentsData.flatMap(a => a.profiles.map(p => ({ agent: a.id, profile: p.name })))`);
+    assert.ok(expectedAll.some(i => i.agent === 'codex') && expectedAll.some(i => i.agent === 'agy'), 'Fixture has profiles across both platforms');
+    assert.equal(await run(`document.querySelector('#btnExportAllBackup').disabled`), false);
+    assert.deepEqual(await run(`(()=>{const r=document.querySelector('.settings-preferences .setting-options').getBoundingClientRect();return {w:Math.round(r.width),h:Math.round(r.height)};})()`), { w: 168, h: 32 });
+    await click('#btnExportAllBackup');
+    await until(`!!document.querySelector('dialog.export-dialog[open]')`);
+    assert.deepEqual(await run(`(()=>{const d=document.querySelector('dialog.export-dialog[open]'),tabs=d.querySelector('.export-mode-tabs').getBoundingClientRect(),pw=d.querySelector('[name="password"]'),sub=d.querySelector('[type="submit"]'),act=d.querySelector('.detail-actions');return {w:Math.round(d.getBoundingClientRect().width),tabsW:Math.round(tabs.width),tabsH:Math.round(tabs.height),pwH:Math.round(pw.getBoundingClientRect().height),btnH:Math.round(sub.getBoundingClientRect().height),softSubmit:sub.classList.contains('btn-brand-soft'),noDivider:getComputedStyle(act).borderTopWidth==='0px',placeholder:pw.placeholder,hasNote:!!d.querySelector('.detail-note'),promoteHidden:d.querySelector('[data-export-promote]').hidden};})()`), { w: 316, tabsW: 92, tabsH: 25, pwH: 30, btnH: 28, softSubmit: true, noDivider: true, placeholder: '备份密码（至少 6 位）', hasNote: false, promoteHidden: true });
+    // Hovering "免密" >= 750ms reveals the one-click set-default bar and syncs Settings in place.
+    await run(`document.querySelector('dialog.export-dialog[open] [data-export-tab="plain"]').dispatchEvent(new PointerEvent('pointerenter'))`);
+    await until(`!document.querySelector('dialog.export-dialog[open] [data-export-promote]').hidden`);
+    await run(`{const d=document.querySelector('dialog.export-dialog[open]');d.querySelector('[name="password"]').value='test-password';d.querySelector('[name="repeat"]').value='test-password';d.querySelector('[type="submit"]').click();}`);
+    await until(`window.testApi.calls().some(c=>c.method==='export')`);
+    assert.deepEqual(await run(`window.testApi.calls().filter(c=>c.method==='export').at(-1)`), { method: 'export', items: expectedAll, options: { mode: 'encrypted', password: 'test-password' } });
+    assert.match(await run(`document.querySelector('#toastBox').textContent`), new RegExp(`已加密导出 ${expectedAll.length} 个账号`));
+    await run(`document.querySelector('#toastBox').hidePopover()`);
+
+    // 3rd selection of "免密" across dialog opens also reveals set-default, persists default plain mode, and allows RT-only export.
+    for (let i = 1; i <= 3; i++) {
+      await click('#btnExportAllBackup');
+      await until(`!!document.querySelector('dialog.export-dialog[open]')`);
+      await click('dialog.export-dialog[open] [data-export-tab="plain"] input');
+      const hidden = await run(`document.querySelector('dialog.export-dialog[open] [data-export-promote]').hidden`);
+      assert.equal(hidden, i < 3, `Promote visibility on plain click #${i}`);
+      if (i < 3) await click('dialog.export-dialog[open] [data-cancel]');
+    }
+    await click('dialog.export-dialog[open] [data-export-set-default]');
+    await until(`settings.passwordlessExport===true && document.querySelector('.settings-preferences input[name="passwordlessExport"][value="true"]').checked`);
+    await click('dialog.export-dialog[open] [data-export-format="rt"]');
+    await click('dialog.export-dialog[open] [type="submit"]');
+    await until(`window.testApi.calls().filter(c=>c.method==='export').length===2`);
+    assert.deepEqual(await run(`window.testApi.calls().filter(c=>c.method==='export').at(-1)`), { method: 'export', items: expectedAll, options: { mode: 'rt' } });
+    assert.match(await run(`document.querySelector('#toastBox').textContent`), new RegExp(`已导出 ${expectedAll.length} 个 RT`));
+    await run(`document.querySelector('#toastBox').hidePopover()`);
+
+    // Switching back to default encrypted in Settings resets the counter and opens in encrypted mode again.
+    await click('.settings-preferences input[name="passwordlessExport"][value="false"]');
+    await until(`settings.passwordlessExport===false && readLayout('plainExportCount','0')==='0'`);
+
     const deletes = await run(`window.testApi.calls().filter(c=>c.method==='delete').length`);
     await click('[data-action="copyCleanupPrompt"]');
     await until(`window.testApi.calls().some(c=>c.method==='copy-cleanup')`);
@@ -72,5 +116,11 @@ module.exports = suite(
     assert.match(await run(`document.querySelector('#toastBox').textContent`), /尚未执行清理/);
     await run(`document.querySelector('#toastBox').hidePopover()`);
     await capture('cleanup-settings.png');
+
+    await run(`window.savedProfilesBackup=agentsData.map(a=>a.profiles);agentsData.forEach(a=>a.profiles=[]);renderWorkbench()`);
+    assert.equal(await run(`document.querySelector('#appUpdatePanel')===window.savedSettingsCard`), true);
+    assert.equal(await run(`document.querySelector('#btnExportAllBackup').disabled`), true);
+    assert.equal(await run(`document.querySelector('#fullBackupHint').textContent`), '暂无已保存账号');
+    await run(`agentsData.forEach((a,i)=>a.profiles=window.savedProfilesBackup[i]);delete window.savedSettingsCard;delete window.savedProfilesBackup;renderWorkbench()`);
   },
 );

@@ -23,7 +23,7 @@
 
 <!-- Unified account onboarding -->
 <dialog class="password-dialog add-account-dialog" id="saveModalOverlay" aria-labelledby="addAccountTitle">
-  <div class="add-dialog-header"><strong id="addAccountTitle">添加</strong><button class="btn-icon-ghost" type="button" data-action="closeSaveModal" aria-label="关闭添加">✕</button></div>
+  <div class="add-dialog-header"><strong id="addAccountTitle">添加</strong><button class="btn-icon-ghost" type="button" data-action="closeSaveModal" aria-label="关闭添加"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button></div>
   <div class="add-account-tabs" role="tablist" aria-label="添加方式">
     <button type="button" role="tab" id="addTab-local" aria-controls="addPanel-local" data-add-tab="local">本地登录</button>
     <button type="button" role="tab" id="addTab-session" aria-controls="addPanel-session" data-add-tab="session">导入</button>
@@ -122,15 +122,12 @@
       <span class="nav-badge" id="badge-count-agy">0</span>
     </button>
     <!-- Claude Nav -->
-    <button type="button" aria-label="Claude Code · 暂不支持" aria-disabled="true" data-tooltip="Claude Code · 暂不支持" class="nav-item" id="nav-claude">
+    <button type="button" title="Claude" aria-label="Claude" class="nav-item" id="nav-claude" data-action="selectTab" data-agent="claude">
       <div class="nav-item-left">
-        <div class="nav-logo-wrap" aria-hidden="true">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" color="#D97706">
-            <path d="M17.3041 3.541h-3.6718l6.696 16.918H24Zm-10.6082 0L0 20.459h3.7442l1.3693-3.5527h7.0052l1.3693 3.5528h3.7442L10.5363 3.5409Zm-.3712 10.2232 2.2914-5.9456 2.2914 5.9456Z" fill="currentColor"/>
-          </svg>
-        </div>
+        <div class="nav-logo-wrap" id="logo-nav-claude"></div>
         <span class="nav-name">Claude</span>
       </div>
+      <span class="nav-badge" id="badge-count-claude">0</span>
     </button>
 
 
