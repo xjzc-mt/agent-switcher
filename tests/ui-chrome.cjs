@@ -65,7 +65,7 @@ module.exports = suite(
       if(collapsed){
         assert.deepEqual(layout.navSize,[36,36]);assert.equal(layout.navTopOffset,16);assert.equal(layout.navItemGap,10);assert.equal(layout.navCenteredInNet,true,JSON.stringify(layout));assert.equal(layout.wrapBoxShadow,'none');assert.equal(layout.iconCentered,true);assert.equal(layout.iconSize,20);assert.equal(layout.badgeHidden,true);assert.match(layout.tip,/4 个账号/);assert.ok(layout.toggleLeft>=88,'Native traffic lights must have clearance');
         await run(`document.querySelector('#nav-codex').dispatchEvent(new PointerEvent('pointerover',{bubbles:true,pointerType:'mouse'}))`);
-        await pause(550);
+        await until("!!document.querySelector('#account-tooltip')");
         const navTip=await run(`(()=>{const tip=document.querySelector('#account-tooltip'); if(!tip) return null; const tr=tip.getBoundingClientRect(), sb=document.querySelector('#appSidebar').getBoundingClientRect(), tb=document.querySelector('.workspace-topbar').getBoundingClientRect(), nr=document.querySelector('#nav-codex').getBoundingClientRect(); return {placement:tip.dataset.placement,beak:getComputedStyle(tip,'::after').width,left:tr.left,top:tr.top,iconRight:nr.right,sbRight:sb.right,tbBottom:tb.bottom,centerDelta:Math.abs((tr.top+tr.height/2)-(nr.top+nr.height/2))};})()`);
         assert.ok(navTip && navTip.placement === 'right' && navTip.beak === '7px' && navTip.left >= navTip.iconRight + 8 && navTip.left <= navTip.sbRight + 4 && navTip.top >= navTip.tbBottom + 4 && navTip.centerDelta < 4, JSON.stringify(navTip));
         await run(`document.querySelector('#nav-codex').dispatchEvent(new PointerEvent('pointerout',{bubbles:true,pointerType:'mouse'}))`);

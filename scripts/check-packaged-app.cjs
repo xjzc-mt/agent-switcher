@@ -60,8 +60,17 @@ async function main() {
     throw new Error(`Timed out waiting for packaged renderer. ${logTail}`);
   } finally {
     if (child.pid && child.exitCode === null && !child.signalCode) {
-      if (windows) execFileSync('taskkill.exe', ['/pid', String(child.pid), '/t', '/f'], { stdio: 'ignore' });
-      else process.kill(-child.pid, 'SIGKILL');
+      try {
+        if (windows) execFileSync('taskkill.exe', ['/pid', String(child.pid), '/t', '/f'], { stdio: 'ignore' });
+        else process.kill(-child.pid, 'SIGKILL');
+      } catch { /* A child process can exit mid-tree teardown; confirm the root process is gone below. */ }
+      if (windows) {
+        for (let i = 0; i < 20; i++) {
+          try { process.kill(child.pid, 0); } catch { break; }
+          try { execFileSync('taskkill.exe', ['/pid', String(child.pid), '/t', '/f'], { stdio: 'ignore' }); } catch {}
+          await delay(100);
+        }
+      }
     }
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
