@@ -21,7 +21,7 @@ import { installApplicationMenu } from './application-menu';
 import { minimumWidth, updateWindowSidebarLayout, initialWindowWidth, initialWindowHeight, windowChromeOptions, readWindowBounds, saveWindowBounds, resolveWindowBounds, type WindowBounds } from './window-layout';
 import { openPrivateBrowser } from './private-browser';
 import { CODEX_CLEANUP_PROMPT } from './cleanup-prompt';
-import { maintainCredentialStorage } from './storage-maintenance';
+import { maintainCredentialStorage, createStorageGate } from './storage-maintenance';
 import { AppUpdates } from './app-updates';
 import { createQuitGuard } from './app-quit';
 import { createTrayPanel, type TraySnapshot, type WindowCommand } from './tray-menu';
@@ -45,8 +45,17 @@ function cancelImportPreview() {
 let mainWindow: BrowserWindow | null = null;
 let mainWindowWantShow = false;
 let mainWindowShowTimer: ReturnType<typeof setTimeout> | undefined;
+let recoverMainWindow: (() => void) | undefined;
 let rendererGone = false;
 const rendererReloadTimes: number[] = [];
+let storageGate = createStorageGate(maintainCredentialStorage, error => {
+  dialog.showErrorBox('账号池安全存储需要处理', error.message + '\n已有文件已保留；请解锁系统安全存储或恢复备份后重试。');
+});
+const immediateIpcChannels = new Set([
+  'get-app-update-state', 'check-app-updates', 'download-app-update', 'cancel-app-update', 'install-app-update',
+  'set-auto-update-check', 'set-auto-update-download', 'open-project-page', 'get-settings', 'save-settings',
+  'get-quota-paused', 'set-sidebar-layout', 'copy-cleanup-prompt', 'export-diagnostics',
+]);
 function clearMainWindowShowTimer() {
   clearTimeout(mainWindowShowTimer);
   mainWindowShowTimer = undefined;
@@ -171,15 +180,35 @@ function createWindow(show = true) {
   };
   win.on('resize', scheduleSaveWindowBounds);
   win.on('move', scheduleSaveWindowBounds);
-  const showWhenPainted = () => {
+  let windowPainted = false;
+  let paintRecoveryTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearPaintRecoveryTimer = () => {
+    clearTimeout(paintRecoveryTimer);
+    paintRecoveryTimer = undefined;
+  };
+  const markWindowPainted = () => {
+    windowPainted = true;
+    clearPaintRecoveryTimer();
+    appUpdates?.scheduleMaintenance(150);
+  };
+  const armPaintRecovery = () => {
+    if (windowPainted || paintRecoveryTimer) return;
+    paintRecoveryTimer = setTimeout(() => {
+      paintRecoveryTimer = undefined;
+      if (!windowPainted) recoverRenderer();
+    }, 2500);
+    paintRecoveryTimer.unref?.();
+  };
+  const showWhenPainted = (fromFallback = false) => {
     clearMainWindowShowTimer();
     if (mainWindow !== win || win.isDestroyed() || !mainWindowWantShow) return;
     mainWindowWantShow = false;
     if (!win.isVisible()) win.show();
+    if (fromFallback && !windowPainted) armPaintRecovery();
   };
-  win.once('ready-to-show', showWhenPainted);
+  win.on('ready-to-show', () => { markWindowPainted(); showWhenPainted(false); });
   if (show) {
-    mainWindowShowTimer = setTimeout(showWhenPainted, 1200);
+    mainWindowShowTimer = setTimeout(() => showWhenPainted(true), 1200);
     mainWindowShowTimer.unref?.();
   }
 
@@ -187,8 +216,8 @@ function createWindow(show = true) {
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', event => event.preventDefault());
   const publishVisibility = () => mainWindow?.webContents.send('main-visibility', mainWindow.isVisible() && !mainWindow.isMinimized());
-  win.on('show', () => { clearMainWindowShowTimer(); publishVisibility(); });
-  win.on('hide', () => { mainWindowWantShow = false; clearMainWindowShowTimer(); flushWindowBounds(); publishVisibility(); });
+  win.on('show', () => { clearMainWindowShowTimer(); if (!windowPainted) armPaintRecovery(); publishVisibility(); });
+  win.on('hide', () => { mainWindowWantShow = false; clearMainWindowShowTimer(); clearPaintRecoveryTimer(); flushWindowBounds(); publishVisibility(); });
   win.on('minimize', publishVisibility).on('restore', publishVisibility);
   win.on('focus', () => {
     if (!mainWindow?.webContents.isLoadingMainFrame()) mainWindow?.webContents.send('quota-open');
@@ -208,8 +237,13 @@ function createWindow(show = true) {
     if (rendererReloadTimes.length >= 2) return;
     rendererReloadTimes.push(now);
     rendererGone = false;
+    windowPainted = false;
+    clearPaintRecoveryTimer();
     win.loadFile(rendererFile);
+    armPaintRecovery();
   };
+  const recoverIfUnpainted = () => { if (!windowPainted) recoverRenderer(); };
+  recoverMainWindow = recoverIfUnpainted;
   win.webContents.on('did-start-loading', () => { trayReady = false; rendererGone = false; });
   win.webContents.on('did-fail-load', (_event, errorCode, _desc, _url, isMainFrame) => {
     if (isMainFrame && errorCode !== -3) recoverRenderer();
@@ -233,6 +267,8 @@ function createWindow(show = true) {
     clearTimeout(boundsTimer);
     boundsTimer = undefined;
     clearMainWindowShowTimer();
+    clearPaintRecoveryTimer();
+    if (recoverMainWindow === recoverIfUnpainted) recoverMainWindow = undefined;
     mainWindowWantShow = false;
     rendererGone = false;
     mainWindow = null;
@@ -353,15 +389,14 @@ app.whenReady().then(async () => {
   setStatusPageFetcher((url, init) => statusSession.fetch(url, init));
   initializeDiagnostics(path.join(userDataDir, 'diagnostics'), app.isPackaged ? version : sourceDiagnosticVersion(version));
   if (!app.isPackaged) app.dock?.setIcon(path.join(app.getAppPath(), 'packaging', 'app-icon.png'));
-  try { await maintainCredentialStorage(); }
-  catch (error) { dialog.showErrorBox('账号池安全存储需要处理', (error as Error).message + '\n已有文件已保留；请解锁系统安全存储或恢复备份后重试。'); }
   const downloadsDir = path.join(userDataDir, 'updates');
   const legacyDownloadsDirs: string[] = [];
-  try { legacyDownloadsDirs.push(app.getPath('downloads')); } catch {}
+  try { if (process.platform === 'win32') legacyDownloadsDirs.push(app.getPath('downloads')); } catch {}
   let desktopDir: string | undefined;
   try { if (process.platform === 'win32') desktopDir = app.getPath('desktop'); } catch {}
   appUpdates = new AppUpdates({
     currentVersion: app.getVersion(), userDataDir, downloadsDir, legacyDownloadsDirs, desktopDir,
+    deferMaintenance: true,
     platform: process.platform, arch: process.arch, isPackaged: app.isPackaged, execPath: process.execPath,
     electronVersion: process.versions.electron,
     onChange: state => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('app-update-state', state); },
@@ -374,7 +409,12 @@ app.whenReady().then(async () => {
   }
   createWindow();
   createTray();
+  appUpdates.scheduleMaintenance(15000);
+  void storageGate.ensure().catch(() => {});
   if (app.isPackaged) appUpdates.start();
+  app.on('child-process-gone', (_event, details) => {
+    if (details.type === 'GPU' && details.reason !== 'clean-exit') recoverMainWindow?.();
+  });
   app.on('activate', () => {
     dispatchTrayCommand({ action: 'open' });
   });
@@ -408,6 +448,8 @@ function handle(channel: string, callback: (...args: any[]) => unknown) {
   ipcMain.handle(channel, async (event, ...args) => {
     if (event.senderFrame?.url !== pathToFileURL(rendererFile).href) throw new Error('非法调用来源');
     try {
+      const retryStorage = channel === 'get-status' && args[0] === true;
+      if (!immediateIpcChannels.has(channel) && !storageGate.isReady()) await storageGate.ensure(retryStorage);
       const invoke = async () => {
         const result = await callback(...args);
         if (result && typeof result === 'object' && 'canceled' in result && result.canceled) resultDiagnostic('canceled');

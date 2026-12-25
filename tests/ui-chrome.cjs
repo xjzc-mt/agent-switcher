@@ -54,14 +54,22 @@ module.exports = suite(
         const current=document.querySelector('.active-session-card'),credit=current.querySelector('.current-credit-badge'),name=current.querySelector('.session-meta-group');
         const b=credit.getBoundingClientRect(),label=credit.querySelector('small').getBoundingClientRect(),value=credit.querySelector('b').getBoundingClientRect(),n=name.getBoundingClientRect(),controls=current.querySelector('.detail-header-actions').getBoundingClientRect();
         const tracks=[...current.querySelectorAll('.quota-track')].map(e=>e.getBoundingClientRect());
-        const nav=document.querySelector('#nav-codex'),logo=nav.querySelector('svg').getBoundingClientRect(),nr=nav.getBoundingClientRect();
-        return {height:current.offsetHeight,originalHeight:window.originalCurrentHeight,creditInHeader:!!credit.closest('.session-card-header'),creditSingleLine:Math.min(label.bottom,value.bottom)-Math.max(label.top,value.top)>Math.min(label.height,value.height)/2&&b.height<28,overlap:n.right>b.left||b.right>controls.left,quotaAligned:Math.abs(tracks[0].y-tracks[1].y)<1&&Math.abs(tracks[0].width-tracks[1].width)<1,sidebar:document.querySelector('#appSidebar').offsetWidth,navSize:[nr.width,nr.height],iconCentered:Math.abs(logo.x+logo.width/2-nr.x-nr.width/2)<1,iconSize:logo.width,badgeHidden:getComputedStyle(nav.querySelector('.nav-badge')).display==='none',label:nav.getAttribute('aria-label'),tip:nav.dataset.tooltip,toggleLeft:document.querySelector('#sidebarToggle').getBoundingClientRect().left,overflow:[current,...current.querySelectorAll('.session-card-header,.current-quota,.quota-cell-line')].filter(e=>e.scrollWidth>e.clientWidth+1).map(e=>e.className)};
+        const nav=document.querySelector('#nav-codex'),agyNav=document.querySelector('#nav-agy'),setBtn=document.querySelector('#utilitySettings'),sb=document.querySelector('#appSidebar').getBoundingClientRect(),tb=document.querySelector('.workspace-topbar').getBoundingClientRect(),wrap=nav.querySelector('.nav-logo-wrap'),logo=nav.querySelector('svg').getBoundingClientRect(),nr=nav.getBoundingClientRect(),ar=agyNav.getBoundingClientRect(),sr=setBtn.getBoundingClientRect();
+        return {height:current.offsetHeight,originalHeight:window.originalCurrentHeight,creditInHeader:!!credit.closest('.session-card-header'),creditSingleLine:Math.min(label.bottom,value.bottom)-Math.max(label.top,value.top)>Math.min(label.height,value.height)/2&&b.height<28,overlap:n.right>b.left||b.right>controls.left,quotaAligned:Math.abs(tracks[0].y-tracks[1].y)<1&&Math.abs(tracks[0].width-tracks[1].width)<1,sidebar:document.querySelector('#appSidebar').offsetWidth,navSize:[nr.width,nr.height],navTopOffset:Math.round(nr.top-tb.bottom),navItemGap:Math.round(ar.top-nr.bottom),navCenteredInNet:Math.abs((nr.left-sb.left)-(sb.right-1-nr.right))<0.5&&Math.abs((sr.left-sb.left)-(sb.right-1-sr.right))<0.5,radii:[getComputedStyle(current).borderRadius,getComputedStyle(document.querySelector('.account-card')).borderRadius,getComputedStyle(nav).borderRadius,getComputedStyle(setBtn).borderRadius],wrapBoxShadow:getComputedStyle(wrap).boxShadow,iconCentered:Math.abs(logo.x+logo.width/2-nr.x-nr.width/2)<1,iconSize:logo.width,badgeHidden:getComputedStyle(nav.querySelector('.nav-badge')).display==='none',label:nav.getAttribute('aria-label'),tip:nav.dataset.tooltip,toggleLeft:document.querySelector('#sidebarToggle').getBoundingClientRect().left,overflow:[current,...current.querySelectorAll('.session-card-header,.current-quota,.quota-cell-line')].filter(e=>e.scrollWidth>e.clientWidth+1).map(e=>e.className)};
       })()`);
       assert.equal(layout.height,layout.originalHeight,JSON.stringify(layout));
       assert.equal(layout.creditInHeader,true);assert.equal(layout.creditSingleLine,true,JSON.stringify(layout));
       assert.equal(layout.overlap,false,JSON.stringify(layout));assert.equal(layout.quotaAligned,true);assert.deepEqual(layout.overflow,[]);
       assert.equal(layout.sidebar,collapsed?56:152);assert.match(layout.label,/4 个账号/);
-      if(collapsed){assert.deepEqual(layout.navSize,[36,36]);assert.equal(layout.iconCentered,true);assert.equal(layout.iconSize,20);assert.equal(layout.badgeHidden,true);assert.match(layout.tip,/4 个账号/);assert.ok(layout.toggleLeft>=88,'Native traffic lights must have clearance');}
+      assert.deepEqual(layout.radii,['10px','8px',collapsed?'8px':'6px',collapsed?'8px':'6px'],JSON.stringify(layout));
+      if(collapsed){
+        assert.deepEqual(layout.navSize,[36,36]);assert.equal(layout.navTopOffset,16);assert.equal(layout.navItemGap,10);assert.equal(layout.navCenteredInNet,true,JSON.stringify(layout));assert.equal(layout.wrapBoxShadow,'none');assert.equal(layout.iconCentered,true);assert.equal(layout.iconSize,20);assert.equal(layout.badgeHidden,true);assert.match(layout.tip,/4 个账号/);assert.ok(layout.toggleLeft>=88,'Native traffic lights must have clearance');
+        await run(`document.querySelector('#nav-codex').dispatchEvent(new PointerEvent('pointerover',{bubbles:true,pointerType:'mouse'}))`);
+        await pause(550);
+        const navTip=await run(`(()=>{const tip=document.querySelector('#account-tooltip'); if(!tip) return null; const tr=tip.getBoundingClientRect(), sb=document.querySelector('#appSidebar').getBoundingClientRect(), tb=document.querySelector('.workspace-topbar').getBoundingClientRect(), nr=document.querySelector('#nav-codex').getBoundingClientRect(); return {placement:tip.dataset.placement,beak:getComputedStyle(tip,'::after').width,left:tr.left,top:tr.top,iconRight:nr.right,sbRight:sb.right,tbBottom:tb.bottom,centerDelta:Math.abs((tr.top+tr.height/2)-(nr.top+nr.height/2))};})()`);
+        assert.ok(navTip && navTip.placement === 'right' && navTip.beak === '7px' && navTip.left >= navTip.iconRight + 8 && navTip.left <= navTip.sbRight + 4 && navTip.top >= navTip.tbBottom + 4 && navTip.centerDelta < 4, JSON.stringify(navTip));
+        await run(`document.querySelector('#nav-codex').dispatchEvent(new PointerEvent('pointerout',{bubbles:true,pointerType:'mouse'}))`);
+      }
       await capture(`chrome-${collapsed?'collapsed':'expanded'}`);
     }
     await run(`writeLayout('sidebarCollapsed','false');applySidebar();`);window.setSize(880,700);await pause(100);
@@ -165,6 +173,9 @@ module.exports = suite(
           })]));
       })()`);
       for (const [name, quotas] of Object.entries(expected)) assert.deepEqual(main[name], quotas, layout + ': ' + name);
+      if (layout === 'rows') {
+        assert.deepEqual(await run(`(() => { const g = document.querySelector('.account-plan-group'); const s = getComputedStyle(g); return [s.borderRadius, s.overflow]; })()`), ['8px', 'hidden']);
+      }
     }
     await run(`selectTab('settings');document.querySelector('[name=showResetTimes][value=false]').click()`);
     await panelUntil("document.querySelector('.period-reset').textContent.includes(':')");
@@ -197,11 +208,45 @@ module.exports = suite(
         Math.abs(pRect.left - cRect.left) < 1 && Math.abs(rRect.right - cRect.right) < 1 &&
         svgs.every(s => !s.hasAttribute('style') && s.getBoundingClientRect().width >= 12);
     })()`), true, 'Tray platform Agent SVGs must render icon-only with unique defs IDs, labels, and flush 8px edges');
-    assert.equal(await run(`(() => {
-      const svgs = [...document.querySelectorAll('#logo-nav-codex svg, #logo-nav-agy svg, #logo-nav-claude svg, .platform-logo-big svg')];
+    assert.deepEqual(await run(`(() => {
+      const wraps = [...document.querySelectorAll('#logo-nav-codex, #logo-nav-agy, #logo-nav-claude')];
+      const navSvgs = wraps.map(w => w.querySelector('svg'));
+      const heroSvg = document.querySelector('.platform-logo-big svg');
+      const svgs = [...navSvgs, heroSvg];
       const ids = [...document.querySelectorAll('svg defs [id]')].map(el => el.id);
-      return svgs.length === 4 && ids.length === new Set(ids).size && svgs.every(s => !s.hasAttribute('style') && s.getBoundingClientRect().width >= 18);
-    })()`), true, 'Main window platform Agent SVGs must render with unique defs IDs and zero inline style');
+      const activeItem = document.querySelector('#nav-codex');
+      const inactiveItem = document.querySelector('#nav-agy');
+      const activeWrap = document.querySelector('#logo-nav-codex');
+      const inactiveWrap = document.querySelector('#logo-nav-agy');
+      const widths = navSvgs.map(s => Math.round(s.getBoundingClientRect().width));
+      return {
+        svgCount: svgs.filter(Boolean).length,
+        uniqueIds: ids.length === new Set(ids).size,
+        noInlineStyle: svgs.every(s => !s.hasAttribute('style')),
+        navWidths: widths,
+        heroSvgMin: heroSvg.getBoundingClientRect().width >= 18,
+        heroIsOpenAI: !!document.querySelector('.platform-logo-big svg linearGradient[id="openai-grad-current"]'),
+        heroRelayIsApi: currentAccountLogo('codex', true, 'test').includes('id="api-grad-test"'),
+        heroAgyIsGemini: currentAccountLogo('agy', false, 'test').includes('id="gemini-grad-test"'),
+        activeBg: getComputedStyle(activeItem).backgroundColor,
+        activeFilter: getComputedStyle(activeWrap).filter,
+        zeroGhosting: getComputedStyle(inactiveItem).transitionDuration === '0s' && getComputedStyle(inactiveWrap).transitionDuration === '0s',
+        inactiveSoftColor: getComputedStyle(inactiveWrap).filter.includes('saturate') && !getComputedStyle(inactiveWrap).filter.includes('grayscale'),
+      };
+    })()`), {
+      svgCount: 4,
+      uniqueIds: true,
+      noInlineStyle: true,
+      navWidths: [18, 18, 18],
+      heroSvgMin: true,
+      heroIsOpenAI: true,
+      heroRelayIsApi: true,
+      heroAgyIsGemini: true,
+      activeBg: 'rgb(255, 255, 255)',
+      activeFilter: 'none',
+      zeroGhosting: true,
+      inactiveSoftColor: true,
+    });
     key('Left');
     await panelUntil("document.querySelector('#agy').getAttribute('aria-selected')==='true' && document.querySelectorAll('.period').length===2");
     assert.equal(await panelRun("choices.clientHeight===choices.scrollHeight"),true);

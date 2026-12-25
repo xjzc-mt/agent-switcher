@@ -1033,6 +1033,115 @@ test('startup sweeps orphan AgentSwitcher-update-* in updates and legacy Downloa
   assert.equal(fs.existsSync(stalePatchStage), false, 'Stale AGS-Temp patch payload stage must be swept');
   assert.equal(fs.existsSync(freshStage), true, 'Recent AGS-Temp stage under 60s must stay untouched');
   assert.equal(fs.existsSync(mountedStage), true, 'Stage with non-managed or volume directory must stay untouched');
+
+  // Once legacy Downloads has been swept, legacyDownloadsPruned is persisted and subsequent startups
+  // never touch legacy Downloads again; deferMaintenance waits for an explicit post-paint scheduleMaintenance
+  // trigger (not setImmediate) and cancels cleanly if stopped before firing.
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.options.userDataDir, 'app-updates.json'), 'utf8')).legacyDownloadsPruned, true);
+  const lateLegacyOrphan = path.join(legacyDownloads, 'AgentSwitcher-update-should-not-rescan');
+  fs.mkdirSync(lateLegacyOrphan, { recursive: true });
+  fs.writeFileSync(path.join(lateLegacyOrphan, 'AgentSwitcher-Setup-0.1.2-x64.exe'), 'untouched-after-one-time-migration');
+  const deferredOrphan = path.join(f.options.downloadsDir, 'AgentSwitcher-update-deferred');
+  fs.mkdirSync(deferredOrphan, { recursive: true });
+  fs.writeFileSync(path.join(deferredOrphan, 'AgentSwitcher-Setup-0.1.2-x64.exe'), 'deferred-sweep');
+
+  const cancelledBeforePaint = new AppUpdates({ ...f.options, legacyDownloadsDirs: [legacyDownloads], deferMaintenance: true }, key.publicKey);
+  cancelledBeforePaint.scheduleMaintenance(80);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(fs.existsSync(deferredOrphan), true, 'deferMaintenance must not run on next macrotask before paint/delay');
+  cancelledBeforePaint.stop();
+  await new Promise(resolve => setTimeout(resolve, 110));
+  assert.equal(fs.existsSync(deferredOrphan), true, 'stop() on quit must cancel scheduled maintenance before it runs');
+
+  const deferred = new AppUpdates({ ...f.options, legacyDownloadsDirs: [legacyDownloads], deferMaintenance: true }, key.publicKey);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(fs.existsSync(deferredOrphan), true, 'deferMaintenance stays idle until post-paint scheduleMaintenance');
+  deferred.scheduleMaintenance(0);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  deferred.stop();
+  assert.equal(fs.existsSync(deferredOrphan), false, 'Post-paint scheduleMaintenance sweeps managed updates dir');
+  assert.equal(fs.existsSync(lateLegacyOrphan), true, 'Already-pruned legacy Downloads must never be scanned again');
+
+  const mainSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'main.ts'), 'utf8');
+  assert.match(mainSource, /if\s*\(\s*process\.platform\s*===\s*'win32'\s*\)\s*legacyDownloadsDirs\.push\(\s*app\.getPath\('downloads'\)\s*\)/,
+    'macOS startup must never pass ~/Downloads into legacyDownloadsDirs');
+});
+
+test('post-paint deferred maintenance preserves an in-flight startup auto-download directory while sweeping sibling orphans', async () => {
+  const seed = fixture({ currentVersion: '0.1.11', autoDownload: false });
+  seed.network.responses.push(response(release('0.1.12')));
+  assert.equal((await seed.updates.check(false)).status, 'available');
+  seed.updates.setAutoDownload(true);
+  seed.updates.stop();
+
+  const cacheFile = path.join(seed.root, 'app-updates.json');
+  const cachedAvailable = fs.readFileSync(cacheFile, 'utf8');
+  fs.mkdirSync(seed.options.downloadsDir, { recursive: true });
+
+  // Case 1: start() creates an empty active download directory awaiting will-download headers when scheduleMaintenance fires.
+  const staleEmptyRunOrphan = path.join(seed.options.downloadsDir, 'AgentSwitcher-update-staleA');
+  fs.mkdirSync(staleEmptyRunOrphan, { recursive: true });
+  fs.writeFileSync(path.join(staleEmptyRunOrphan, `${assetName('0.1.12')}.partial`), 'aborted-bytes');
+
+  const emptyPhase = new AppUpdates({ ...seed.options, autoDownload: true, deferMaintenance: true }, key.publicKey);
+  const emptyNet = sessions.at(-1);
+  let releaseHeaders;
+  emptyNet.downloadURL = url => {
+    emptyNet.item = new Download(url);
+    releaseHeaders = () => emptyNet.emit('will-download', { preventDefault: () => { emptyNet.item.blocked = true; } }, emptyNet.item);
+  };
+  try {
+    emptyPhase.start();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(emptyPhase.getState().status, 'downloading');
+    const dirsBeforeSweepA = fs.readdirSync(seed.options.downloadsDir).filter(d => d.startsWith('AgentSwitcher-update-'));
+    assert.equal(dirsBeforeSweepA.length, 2);
+    const activeEmptyDir = path.join(seed.options.downloadsDir, dirsBeforeSweepA.find(d => d !== 'AgentSwitcher-update-staleA'));
+    assert.deepEqual(fs.readdirSync(activeEmptyDir), []);
+
+    emptyPhase.scheduleMaintenance(0);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(fs.existsSync(staleEmptyRunOrphan), false, 'Sibling stale orphan directory must be swept');
+    assert.equal(fs.existsSync(activeEmptyDir), true, 'Empty active download directory awaiting response headers must be preserved');
+
+    releaseHeaders();
+    emptyNet.item.complete(payload);
+    await until(emptyPhase, 'downloaded');
+    assert.deepEqual(fs.readFileSync(path.join(activeEmptyDir, assetName('0.1.12'))), payload);
+  } finally {
+    emptyPhase.stop();
+  }
+
+  // Case 2: start() already wrote an in-flight .partial file when post-paint scheduleMaintenance fires.
+  fs.rmSync(seed.options.downloadsDir, { recursive: true, force: true });
+  fs.mkdirSync(seed.options.downloadsDir, { recursive: true });
+  fs.writeFileSync(cacheFile, cachedAvailable);
+  const stalePartialRunOrphan = path.join(seed.options.downloadsDir, 'AgentSwitcher-update-staleB');
+  fs.mkdirSync(stalePartialRunOrphan, { recursive: true });
+  fs.writeFileSync(path.join(stalePartialRunOrphan, `${assetName('0.1.12')}.partial`), 'aborted-bytes-2');
+
+  const partialPhase = new AppUpdates({ ...seed.options, autoDownload: true, deferMaintenance: true }, key.publicKey);
+  const partialNet = sessions.at(-1);
+  try {
+    partialPhase.start();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(partialPhase.getState().status, 'downloading');
+    assert.ok(partialNet.item?.file && fs.existsSync(partialNet.item.file), 'Active .partial file should exist mid-transfer');
+    const activePartialDir = path.dirname(partialNet.item.file);
+
+    partialPhase.scheduleMaintenance(0);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(fs.existsSync(stalePartialRunOrphan), false, 'Sibling stale orphan directory must be swept');
+    assert.equal(fs.existsSync(partialNet.item.file), true, 'In-flight .partial file must not be deleted by deferred maintenance');
+
+    partialNet.item.complete(payload);
+    await until(partialPhase, 'downloaded');
+    assert.deepEqual(fs.readFileSync(path.join(activePartialDir, assetName('0.1.12'))), payload);
+    const handoff = await partialPhase.prepareInstall();
+    await handoff.dispose();
+  } finally {
+    partialPhase.stop();
+  }
 });
 
 test('Windows packaged startup restores a missing Desktop shortcut once, respects subsequent user deletion, and keeps explicit build.nsis config', () => {

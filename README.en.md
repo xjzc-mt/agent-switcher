@@ -8,7 +8,7 @@
     put them in one desktop window: see who still has quota left at a glance, switch in one click without breaking flow or overwriting your unsaved primary login.
   </p>
   <p>
-    <a href="docs/release-0.1.11.md"><img src="https://img.shields.io/badge/release-0.1.11-4F46E5?style=flat-square" alt="0.1.11 release" /></a>
+    <a href="docs/release-0.1.12.md"><img src="https://img.shields.io/badge/release-0.1.12-4F46E5?style=flat-square" alt="0.1.12 release" /></a>
     <img src="https://img.shields.io/badge/desktop-macOS_%C2%B7_Windows_x64-172033?style=flat-square" alt="macOS Apple Silicon, macOS Intel, Windows x64" />
     <img src="https://img.shields.io/badge/agents-Codex_%C2%B7_Antigravity_%C2%B7_Claude_API-6366F1?style=flat-square" alt="Codex, Antigravity, and Claude Code API" />
     <img src="https://img.shields.io/badge/privacy-Zero_Backend_%C2%B7_AES--256--GCM-0D9488?style=flat-square" alt="Zero Backend · AES-256-GCM" />
@@ -19,7 +19,7 @@
     <a href="#visual-tour">Visual Tour</a> ·
     <a href="#security--platform-support">Security &amp; Support</a> ·
     <a href="#quick-install">Quick Install</a> ·
-    <a href="docs/release-0.1.11.md">0.1.11 Release Notes</a> ·
+    <a href="docs/release-0.1.12.md">0.1.12 Release Notes</a> ·
     <a href="#beyond-the-gate">✦ Beyond the Gate</a>
   </p>
 </div>
@@ -73,13 +73,13 @@ Marquee-select cards, click Manage to pick entries, or export every platform at 
 | **Antigravity** (`agy`) | ✅ Supported | Save, import, and manually switch personal Google accounts on macOS and Windows with just the Antigravity 2.x desktop app; model-group quotas and isolated browser sign-in require official `agy` 1.5.9+ CLI (enterprise auth is unverified) |
 | **Claude Code** (`claude`) | ✅ API Mode | **Direct Claude Code API management** (lossless `~/.claude/settings.json` env sync, explicit 4-slot `Main + Haiku / Sonnet / Opus` model mapping, manual balance checks across major gateways, and time-windowed local throughput / cache stats; official OAuth account sign-in unsupported) |
 
-**0.1.11 Cross-Platform Status**: Verified installation, launch, and automated regression checks across macOS (Apple Silicon / Intel) and Windows x64, covering Claude Code API 4-slot management, full-platform and passwordless/RT-only exports, cold-start usage caching & window memory, refreshed platform icons, and compact dialogs. Real-device Windows API checks, Store cold launch, and two-account round trips under a clean macOS test user still await independent sign-off.
+**0.1.12 Cross-Platform Status**: Verified installation, launch, and automated regression checks across macOS (Apple Silicon / Intel) and Windows x64, covering non-blocking startup first paint and macOS upgrade white-screen recovery, the refined sidebar capsule & model/API hero card icons, plus Claude Code API 4-slot management and flexible exports. Real-device Windows API checks, Store cold launch, and two-account round trips under a clean macOS test user still await independent sign-off.
 
 ---
 
 ## Quick Install
 
-Existing `0.1.0` ~ `0.1.10` users can upgrade in one click inside **Settings → App & Updates → Install & Restart** (`0.1.5+` uses ~600 KB incremental patches automatically). For fresh installs (or replacing an early `1.0.x` test build cleanly at `0.1.11` while keeping all saved accounts), run the one-line installer:
+Existing `0.1.0` ~ `0.1.11` users can upgrade in one click inside **Settings → App & Updates → Install & Restart** (`0.1.5+` uses ~640 KB incremental patches automatically). For fresh installs (or replacing an early `1.0.x` test build cleanly at `0.1.12` while keeping all saved accounts), run the one-line installer:
 
 ```bash
 # macOS (requires macOS 13+, auto-detects Apple Silicon / Intel and installs into /Applications)
@@ -91,15 +91,15 @@ curl -fsSL https://xjzc-mt.github.io/agent-switcher/install.sh | bash
 irm https://xjzc-mt.github.io/agent-switcher/install.ps1 | iex
 ```
 
-Or download a `0.1.11` installer directly:
-[macOS · Apple Silicon (DMG)](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.11/AgentSwitcher-0.1.11-arm64.dmg) · [macOS · Intel (DMG)](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.11/AgentSwitcher-0.1.11-x64.dmg) · [Windows · x64 (EXE)](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.11/AgentSwitcher-Setup-0.1.11-x64.exe)
+Or download a `0.1.12` installer directly:
+[macOS · Apple Silicon (DMG)](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.12/AgentSwitcher-0.1.12-arm64.dmg) · [macOS · Intel (DMG)](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.12/AgentSwitcher-0.1.12-x64.dmg) · [Windows · x64 (EXE)](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.12/AgentSwitcher-Setup-0.1.12-x64.exe)
 
 - **macOS** — Open the DMG and drag AGS into **Applications**. Finish active tasks in the official client before switching. With your confirmation, AGS quits and reopens the desktop client if it was running. For Antigravity, first close any `agy` or IDE sessions that share the login.
 - **Windows** — Run the EXE installer. Finish any CLI or IDE sessions that share the login before switching; if the Codex or Antigravity desktop app is running, AGS can close and reopen it after your confirmation.
 
 ```bash
 shasum -a 256 AgentSwitcher-*.dmg   # macOS. Compare the result with SHA256SUMS from the same release.
-# Windows PowerShell: Get-FileHash .\AgentSwitcher-Setup-0.1.11-x64.exe
+# Windows PowerShell: Get-FileHash .\AgentSwitcher-Setup-0.1.12-x64.exe
 ```
 
 > [!IMPORTANT]

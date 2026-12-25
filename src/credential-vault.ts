@@ -406,30 +406,41 @@ function isPerFileCorruption(error: unknown): boolean {
   return message.startsWith('账号池凭据格式异常') || message.startsWith('加密凭据格式无效') || message.startsWith('加密凭据校验失败');
 }
 
+/** Preload the pool key off the main thread on macOS when sealed credentials exist. */
+export async function preloadPoolKeyForMaintenance(): Promise<Buffer | undefined> {
+  if (process.platform !== 'darwin' || keyProvider !== systemProvider) return undefined;
+  if (!poolFiles(false, []).some(hasCredentialEnvelope)) return undefined;
+  return loadImportKey(false);
+}
+
 /** Caller holds the account-store lock. Each original survives until the encrypted disk copy has been verified. */
-export function migrateCredentialPool(options: { isolateFileErrors?: boolean } = {}): { migrated: number; corrupted?: string[] } {
+export function migrateCredentialPool(options: { isolateFileErrors?: boolean; preloadedKey?: Buffer } = {}): { migrated: number; corrupted?: string[] } {
   let migrated = 0;
-  let scanKey: Buffer | undefined;
+  let scanKey: Buffer | undefined = options.preloadedKey;
   const corrupted: string[] = [];
-  for (const file of poolFiles(false, options.isolateFileErrors ? corrupted : undefined)) {
-    const original = readRegularFile(file)!;
-    if (sealed(original)) scanKey ??= loadKey(false, true);
-    try {
-      if (sealed(original)) {
-        decryptForRead(original, managedCredentialKind(file)!, scanKey!);
+  try {
+    for (const file of poolFiles(false, options.isolateFileErrors ? corrupted : undefined)) {
+      const original = readRegularFile(file)!;
+      if (sealed(original)) scanKey ??= loadKey(false, true);
+      try {
+        if (sealed(original)) {
+          decryptForRead(original, managedCredentialKind(file)!, scanKey!);
+          continue;
+        }
+        decodeCredentialFile(file, original);
+      } catch (error) {
+        if (!options.isolateFileErrors || !isPerFileCorruption(error)) throw error;
+        corrupted.push(file);
         continue;
       }
-      decodeCredentialFile(file, original);
-    } catch (error) {
-      if (!options.isolateFileErrors || !isPerFileCorruption(error)) throw error;
-      corrupted.push(file);
-      continue;
+      replacePrivateFile(file, encodeCredentialFile(file, original), temp => {
+        verifyCredentialWrite(file, readRegularFile(temp)!, original);
+        if (!readRegularFile(file)?.equals(original)) throw new Error('迁移期间凭据发生变化，已保留现有文件，请重试');
+      });
+      migrated++;
     }
-    replacePrivateFile(file, encodeCredentialFile(file, original), temp => {
-      verifyCredentialWrite(file, readRegularFile(temp)!, original);
-      if (!readRegularFile(file)?.equals(original)) throw new Error('迁移期间凭据发生变化，已保留现有文件，请重试');
-    });
-    migrated++;
+    return options.isolateFileErrors ? { migrated, corrupted } : { migrated };
+  } finally {
+    options.preloadedKey?.fill(0);
   }
-  return options.isolateFileErrors ? { migrated, corrupted } : { migrated };
 }

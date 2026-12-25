@@ -8,7 +8,7 @@
     放进同一个桌面窗口：谁还有余量一眼看清，点一下顺手切换，既不打断心流，也不误覆盖原有主号。
   </p>
   <p>
-    <a href="docs/release-0.1.11.md"><img src="https://img.shields.io/badge/release-0.1.11-4F46E5?style=flat-square" alt="0.1.11 release" /></a>
+    <a href="docs/release-0.1.12.md"><img src="https://img.shields.io/badge/release-0.1.12-4F46E5?style=flat-square" alt="0.1.12 release" /></a>
     <img src="https://img.shields.io/badge/desktop-macOS_%C2%B7_Windows_x64-172033?style=flat-square" alt="macOS Apple Silicon, macOS Intel, Windows x64" />
     <img src="https://img.shields.io/badge/agents-Codex_%C2%B7_Antigravity_%C2%B7_Claude_API-6366F1?style=flat-square" alt="Codex, Antigravity, and Claude Code API" />
     <img src="https://img.shields.io/badge/privacy-%E9%9B%B6%E8%87%AA%E5%BB%BA%E5%90%8E%E7%AB%AF_%C2%B7_AES--256--GCM-0D9488?style=flat-square" alt="零自建后端 · AES-256-GCM" />
@@ -19,7 +19,7 @@
     <a href="#界面速览">界面速览</a> ·
     <a href="#安全与支持范围">安全与支持范围</a> ·
     <a href="#快速安装">快速安装</a> ·
-    <a href="docs/release-0.1.11.md">0.1.11 版本说明</a> ·
+    <a href="docs/release-0.1.12.md">0.1.12 版本说明</a> ·
     <a href="#门后的彩蛋">✦ 门后彩蛋</a>
   </p>
 </div>
@@ -73,13 +73,13 @@
 | **Antigravity** (`agy`) | ✅ 已支持 | 仅装 Antigravity 2.x 桌面即可保存、导入和手动切换个人 Google 账号；查看模型组额度与独立浏览器登录需安装官方 `agy` 1.5.9+ CLI（企业认证暂未验证） |
 | **Claude Code** (`claude`) | ✅ API 模式 | 支持 **Claude Code API 直连管理**（无损写 `~/.claude/settings.json`、主模型与 `Haiku / Sonnet / Opus` 四槽位显式映射、主流平台手动查余额及时间段本机吞吐/缓存统计；不支持官方 OAuth 账号登录） |
 
-**0.1.11 跨平台状态**：macOS（Apple Silicon / Intel）与 Windows x64 均已通过安装、启动与自动化回归验证，覆盖 Claude Code API 四槽位接入、全平台与免密/仅 RT 灵活导出、冷启动日志缓存与窗口尺寸记忆、三平台图标焕新与紧凑弹窗；Windows 真机 API 实连与商店版冷启动、Mac 独立干净用户双真号往返待后续补验。
+**0.1.12 跨平台状态**：macOS（Apple Silicon / Intel）与 Windows x64 均已通过安装、启动与自动化回归验证，覆盖非阻塞启动首绘与 macOS 升级防白屏自愈、冷瓷侧栏纯白胶囊与主卡模型/API 图标、以及 Claude Code API 四槽位与全平台灵活导出；Windows 真机 API 实连与商店版冷启动、Mac 独立干净用户双真号往返待后续补验。
 
 ---
 
 ## 快速安装
 
-已安装 `0.1.0` ~ `0.1.10` 的用户可直接在应用内 **「设置 → 应用与更新 → 立即安装并重启」** 一键升级（`0.1.5` 起自动拉取约 `600 KB` 增量包）。首次安装（或从早期 `1.0.x` 测试包无损切换至 `0.1.11`）推荐使用一行命令自动识别架构、核对签名清单并完成安装：
+已安装 `0.1.0` ~ `0.1.11` 的用户可直接在应用内 **「设置 → 应用与更新 → 立即安装并重启」** 一键升级（`0.1.5` 起自动拉取约 `640 KB` 增量包）。首次安装（或从早期 `1.0.x` 测试包无损切换至 `0.1.12`）推荐使用一行命令自动识别架构、核对签名清单并完成安装：
 
 ```bash
 # macOS（需 macOS 13+，自动识别 Apple Silicon / Intel 并安装至 /Applications）
@@ -91,15 +91,15 @@ curl -fsSL https://xjzc-mt.github.io/agent-switcher/install.sh | bash
 irm https://xjzc-mt.github.io/agent-switcher/install.ps1 | iex
 ```
 
-也可直接下载 `0.1.11` 安装包：
-[macOS · Apple Silicon（DMG）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.11/AgentSwitcher-0.1.11-arm64.dmg) · [macOS · Intel（DMG）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.11/AgentSwitcher-0.1.11-x64.dmg) · [Windows · x64（EXE）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.11/AgentSwitcher-Setup-0.1.11-x64.exe)
+也可直接下载 `0.1.12` 安装包：
+[macOS · Apple Silicon（DMG）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.12/AgentSwitcher-0.1.12-arm64.dmg) · [macOS · Intel（DMG）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.12/AgentSwitcher-0.1.12-x64.dmg) · [Windows · x64（EXE）](https://github.com/xjzc-mt/agent-switcher/releases/download/v0.1.12/AgentSwitcher-Setup-0.1.12-x64.exe)
 
 - **macOS** 打开 DMG，将 AGS 拖入「应用程序」。切换前先结束官方客户端中的任务，确认后 AGS 会退出并重开原先运行的桌面客户端。使用 Antigravity 时，请先关闭共用登录的 `agy` 或 IDE 会话。
 - **Windows** 运行 EXE 安装。切换前请先结束共用登录的 CLI 或 IDE 会话；若 Codex 或 Antigravity 桌面正在运行，确认后 AGS 会关闭并在切换完成后按原方式重开。
 
 ```bash
 shasum -a 256 AgentSwitcher-*.dmg   # macOS。将结果与同版 SHA256SUMS 对照。
-# Windows PowerShell: Get-FileHash .\AgentSwitcher-Setup-0.1.11-x64.exe
+# Windows PowerShell: Get-FileHash .\AgentSwitcher-Setup-0.1.12-x64.exe
 ```
 
 > [!IMPORTANT]

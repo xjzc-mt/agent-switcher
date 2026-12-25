@@ -168,17 +168,28 @@ module.exports = suite(
       assert.equal(await evaluate('window.refreshTestApi.statusReads()'), startReads + 2);
       assert.equal(await evaluate('!document.querySelector("[data-action=retryLoadStatus]").disabled'), true);
 
-      // Manual recovery while the single automatic retry timer is still armed must cancel stale timers.
+      // Manual retry while still failing must pass retry=true and retain the retryable page.
+      const retriesBeforeFail = await evaluate("window.testApi.calls().filter(c=>c.method==='recheck-login').length");
+      await click('[data-action=retryLoadStatus]');
+      assert.equal(await evaluate("window.testApi.calls().filter(c=>c.method==='recheck-login').length"), retriesBeforeFail + 1);
+      assert.equal(await evaluate('document.querySelector(".unassigned-title").textContent'), '状态暂未加载');
+      assert.equal(await evaluate('!!document.querySelector("[data-action=retryLoadStatus]:not(:disabled)")'), true);
+
+      // Manual recovery while automatic retry timer is armed cancels stale timers, passes retry=true, and coalesces concurrent clicks.
       await evaluate('agentsData=[]; statusRetryAt=0');
       const armStart = await evaluate('window.refreshTestApi.statusReads()');
+      const retriesStart = await evaluate("window.testApi.calls().filter(c=>c.method==='recheck-login').length");
       await evaluate('loadStatus(true)');
-      await evaluate('window.refreshTestApi.failStatusReads(false)');
-      await click('[data-action=retryLoadStatus]');
+      await evaluate('window.refreshTestApi.failStatusReads(false); window.refreshTestApi.blockStatusReads()');
+      await evaluate('document.querySelector("[data-action=retryLoadStatus]").click(); void actions.retryLoadStatus()');
+      await pause(30);
+      await evaluate('window.refreshTestApi.releaseStatusReads()');
       await pause(120);
       assert.equal(await evaluate('window.refreshTestApi.statusReads()'), armStart + 2);
+      assert.equal(await evaluate("window.testApi.calls().filter(c=>c.method==='recheck-login').length"), retriesStart + 1);
       assert.equal(await evaluate('agentsData.length === 3 && statusRetryAt === 0 && !document.querySelector("#btnRefresh").disabled'), true);
     } finally {
-      await evaluate('window.refreshTestApi.failStatusReads(false); window.setTimeout = window._origSetTimeout; delete window._origSetTimeout; if (!agentsData.length && window._savedAgents) { agentsData = window._savedAgents; renderWorkbench(); } delete window._savedAgents; true');
+      await evaluate('window.refreshTestApi.releaseStatusReads(); window.refreshTestApi.failStatusReads(false); window.setTimeout = window._origSetTimeout; delete window._origSetTimeout; if (!agentsData.length && window._savedAgents) { agentsData = window._savedAgents; renderWorkbench(); } delete window._savedAgents; true');
     }
     await evaluate('localStorage.clear(); applySidebar()');
   },

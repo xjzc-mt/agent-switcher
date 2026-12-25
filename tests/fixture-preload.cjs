@@ -100,7 +100,7 @@ contextBridge.exposeInMainWorld('nameTestApi',{
   blockNext:()=>{blockNextRename=true;},
   release:()=>releaseRename?.(),
 });
-let statusReads = 0, failStatusReads = false, refreshSources = [], staggerTestEnabled = false;
+let statusReads = 0, failStatusReads = false, statusBarrier, releaseStatusBarrier, refreshSources = [], staggerTestEnabled = false;
 contextBridge.exposeInMainWorld('refreshTestApi', {
   staggerEnabled:()=>staggerTestEnabled,
   setStaggerEnabled:v=>{staggerTestEnabled=!!v;},
@@ -112,6 +112,8 @@ contextBridge.exposeInMainWorld('refreshTestApi', {
   deferNext:(note='客户端正在运行，暂不验证新凭据',reason='client-renewal')=>{deferredRefreshNote={note,reason};},
   statusReads:()=>statusReads,
   failStatusReads:value=>{failStatusReads=value;},
+  blockStatusReads:()=>{statusBarrier=new Promise(resolve=>{releaseStatusBarrier=resolve;});},
+  releaseStatusReads:()=>{statusBarrier=undefined;releaseStatusBarrier?.();releaseStatusBarrier=undefined;},
   stageCurrent:(candidateAge,liveAge)=>{
     const agent=data[0], profile=agent.profiles.find(p=>p.isActive);
     agent.status={...agent.status,checkedAt:new Date(Date.now()-liveAge).toISOString()};
@@ -130,6 +132,7 @@ contextBridge.exposeInMainWorld('testApi', {calls:()=>calls, clearInjection:()=>
 async function fixtureDashboard(retry) {
    statusReads++;
    if (retry === true) calls.push({ method: 'recheck-login' });
+   if (statusBarrier) await statusBarrier;
    if(failStatusReads)throw new Error('模拟账号列表读取失败');
    const parseMins = value => value === 'manual' ? Infinity : Math.max(1, Math.min(1440, Number.parseInt(value, 10) || 5));
    const live = parseMins(settings.liveRefreshInterval), spare = parseMins(settings.spareRefreshInterval);

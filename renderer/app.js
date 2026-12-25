@@ -23,7 +23,7 @@ let lastLiveMinutes = Math.max(1, Math.min(1440, Number.parseInt(readLayout('ref
 let lastSpareMinutes = Math.max(1, Math.min(1440, Number.parseInt(readLayout('refreshMinutes.spare', '30'), 10) || 30));
 let groupDragState = null, groupSettleFinish = null, groupCleanupTimer = null, suppressGroupClick = false;
 let marqueeState = null, suppressMarqueeClick = false, deferredWorkbenchRender = false;
-let loading;
+let loading, retryStatusLoading = null;
 const refreshBatches = new Map();
 let switchingAccount = false, switchSettleUntil = 0;
 const refreshFailedAt = new Map();
@@ -385,7 +385,7 @@ function renderProviderCurrent(agent, current, status) {
   const sub=current?profileSubscription(agent, current):undefined;
   return `<section class="current-section">${currentSectionHead(status.available?'当前使用':'客户端登录', agent)}
     <article class="active-session-card provider-session-card ${selectable?'selectable':''} ${checked?'is-selected':''}" ${interaction} data-agent="${agent.id}" data-profile="${escapeHTML(current?.name||'')}">
-      <div class="session-card-header"><div class="session-meta-group"><div class="platform-logo-big">${agentLogo(agent.id, 'current')}</div>
+      <div class="session-card-header"><div class="session-meta-group"><div class="platform-logo-big">${status.available ? currentAccountLogo(agent.id, false, 'current') : agentLogo(agent.id, 'current')}</div>
         <div class="session-title-group"><div class="detail-title"><strong class="account-name">${escapeHTML(managed?'Antigravity':title)}</strong>${knownPlan(status)?planLabel(status,'current-plan',agent.id):''}${expiryPill(sub?.cardBadge,sub?.detailDate)}</div><div class="session-account-line"><span class="session-account-email" data-tooltip-overflow data-tooltip="${escapeHTML(account)}">${escapeHTML(account)}</span></div></div></div>
         <div class="detail-header-actions">${selectable?`<span class="selection-check ${checked?'checked':''}" aria-hidden="true">${checked?'✓':''}</span>`:button('handleOfficialLogin',action,agent.id,undefined,'btn btn-sm')}${!selecting&&status.available&&!current&&canSaveLocal(agent)?button('openSaveModal','保存',agent.id):''}</div>
       </div>${providerNotice(agent.management)}
@@ -409,7 +409,7 @@ function renderCurrentSectionHtml(agent, current, status, statusTip) {
       <section class="current-section">${currentSectionHead('当前使用', agent)}
       <article class="active-session-card ${selecting && !current.unsaved ? 'selectable' : ''} ${selecting && activeChecked ? 'is-selected' : ''}" data-account-context data-agent="${agent.id}" data-profile="${escapeHTML(current.name)}" tabindex="0" ${selecting && !current.unsaved ? `data-action="toggleExport" role="button" aria-pressed="${activeChecked}"` : 'aria-haspopup="dialog" aria-keyshortcuts="Enter Shift+F10"'} aria-label="当前使用 ${escapeHTML(title)}">
         <div class="session-card-header">
-          <div class="session-meta-group"><div class="platform-logo-big">${agentLogo(agent.id, 'current')}</div><div class="session-title-group"><div class="detail-title"><strong class="account-name" data-tooltip-overflow data-tooltip="${escapeHTML(title)}">${escapeHTML(title)}</strong>${relay ? relayBadge(current.unsaved, relay) : (status.plan ? planLabel(status,'current-plan') : '') + expiryPill(sub.cardBadge,sub.detailDate)}${problem ? `<span class="pill-badge pill-query-error" data-tooltip-instant data-tooltip="${escapeHTML(problemTip)}">${escapeHTML(problemLabel)}</span>` : ''}</div><div class="session-account-line"><span class="session-account-email ${relay?'relay-mono':''}" ${relay?'':'data-tooltip-overflow'} data-tooltip="${escapeHTML(relay?.baseUrl || account)}">${escapeHTML(account)}</span></div></div></div>
+          <div class="session-meta-group"><div class="platform-logo-big">${currentAccountLogo(agent.id, !!relay, 'current')}</div><div class="session-title-group"><div class="detail-title"><strong class="account-name" data-tooltip-overflow data-tooltip="${escapeHTML(title)}">${escapeHTML(title)}</strong>${relay ? relayBadge(current.unsaved, relay) : (status.plan ? planLabel(status,'current-plan') : '') + expiryPill(sub.cardBadge,sub.detailDate)}${problem ? `<span class="pill-badge pill-query-error" data-tooltip-instant data-tooltip="${escapeHTML(problemTip)}">${escapeHTML(problemLabel)}</span>` : ''}</div><div class="session-account-line"><span class="session-account-email ${relay?'relay-mono':''}" ${relay?'':'data-tooltip-overflow'} data-tooltip="${escapeHTML(relay?.baseUrl || account)}">${escapeHTML(account)}</span></div></div></div>
           ${relay ? relayHeaderBalance(relay) : creditBadge(status,true)}<div class="detail-header-actions">${resetTicket(agent,current,status)}${pending ? button('handleSwitchProfile', '应用新凭据', agent.id, pending) : current.unsaved && !relay ? button('openSaveModal', '保存当前登录', agent.id) : selecting ? `<span class="selection-check ${activeChecked ? 'checked' : ''}" aria-hidden="true">${activeChecked ? '✓' : ''}</span>` : `${canUpdateCredentials(current, status) ? button('openCredentialUpdate', '更新', agent.id, current.name) : !status.available ? button('reloginAccount', '登录', agent.id, current.name) : ''}${restartClientButton(agent)}`}</div>
         </div>
         <div class="current-quota">${relay ? relayMetrics(relay) : quotaCells(status, agent.id, true)}</div>
@@ -2548,7 +2548,18 @@ const actions = {
     } finally { target.disabled = false; }
   },
   loadStatus: () => hasQuota(agentsData.find(a=>a.id===currentTab))?refreshAll(true):loadStatus(),
-  retryLoadStatus: () => loadStatus(),
+  retryLoadStatus: async (_id, _profile, target) => {
+    if (target) target.disabled = true;
+    try {
+      if (!retryStatusLoading) {
+        retryStatusLoading = (async () => {
+          if (loading) await loading;
+          return loadStatus(false, () => window.api.getStatus(true));
+        })().finally(() => { retryStatusLoading = null; });
+      }
+      return await retryStatusLoading;
+    } finally { if (target) target.disabled = false; }
+  },
   copyInstruction: async (_id, _profile, target) => {
     const codeId = target.dataset.copyId;
     const el = $(codeId);

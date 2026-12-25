@@ -50,7 +50,7 @@ interface ReleaseRecord {
 }
 interface Options extends InstallEnvironment {
   currentVersion: string; userDataDir: string; downloadsDir: string;
-  legacyDownloadsDirs?: string[]; desktopDir?: string;
+  legacyDownloadsDirs?: string[]; desktopDir?: string; deferMaintenance?: boolean;
   arch: string; autoDownload?: boolean; onChange: (state: UpdateState) => void;
 }
 interface ActiveDownload {
@@ -117,8 +117,12 @@ export class AppUpdates {
   private nextAutomaticCheck = 0;
   private retryAt = 0;
   private timer?: ReturnType<typeof setInterval>;
+  private maintenanceTimer?: ReturnType<typeof setTimeout>;
+  private maintenanceStepTimer?: ReturnType<typeof setImmediate>;
+  private maintenanceDone = false;
   private stopped = false;
   private desktopShortcutEnsured = false;
+  private legacyDownloadsPruned = false;
   private readonly file: string;
   private readonly network: Session;
   private readonly onWillDownload = (event: Electron.Event, item: DownloadItem) => this.acceptDownload(event, item);
@@ -130,9 +134,12 @@ export class AppUpdates {
       autoCheck: true, autoDownload: options.autoDownload ?? true, installMode: installMode(options),
     };
     this.readCache();
-    this.pruneOrphanDownloads();
-    pruneOrphanInstallStages(options.platform);
-    this.ensureDesktopShortcutOnce();
+    if (!options.deferMaintenance) {
+      this.maintenanceDone = true;
+      this.pruneOrphanDownloads();
+      pruneOrphanInstallStages(options.platform);
+      this.ensureDesktopShortcutOnce();
+    }
     this.network = session.fromPartition('ags-app-updates');
     this.network.on('will-download', this.onWillDownload);
   }
@@ -149,12 +156,19 @@ export class AppUpdates {
     replacePrivateFile(this.file, JSON.stringify({
       autoCheck: this.state.autoCheck, autoDownload: this.state.autoDownload,
       ...(this.desktopShortcutEnsured ? { desktopShortcutEnsured: true } : {}),
+      ...(this.legacyDownloadsPruned ? { legacyDownloadsPruned: true } : {}),
       lastCheckedAt: this.state.lastCheckedAt, nextAutomaticCheck: this.nextAutomaticCheck,
       retryAt: this.retryAt, record: this.record, downloadedPath: this.downloadedPath,
     }));
   }
+  private activeLegacyRoots(): string[] {
+    const legacy = (this.options.legacyDownloadsDirs || []).map(d => path.resolve(d));
+    if (!this.legacyDownloadsPruned) return legacy;
+    const keptRoot = this.downloadedPath ? path.resolve(path.dirname(path.dirname(this.downloadedPath))) : '';
+    return legacy.filter(root => root === keptRoot);
+  }
   private ownedRoots(): string[] {
-    return [...new Set([this.options.downloadsDir, ...(this.options.legacyDownloadsDirs || [])].map(d => path.resolve(d)))];
+    return [...new Set([path.resolve(this.options.downloadsDir), ...this.activeLegacyRoots()])];
   }
   private ownedFile(file: unknown, name: string): file is string {
     if (typeof file !== 'string' || path.basename(file) !== name) return false;
@@ -171,17 +185,25 @@ export class AppUpdates {
   }
   private pruneOrphanDownloads() {
     const keptDir = this.downloadedPath ? path.resolve(path.dirname(this.downloadedPath)) : undefined;
+    const activeDir = this.active ? path.resolve(this.active.directory) : undefined;
+    const legacySet = new Set((this.options.legacyDownloadsDirs || []).map(d => path.resolve(d)));
+    let legacyRemaining = false;
     for (const root of this.ownedRoots()) {
+      const isLegacy = legacySet.has(root);
       let entries: string[];
       try {
         const stat = fs.lstatSync(root, { throwIfNoEntry: false });
         if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) continue;
         entries = fs.readdirSync(root);
-      } catch { continue; }
+      } catch {
+        if (isLegacy) legacyRemaining = true;
+        continue;
+      }
       for (const entry of entries) {
         if (!entry.startsWith(DIRECTORY_PREFIX)) continue;
         const dir = path.join(root, entry);
-        if (path.resolve(dir) === keptDir) continue;
+        const resolved = path.resolve(dir);
+        if (resolved === keptDir || resolved === activeDir) { if (isLegacy) legacyRemaining = true; continue; }
         try {
           const stat = fs.lstatSync(dir);
           if (stat.isSymbolicLink() || !stat.isDirectory()) continue;
@@ -195,6 +217,10 @@ export class AppUpdates {
           fs.rmdirSync(dir);
         } catch { /* Preserve non-empty or busy directories. */ }
       }
+    }
+    if (legacySet.size > 0 && !this.legacyDownloadsPruned && !legacyRemaining) {
+      this.legacyDownloadsPruned = true;
+      try { this.save(); } catch { /* Best-effort one-time legacy sweep marker. */ }
     }
   }
   private ensureDesktopShortcutOnce() {
@@ -229,6 +255,7 @@ export class AppUpdates {
     try {
       const cached = JSON.parse(fs.readFileSync(this.file, 'utf8'));
       this.desktopShortcutEnsured = cached.desktopShortcutEnsured === true;
+      this.legacyDownloadsPruned = cached.legacyDownloadsPruned === true;
       this.state.autoCheck = cached.autoCheck !== false;
       this.state.autoDownload = typeof cached.autoDownload === 'boolean' ? cached.autoDownload : (this.options.autoDownload ?? true);
       if (Number.isFinite(cached.lastCheckedAt)) this.state.lastCheckedAt = cached.lastCheckedAt;
@@ -314,6 +341,33 @@ export class AppUpdates {
       }
     });
   }
+  scheduleMaintenance(delayMs = 0) {
+    if (this.stopped || this.maintenanceDone || this.maintenanceStepTimer) return;
+    if (this.maintenanceTimer) clearTimeout(this.maintenanceTimer);
+    this.maintenanceTimer = setTimeout(() => {
+      this.maintenanceTimer = undefined;
+      if (this.stopped || this.maintenanceDone) return;
+      this.maintenanceDone = true;
+      const steps = [
+        () => this.pruneOrphanDownloads(),
+        () => pruneOrphanInstallStages(this.options.platform),
+        () => this.ensureDesktopShortcutOnce(),
+      ];
+      const next = () => {
+        this.maintenanceStepTimer = undefined;
+        if (this.stopped) return;
+        const step = steps.shift();
+        if (!step) return;
+        step();
+        if (!this.stopped && steps.length) {
+          this.maintenanceStepTimer = setImmediate(next);
+          this.maintenanceStepTimer.unref?.();
+        }
+      };
+      next();
+    }, Math.max(0, delayMs));
+    this.maintenanceTimer.unref?.();
+  }
   start() {
     if (this.timer || this.stopped) return;
     this.tick();
@@ -322,6 +376,8 @@ export class AppUpdates {
   }
   stop() {
     this.stopped = true;
+    if (this.maintenanceTimer) { clearTimeout(this.maintenanceTimer); this.maintenanceTimer = undefined; }
+    if (this.maintenanceStepTimer) { clearImmediate(this.maintenanceStepTimer); this.maintenanceStepTimer = undefined; }
     clearInterval(this.timer);
     this.timer = undefined;
     this.request?.abort();
